@@ -11,7 +11,7 @@ export { ReleaseEntry, ReleaseListBody, AcceptedEntry, AcceptedListBody, signLis
 export { DSTACK_RUNTIME_EVENT, AttestationResponse, parseAttestation, keyIdOf, reportDataFor, reportDataV2For, codeLabelOf, isStagingComposeFile, PLACEHOLDER_CODE_SHA256, runtimeEventDigest, replayRtmr, runtimeEvent, identityFromEventLog } from './attestation.js';
 export { ENVELOPE_VERSION, Request, requestProto, checkRequest, newRequestId, requestHash, sealRequest, envelopeKeyId, frameKeys, RESPONSE_NONCE_BYTES, openRequest, createFrameWriter, createFrameReader } from './envelope.js';
 export { PROOF, USAGE_SOURCE, Settlement, checkFrame, settlementOf, createSequenceChecker, POST_ADMISSION_CODES, PRE_ADMISSION_CODES, CUT_CODES } from './frames.js';
-export { OPS, checkOpPayload, RESULTS, RESULT_OF, checkResult, TOOLS_MODES, toolsModeOf, PROOF_GRADES, REASONING_EFFORTS, nearestEffort, routesOf, ROUTE_PROVIDERS, RESULT_FIELDS_SINCE, OPS_SINCE, opAllowed, resultFor, LOGIN_METHODS, loginMethodsFor } from './ops.js';
+export { OPS, checkOpPayload, RESULTS, RESULT_OF, checkResult, TOOLS_MODES, toolsModeOf, PROOF_GRADES, REASONING_EFFORTS, nearestEffort, routesOf, ROUTE_PROVIDERS, RESULT_FIELDS_SINCE, OPS_SINCE, SESSION_OPS, opAllowed, resultFor, LOGIN_METHODS, loginMethodsFor } from './ops.js';
 export { EvidenceBody, TOOL_COVERAGE, EVIDENCE_FIELDS_SINCE, evidenceBodyFor, evidenceFitsProto, signEvidence, verifyEvidence, answerHasher, splitProviderEvidence, createEvidenceAssembler } from './evidence.js';
 export { T, check } from './schema.js';
 export { makeFakeQuote, parseFakeQuote } from './fake-quote.js';

@@ -8,7 +8,7 @@ export const PROTOCOL_VERSION = 1;
  * request without `proto` comes from a client of v0.3 or earlier (PROTO_ASSUMED_WHEN_ABSENT). A gateway answers each
  * client only with fields and ops of that client's version (resultFor): the compatibility rule.
  */
-export const PROTOCOL_MINOR = 10;
+export const PROTOCOL_MINOR = 11;
 export const PROTO_ASSUMED_WHEN_ABSENT = 3;
 
 const MIN = 60_000;
@@ -57,6 +57,9 @@ export const LIMITS = Object.freeze({
   /** Protocol v0.2 (R-K2): provider evidence is served by op 'evidence.get' in parts of at most this many raw bytes
    * (base64 ≈ 171 KiB, so one part fits one result frame). */
   EVIDENCE_PART_BYTES: 128 * 1024,
+  /** Protocol v0.11 (account console): most rows of one usage.list / credits.list / sessions.list answer
+   * (each fits one result frame). Proposed. */
+  ACCOUNT_LIST_MAX: 100,
   /** Protocol v0.2 (R-K2): at most this many parts (2 MiB of provider evidence). */
   EVIDENCE_PARTS_MAX: 16,
 });

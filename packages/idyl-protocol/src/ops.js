@@ -13,6 +13,9 @@ const Message = T.obj({
   tool_call_id: T.opt(T.str(256)),
 });
 
+/** A place in the account's finished requests: rows strictly before it in (finished_at, request_id) order. */
+const Cursor = T.obj({ finished_at: T.int(0), request_id: T.hex(16) });
+
 export const OPS = Object.freeze({
   chat: {
     stream: true,
@@ -55,6 +58,15 @@ export const OPS = Object.freeze({
   // made for it) is good only to the app that asked for it, never to the page that saw it.
   'login.google.challenge': { anon: true, payload: T.obj({ binding: T.hex(32) }) },
   'login.google.verify': { anon: true, payload: T.obj({ id_token: T.nonEmpty(4096), k: T.hex(32) }) },
+  // v0.11 (account console, owner request 2026-12-22). All but `limits` take a session only (an API key gets
+  // session_required): the account's history and sign-ins belong to a signed-in person. Not charged.
+  // The account's own finished requests (RequestRecord), newest first; `before` = the `next` of the answer before.
+  'usage.list': { payload: T.obj({ limit: T.opt(T.int(1, LIMITS.ACCOUNT_LIST_MAX)), before: T.opt(Cursor) }) },
+  'credits.list': { payload: T.obj({}) },   // balance added (R-B8), newest first
+  'sessions.list': { payload: T.obj({}) },  // sign-ins still valid; no device or address (never stored)
+  'session.end': { payload: T.obj({}) },    // sign out: the asking session ends; one already over gets the same answer
+  'sessions.end_all': { payload: T.obj({}) }, // sign out everywhere: every session of the account ends, this one too
+  limits: { payload: T.obj({}) },           // the limits this gateway enforces on the account
 });
 
 export function checkOpPayload(op, payload) {
@@ -163,6 +175,27 @@ export const RESULTS = Object.freeze({
     part: T.int(0, LIMITS.EVIDENCE_PARTS_MAX - 1), parts: T.int(1, LIMITS.EVIDENCE_PARTS_MAX),
     data: T.b64(), // base64 of at most LIMITS.EVIDENCE_PART_BYTES raw bytes (checked by createEvidenceAssembler)
   }),
+  // v0.11 (account console). Money in integer USD micro-units, times in ms. No content anywhere, and no provider or route.
+  // outcome 'restart': held when the gateway restarted (R-B4); refund_pending: its charge may still go down.
+  // next null = no older rows. A page may hold fewer rows than
+  // asked (even none) while next is not null: ask again from there.
+  'usage.list': T.obj({
+    entries: T.arr(T.obj({
+      request_id: T.hex(16), offering: T.nullable(T.str(200)), started_at: T.int(0), finished_at: T.int(0),
+      tokens_in: T.int(0), tokens_out: T.int(0), charge: T.int(0), outcome: T.oneOf('settled', 'unverified', 'refused', 'restart'),
+      refund_pending: T.bool(),
+    }), LIMITS.ACCOUNT_LIST_MAX),
+    next: T.nullable(Cursor),
+  }),
+  'credits.list': T.obj({ credits: T.arr(T.obj({ amount: T.int(1), at: T.int(0) }), LIMITS.ACCOUNT_LIST_MAX), more: T.bool() }),
+  'sessions.list': T.obj({ sessions: T.arr(T.obj({ signed_in_at: T.int(0), expires_at: T.int(0), current: T.bool() }), LIMITS.ACCOUNT_LIST_MAX), more: T.bool() }),
+  'session.end': T.obj({ ended: T.bool() }),
+  'sessions.end_all': T.obj({ ended: T.int(0) }),
+  limits: T.obj({
+    requests_per_minute: T.int(1), concurrent_requests: T.int(1), account_ops_per_minute: T.int(1),
+    first_token_timeout_ms: T.int(1), total_timeout_ms: T.int(1), max_request_bytes: T.int(1),
+    session_ttl_ms: T.int(1),
+  }),
   session: T.obj({ session: T.nonEmpty(4096), expires_at: T.int(0), account_id: T.nonEmpty(128), created: T.opt(T.bool()) }),
 });
 export const RESULT_OF = Object.freeze({
@@ -170,7 +203,11 @@ export const RESULT_OF = Object.freeze({
   'login.wallet.challenge': 'login.wallet.challenge', 'login.wallet.verify': 'session', 'login.email.start': 'login.email.start', 'login.email.verify': 'session',
   'login.methods': 'login.methods', 'login.google.challenge': 'login.google.challenge', 'login.google.verify': 'session',
   'evidence.get': 'evidence.part',
+  'usage.list': 'usage.list',
+  'credits.list': 'credits.list', 'sessions.list': 'sessions.list', 'session.end': 'session.end', 'sessions.end_all': 'sessions.end_all', limits: 'limits',
 });
+/** v0.11: ops that take a session credential only (an API key gets session_required). */
+export const SESSION_OPS = Object.freeze(['usage.list', 'credits.list', 'sessions.list', 'session.end', 'sessions.end_all']);
 /**
  * Compatibility (v0.4, 2026-12-15): result fields added after v0.3, with the minor version that added them.
  * Path segments: a key, or '*' for every element of an array. A gateway strips, for a client of version p, every
@@ -181,7 +218,7 @@ export const RESULT_FIELDS_SINCE = Object.freeze({
   catalog: [{ path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }],
 });
 /** Ops added after v0.3 (a gateway refuses them from an older client with unknown_op). */
-export const OPS_SINCE = Object.freeze({ 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9 });
+export const OPS_SINCE = Object.freeze({ 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11 });
 /** Whether a client of protocol minor version `proto` may use op (gateway: otherwise answer unknown_op). */
 export const opAllowed = (op, proto) => Object.hasOwn(OPS, op) && (OPS_SINCE[op] ?? 0) <= proto;
 

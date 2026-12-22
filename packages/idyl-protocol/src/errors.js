@@ -49,6 +49,8 @@ export const ERROR_CODES = Object.freeze({
   unknown_task: { where: 'gateway', retry: 'no', rule: 'R-A2 (no such task for this account; a foreign task is unknown)' },
   task_closed: { where: 'gateway', retry: 'no', rule: 'R-A2 (the task is closed; open a new one)' },
   cap_below_used: { where: 'gateway', retry: 'ask', rule: 'R-A2/I9 (task.update below spent + held)' },
+  // v0.11 (account console): the ops only a signed-in person may use, content-free.
+  session_required: { where: 'gateway', retry: 'no', rule: 'R-B1 (this op takes a sign-in session, not an API key)' },
   internal: { where: 'gateway', retry: 'new_id', rule: 'protocol' },
   // Client-side stream checks.
   cut: { where: 'client', retry: 'new_id', rule: 'R-G8' },
@@ -65,6 +67,7 @@ export const ERROR_CODES_SINCE = Object.freeze({
   unknown_task: { since: 5, fallback: 'bad_request' },
   task_closed: { since: 5, fallback: 'bad_request' },
   cap_below_used: { since: 5, fallback: 'bad_request' },
+  session_required: { since: 11, fallback: 'bad_request' },
 });
 /** The code a client of protocol minor version `proto` is sent for `code` (itself, or the fallback it knows). */
 export const errorCodeFor = (code, proto) => {

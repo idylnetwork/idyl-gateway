@@ -1,4 +1,4 @@
-// The web chat's window: sign-in, conversations, the composer, answers with their label and evidence, and the
+// The page's window: sign-in, the sections (account-view.js), conversations, the composer, answers with their label and evidence, and the
 // "Verify this page" panel. DOM nodes only (no innerHTML anywhere; the page's CSP has Trusted Types with no policy, so
 // a string can never become HTML). Answers render with Desktop's Markdown renderer (markdown.js, a byte-identical
 // copy). Session: this tab's memory and sessionStorage only (gone when the tab closes); never a cookie.
@@ -7,56 +7,13 @@ import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf } from './cha
 import { openHistory, memoryHistory, titleOf } from './history.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
+import { h, mark, $, fmtMicro } from './dom.js';
+import { createAccountApi } from './account-api.js';
+import { createAccountView, SECTIONS, sectionOf } from './account-view.js';
 import * as T from './text.js';
 
-const SVG = 'http://www.w3.org/2000/svg';
 const SESSION_KEY = 'idyl.web.session';
 
-// ---- small DOM helpers ------------------------------------------------------------------------------------------
-function h(tag, props, ...children) {
-  const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(props || {})) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === 'class') el.className = v;
-    else if (k === 'text') el.textContent = v;
-    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else if (k === 'dataset') Object.assign(el.dataset, v);
-    else el.setAttribute(k, v === true ? '' : String(v));
-  }
-  for (const c of children.flat(Infinity)) if (c !== null && c !== undefined && c !== false && c !== '') el.append(c instanceof Node ? c : document.createTextNode(String(c)));
-  return el;
-}
-function mark(size = 26) {
-  const svg = document.createElementNS(SVG, 'svg');
-  svg.setAttribute('viewBox', '0 0 64 64');
-  svg.setAttribute('width', size);
-  svg.setAttribute('height', size);
-  svg.setAttribute('aria-hidden', 'true');
-  const p = document.createElementNS(SVG, 'path');
-  p.setAttribute('d', 'M42 16.68 A20 20 0 1 1 22 16.68');
-  p.setAttribute('fill', 'none');
-  p.setAttribute('stroke', 'currentColor');
-  p.setAttribute('stroke-width', '5');
-  p.setAttribute('stroke-linecap', 'round');
-  const c = document.createElementNS(SVG, 'circle');
-  c.setAttribute('cx', '32');
-  c.setAttribute('cy', '13');
-  c.setAttribute('r', '5');
-  c.setAttribute('class', 'sun');
-  svg.append(p, c);
-  return svg;
-}
-const $ = (sel) => document.querySelector(sel);
-
-/** Micro-USD as dollars: at least two decimals, up to six. */
-export function fmtMicro(micro) {
-  if (!Number.isFinite(micro)) return '—';
-  const n = Math.round(micro);
-  const abs = Math.abs(n);
-  let frac = String(abs % 1_000_000).padStart(6, '0').replace(/0+$/, '');
-  if (frac.length < 2) frac = frac.padEnd(2, '0');
-  return `${n < 0 ? '-' : ''}$${Math.floor(abs / 1_000_000).toLocaleString('en-US')}.${frac}`;
-}
 const short = (v, n = 10) => (typeof v === 'string' && v.length > n * 2 ? `${v.slice(0, n)}…${v.slice(-6)}` : String(v ?? '—'));
 const capText = (c) => (c === NO_LIMIT ? 'No limit' : `${fmtMicro(c)} cap`);
 
@@ -93,6 +50,19 @@ export async function start({ config, root = document.body }) {
   state.stored = await openHistory();
   state.history = keepHistory() ? state.stored : memoryHistory();
   state.session = loadSession();
+  if (!state.session && wasUnsure()) state.leftText = T.SIGN_OUT_UNSURE; // reloaded before the gateway answered
+  state.api = createAccountApi({ gateway: state.gateway, credential });
+  state.view = createAccountView({
+    api: state.api,
+    actions: {
+      signOut, signedOut: (text = T.refusalText('auth_failed')) => leaveAccount(text), openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory,
+      setAccount: (a) => { state.account = a; renderTop(); },
+      setOfferings: (list) => { takeOfferings(list); renderComposer(); },
+      useModel: (id) => { state.pref.offering = id; globalThis.location.hash = 'chat'; openConv(null); },
+    },
+    gatewayState: () => state.gw,
+  });
+  globalThis.addEventListener('hashchange', () => { if (!$('#app')?.hidden) showSection(); });
   state.chat = createChat({ gateway: state.gateway, credential, balance: () => state.account?.balance_usd_micro ?? null });
   root.replaceChildren(shell(config));
   if (await removeServiceWorkers()) return; // reloading without the worker
@@ -149,8 +119,16 @@ async function setKeepHistory(on, box) {
     state.history = state.stored;
     try { globalThis.localStorage.removeItem(KEEP_KEY); } catch { /* this tab only */ }
   }
-  if (id) state.convs = await state.history.list(id);
+  const convs = id ? await state.history.list(id) : [];
+  if (state.session?.account_id !== id) return; // signed out meanwhile
+  state.convs = convs;
   renderSide();
+}
+
+/** The models offered now; a picked one that is gone gives way to the first (the picker and Send agree). */
+function takeOfferings(list) {
+  state.offerings = list.filter((o) => o.available);
+  if (!state.offerings.some((o) => o.id === state.pref.offering)) state.pref.offering = state.offerings[0]?.id ?? null;
 }
 
 async function verifyGateway() {
@@ -164,10 +142,9 @@ async function verifyGateway() {
   }
   try {
     const [cat, methods] = await Promise.all([state.gateway.op('catalog', {}), state.gateway.op('login.methods', {}).catch(() => null)]);
-    state.offerings = (cat?.offerings || []).filter((o) => o.available);
+    takeOfferings(cat?.offerings || []);
     if (methods?.methods) state.methods = methods.methods;
-  } catch { state.offerings = []; }
-  if (!state.pref.offering || !state.offerings.some((o) => o.id === state.pref.offering)) state.pref.offering = state.offerings[0]?.id ?? null;
+  } catch { takeOfferings([]); }
   if (credential()) await afterSignIn();
   else renderSignIn();
 }
@@ -176,42 +153,167 @@ async function afterSignIn(created = false) {
   try {
     state.account = await state.gateway.op('account', {}, { credential: credential() });
   } catch (e) {
-    if (e?.code === 'auth_failed') { saveSession(null); return renderSignIn(); }
+    if (e?.code === 'auth_failed') return leaveAccount(T.refusalText('auth_failed'));
     state.account = null;
   }
   state.convs = await state.history.list(state.session.account_id);
+  state.leftText = null;
+  if (!state.leaving) signOutUnsure(false);
   $('#signin').hidden = true;
   $('#app').hidden = false;
   if (created) notice(T.RECOVERY_NOTICE);
   renderTop();
   renderSide();
   openConv(state.convs[0]?.id ?? null);
+  showSection();
+}
+
+// ---- sections -------------------------------------------------------------------------------------------------
+// The address's #part names the section (so a link can open one); after sign-in with none: Home.
+function showSection() {
+  const id = sectionOf(globalThis.location.hash);
+  for (const a of document.querySelectorAll('#sections a')) {
+    if (a.dataset.section === id) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  }
+  const chat = id === 'chat';
+  $('#view-chat').hidden = !chat;
+  $('#side-chat').hidden = !chat;
+  $('#app').classList.toggle('is-chat', chat); // the layout's switch: a class, since older browsers have no :has()
+  $('#view-account').hidden = chat;
+  document.title = `${SECTIONS.find((s) => s.id === id).name} · IDYL`;
+  if (chat) state.view.leave();
+  else state.view.show(id, $('#view-account'));
 }
 
 // ---- shell ------------------------------------------------------------------------------------------------------
 function shell(config) {
   const sim = state.gateway.simulated || config.SIMULATED === true;
+  // Each glyph has one detached sun, like the dot above the opening in the IDYL ring.
+  // The last pair of coordinates places the sun on the shared 24-unit grid.
+  const glyphs = {
+    home: ['M2 15h20M5 19h14M5 12a7 7 0 0 1 14 0', 12, 11],
+    chat: ['M16 4C9 1 2 6 2 12c0 3 1.5 5 4 6l-1 4 6-2c7 .5 12-5 10-11M7 11h7M7 14h4', 20, 5],
+    models: ['M4 4a11.31 5.3 45 1 0 16 16A11.31 5.3 45 1 0 4 4ZM20 4a11.31 5.3 -45 1 0-16 16A11.31 5.3 -45 1 0 20 4Z', 12, 12],
+    keys: ['M10 10.7a6.1 6.1 0 1 1 3.3 3.3L11 16.3H8.2V19H5.6v2.5H2.5v-3.3Z', 16.5, 7.5],
+    limits: ['M5 3h14M5 21h14M6 6c0 5 12 7 12 12M18 6c0 5-12 7-12 12', 12, 17],
+    billing: ['M17 4H6a2 2 0 0 0-2 2v15l4-2 4 2 4-2 4 2V8M8 10h8M8 14h5', 20, 4],
+    activity: ['M3 10v4M7.5 7v10M12 3v18M16.5 12v5M21 10v4', 16.5, 7],
+    settings: [
+      'M10.4 2h3.2l.7 2.5 1.4.6 2.3-1.3 2.2 2.2-1.3 2.3.6 1.4 2.5.7v3.2l-2.5.7-.6 1.4 1.3 2.3-2.2 2.2-2.3-1.3-1.4.6-.7 2.5h-3.2l-.7-2.5-1.4-.6L6 20.2 3.8 18l1.3-2.3-.6-1.4-2.5-.7v-3.2l2.5-.7.6-1.4L3.8 6 6 3.8l2.3 1.3 1.4-.6Z',
+      12, 12,
+    ],
+    docs: ['M14 3H7a3 3 0 0 0-3 3v12a3 3 0 0 1 3-3h12V8M4 18a3 3 0 0 0 3 3h12M9 8h5M9 11h3', 19, 3],
+    desktop: ['M8 4H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-4M12 8v5m-3-3 3 3 3-3M7 21h10', 12, 4],
+    new: ['M12 4H7a4 4 0 0 0-4 4v9a4 4 0 0 0 4 4h9a4 4 0 0 0 4-4v-5M17 7l-7 7-2 1 1-2 7-7', 20, 3],
+    expand: ['m6 9 6 6 6-6'],
+  };
+  const icon = (id) => {
+    const [outline, x, y] = glyphs[id];
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('class', 'wc-icon');
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', outline);
+    svg.append(path);
+    if (x != null) {
+      const sun = document.createElementNS(ns, 'circle');
+      sun.setAttribute('cx', x);
+      sun.setAttribute('cy', y);
+      sun.setAttribute('r', '2.1');
+      svg.append(sun);
+    }
+    return svg;
+  };
+  const link = (id, name, href) => h('a', {
+    href, title: name, 'aria-label': name,
+    ...(href.startsWith('#') ? { dataset: { section: id } } : { target: '_blank', rel: 'noopener noreferrer' }),
+  }, icon(id), h('span', { text: name }));
+  const sections = h('nav', { id: 'sections', class: 'ac-nav', 'aria-label': 'Sections' },
+    SECTIONS.flatMap(({ id, name, detail }) => [
+      link(id, name, '#' + id),
+      detail && link(detail.id, detail.name, '#' + id + '/' + detail.id),
+    ]),
+    h('div', { class: 'wc-resources' },
+      link('docs', 'Documentation', 'https://idylnetwork.com/docs.html'),
+      link('desktop', 'IDYL Desktop', T.DESKTOP_URL)));
+  const toggle = h('button', {
+    type: 'button', class: 'wc-expand', 'aria-controls': 'sections', 'aria-expanded': 'false', 'aria-label': 'All sections',
+    onclick: () => toggle.setAttribute('aria-expanded', String(toggle.getAttribute('aria-expanded') !== 'true')),
+  }, icon('expand'));
+  sections.addEventListener('click', (event) => {
+    if (event.target.closest('a')) toggle.setAttribute('aria-expanded', 'false');
+  });
+  // Direct links, history navigation and the model picker also change the active tab.
+  const revealCurrent = () => {
+    if (sections.scrollWidth > sections.clientWidth) {
+      sections.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  };
+  new MutationObserver(revealCurrent).observe(sections, { subtree: true, attributes: true, attributeFilter: ['aria-current'] });
+  new ResizeObserver(revealCurrent).observe(sections);
+  sections.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.focus();
+    }
+  });
+  // Keep the native controls and their change handlers. The composer rebuilds both
+  // option lists on catalog, conversation and model changes, including after a reload.
+  const form = composer();
+  const model = form.querySelector('#model');
+  const effort = form.querySelector('#effort');
+  const effortWrap = form.querySelector('#effort-wrap');
+  const labels = { none: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
+  const order = Object.keys(labels);
+  const presentChoices = () => {
+    const offerings = new Map(state.offerings.map((o) => [o.id, o]));
+    for (const option of model.options) {
+      const item = offerings.get(option.value);
+      if (item) option.textContent = item.model + (item.tier && item.tier !== 'standard' ? ' · ' + item.tier : '');
+    }
+    model.title = model.selectedOptions[0]?.textContent || 'Model';
+    const levels = Array.from(effort.options, (o) => o.value).filter(Boolean);
+    effortWrap.hidden = !model.value;
+    effort.disabled = !levels.length;
+    effortWrap.title = effort.disabled ? 'This model uses its own default reasoning effort.' : 'Reasoning effort';
+    const toggleOnly = levels.length === 2 && levels.includes('none');
+    for (const option of effort.options) {
+      const v = option.value;
+      if (!v) option.textContent = effort.disabled ? 'Default' : 'Auto';
+      else option.textContent = toggleOnly && v !== 'none' ? 'On' : labels[v] ?? v;
+    }
+    // Match chat.js when the preferred level is absent on the newly selected model.
+    const at = order.indexOf(state.pref.effort);
+    effort.value = at < 0 ? '' : levels.find((v) => order.indexOf(v) >= at) ?? levels.at(-1) ?? '';
+  };
+  new MutationObserver(presentChoices).observe(effort, { childList: true });
   return h('div', { class: 'wc' },
     sim ? h('div', { class: 'wc-sim', role: 'alert', text: T.SIMULATED_BADGE }) : null,
     h('div', { id: 'sw-alert', class: 'wc-sim', role: 'alert', hidden: true }),
-    h('div', { id: 'signin', class: 'wc-signin' }),
+    h('div', { id: 'signin', class: 'wc-signin' },
+      h('div', { class: 'wc-connect' },
+        h('div', { dataset: { gw: '' }, 'aria-live': 'polite' }, gwChip()),
+        h('p', { class: 'wc-si-label', text: T.WEB_LABEL }))),
     h('div', { id: 'app', class: 'wc-app', hidden: true },
-      h('aside', { class: 'wc-side', 'aria-label': 'Conversations' },
-        h('div', { class: 'wc-brand' }, mark(24), h('span', { class: 'wc-word', text: 'IDYL' }), h('span', { class: 'tag beta', text: T.BETA_BADGE })),
-        h('button', { class: 'wc-new', type: 'button', onclick: () => openConv(null), text: 'New chat' }),
-        h('nav', { id: 'convs', class: 'wc-convs' }),
-        h('div', { class: 'wc-side-foot' },
-          h('label', { class: 'wc-keep' },
-            h('input', { type: 'checkbox', id: 'keep-history', checked: keepHistory(), onchange: (e) => setKeepHistory(e.target.checked, e.target) }),
-            ' Keep conversations in this browser'),
-          h('p', { text: T.HISTORY_NOTE }),
-          h('button', { type: 'button', class: 'wc-link', onclick: deleteAll, text: 'Delete all conversations' }))),
+      h('aside', { class: 'wc-side' },
+        h('a', { class: 'wc-brand', href: '#home', 'aria-label': 'IDYL home' }, mark(32),
+          h('span', { class: 'wc-word', text: 'idyl' }), h('span', { class: 'tag beta', text: T.BETA_BADGE })),
+        toggle, sections,
+        h('div', { id: 'side-chat', class: 'wc-side-chat', hidden: true },
+          h('button', { class: 'wc-new', type: 'button', onclick: () => { openConv(null); $('#prompt').focus(); } }, icon('new'), 'New chat'),
+          h('div', { class: 'wc-history-title', text: 'Conversations' }),
+          h('nav', { id: 'convs', class: 'wc-convs', 'aria-label': 'Conversations' }))),
       h('main', { class: 'wc-main' },
         h('header', { id: 'top', class: 'wc-top' }),
         h('div', { id: 'notice', class: 'wc-notice', hidden: true, role: 'status' }),
-        h('section', { id: 'thread', class: 'wc-thread', 'aria-live': 'polite' }),
-        composer(),
-        h('p', { class: 'wc-label' }, T.WEB_LABEL, ' ', h('a', { href: 'https://idylnetwork.com/download.html', target: '_blank', rel: 'noopener noreferrer', text: 'Get IDYL Desktop' })))),
+        h('section', { id: 'view-account', class: 'ac-view', hidden: true }),
+        h('section', { id: 'view-chat', class: 'wc-chat', hidden: true, 'aria-label': 'Chat' },
+          h('div', { id: 'thread', class: 'wc-thread', 'aria-live': 'polite' }),
+          form,
+          h('p', { class: 'wc-label' }, T.WEB_LABEL, ' ', h('a', { href: T.DESKTOP_URL, target: '_blank', rel: 'noopener noreferrer', text: 'Get IDYL Desktop' }))))),
     verifyDialog());
 }
 
@@ -224,7 +326,8 @@ function gwChip() {
 function setGw(g) {
   state.gw = { state: g.state, code: g.code ?? null, record: g.record ?? state.gw.record };
   for (const el of document.querySelectorAll('[data-gw]')) el.replaceChildren(gwChip());
-  if (g.state === 'failed') renderSignIn();
+  // A new check takes the old failure off the card at once.
+  if (g.state === 'failed' || (g.state === 'checking' && document.querySelector('#signin .wc-err'))) renderSignIn();
   renderVerifyBody();
 }
 
@@ -233,27 +336,46 @@ function renderTop() {
   $('#top').replaceChildren(
     h('div', { dataset: { gw: '' } }, gwChip()),
     h('div', { class: 'wc-top-right' },
-      h('span', { class: 'wc-balance', title: 'Your balance' }, 'Balance ', h('strong', { class: 'tnum', text: a ? fmtMicro(a.balance_usd_micro) : '—' })),
-      a && a.balance_usd_micro === 0 ? h('a', { class: 'btn-gold btn-sm', href: T.betaMailUrl(a.account_id), text: 'Request beta access' }) : null,
-      h('details', { class: 'wc-acct' },
-        h('summary', { text: 'Account' }),
-        h('div', { class: 'wc-menu' },
-          h('p', { class: 'mono', text: `Account ID: ${a?.account_id ?? state.session?.account_id ?? '—'}` }),
-          a ? h('a', { href: T.betaMailUrl(a.account_id), text: 'Request beta access' }) : null,
-          h('button', { type: 'button', onclick: refreshAccount, text: 'Refresh balance' }),
-          h('button', { type: 'button', onclick: signOut, text: 'Sign out' })))));
+      h('a', { class: 'wc-balance', href: '#billing', title: 'Billing' }, 'Balance ', h('strong', { class: 'tnum', text: a ? fmtMicro(a.balance_usd_micro) : '—' })),
+      a && a.balance_usd_micro === 0 ? h('a', { class: 'btn-gold btn-sm', href: T.betaMailUrl(a.account_id), text: 'Request beta access' }) : null));
 }
 
-async function refreshAccount() {
-  try { state.account = await state.gateway.op('account', {}, { credential: credential() }); } catch (e) { if (e?.code === 'auth_failed') return signOut(); }
-  renderTop();
+/** The Sign out button: forget the sign-in here at once, then have the gateway end it and say if that is not sure. */
+async function signOut() {
+  const mine = (state.leaving = {});
+  signOutUnsure(true);
+  const ending = state.api.signOut(); // takes the sign-in before it is forgotten
+  leaveAccount(T.SIGNING_OUT);
+  const r = await ending;
+  if (mine !== state.leaving) return;
+  state.leaving = null;
+  if (r.data?.ended) signOutUnsure(false);
+  const text = r.data?.ended ? T.SIGNED_OUT : T.SIGN_OUT_UNSURE;
+  if ($('#app').hidden) {
+    const line = $('#signed-out');
+    if (line) line.textContent = text;
+    state.leftText = text;
+  } else if (!r.data?.ended) notice(text); // signed in again meanwhile
 }
 
-function signOut() {
+/** Kept over a reload, without the token: a sign-out the gateway has not confirmed. */
+const UNSURE_KEY = 'idyl.web.sign-out-unsure';
+function signOutUnsure(on) {
+  try { if (on) globalThis.sessionStorage.setItem(UNSURE_KEY, '1'); else globalThis.sessionStorage.removeItem(UNSURE_KEY); } catch { /* this load only */ }
+}
+function wasUnsure() {
+  try { return globalThis.sessionStorage.getItem(UNSURE_KEY) !== null; } catch { return false; }
+}
+
+function leaveAccount(text = null) {
+  state.leftText = text;
   state.abort?.abort(); // an answer still coming in belongs to the account that leaves
   saveSession(null);
   state.account = null;
   state.conv = null;
+  state.convs = [];
+  state.view.leave();
+  for (const part of ['#top', '#convs', '#thread']) $(part).replaceChildren(); // nothing of the account stays in the page
   $('#app').hidden = true;
   renderSignIn();
 }
@@ -262,6 +384,7 @@ function signOut() {
 function renderSignIn(status = null, isError = false) {
   const box = $('#signin');
   if (!box) return;
+  const left = state.leftText ? h('p', { id: 'signed-out', class: 'muted', role: 'status', text: state.leftText }) : null;
   $('#app').hidden = true;
   box.hidden = false;
   const g = state.gw;
@@ -271,6 +394,7 @@ function renderSignIn(status = null, isError = false) {
       h('div', { dataset: { gw: '' } }, gwChip()),
       g.state === 'failed' ? h('p', { class: 'wc-err', role: 'alert' }, T.gatewayCheckText(g.code), ' Nothing was sent.') : h('p', { class: 'muted', text: 'Checking the gateway’s hardware proof before anything is sent…' }),
       g.state === 'failed' ? h('button', { type: 'button', class: 'btn-ghost', onclick: verifyGateway, text: 'Check again' }) : null,
+      left,
       h('p', { class: 'wc-si-label', text: T.WEB_LABEL })));
     return;
   }
@@ -285,6 +409,7 @@ function renderSignIn(status = null, isError = false) {
   if (state.methods.includes('email')) body.push(emailForm());
   box.replaceChildren(h('div', { class: 'wc-si-card card' }, head,
     h('div', { dataset: { gw: '' } }, gwChip()),
+    left,
     h('p', { class: 'wc-si-lede', text: 'Same account and balance as IDYL Desktop. Your messages are encrypted in this browser to IDYL’s verified gateway.' }),
     ...body,
     status ? h('p', { class: isError ? 'wc-err' : 'muted', role: isError ? 'alert' : 'status', text: status }) : null,
@@ -336,10 +461,13 @@ function renderSide() {
 
 async function openConv(id) {
   if (state.abort) return notice('An answer is still coming in. Stop it first.');
-  state.conv = id ? await state.history.get(id) : null;
+  const { session } = state;
+  const conv = id ? await state.history.get(id) : null;
+  if (state.session !== session) return; // signed out meanwhile
+  state.conv = conv;
   if (state.conv) {
     state.pref.offering = state.offerings.some((o) => o.id === state.conv.offering) ? state.conv.offering : state.pref.offering;
-    state.pref.effort = state.conv.effort ?? state.pref.effort;
+    state.pref.effort = state.conv.effort ?? null; // null = Auto: never the last conversation's effort
   }
   renderSide();
   renderThread();
@@ -508,7 +636,7 @@ async function send() {
   }
   if (reply?.error === 'auth_failed') {
     await state.history.put(conv);
-    return signOut();
+    return leaveAccount(T.refusalText('auth_failed'));
   }
   if (Number.isSafeInteger(reply?.balanceAfter) && state.account) state.account.balance_usd_micro = reply.balanceAfter;
   await save(conv);
@@ -536,7 +664,7 @@ function renderVerifyBody() {
     h('h3', { text: 'Checked in this browser' }), h('ul', {}, T.VERIFY_TEXT.checked.map((t) => h('li', { text: t }))),
     h('h3', { text: 'What a browser cannot check' }), h('ul', {}, T.VERIFY_TEXT.cannot.map((t) => h('li', { text: t }))),
     h('h3', { text: T.VERIFY_TEXT.howTitle }), h('ul', {}, T.VERIFY_TEXT.how.map((t) => h('li', { text: t }))),
-    h('p', {}, h('a', { href: 'https://github.com/idylnetwork/idyl-gateway', target: '_blank', rel: 'noopener noreferrer', text: 'Public source' }), ' · ', h('a', { href: '/v1/web-manifest', target: '_blank', rel: 'noopener noreferrer', text: 'This page’s files and hashes' }), ' · ', h('a', { href: 'https://idylnetwork.com/download.html', target: '_blank', rel: 'noopener noreferrer', text: 'IDYL Desktop' })));
+    h('p', {}, h('a', { href: 'https://github.com/idylnetwork/idyl-gateway', target: '_blank', rel: 'noopener noreferrer', text: 'Public source' }), ' · ', h('a', { href: '/v1/web-manifest', target: '_blank', rel: 'noopener noreferrer', text: 'This page’s files and hashes' }), ' · ', h('a', { href: T.DESKTOP_URL, target: '_blank', rel: 'noopener noreferrer', text: 'IDYL Desktop' })));
 }
 
 function openVerify() {

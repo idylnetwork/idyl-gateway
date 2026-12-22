@@ -1,0 +1,50 @@
+// Small DOM and formatting helpers. DOM nodes only: a string becomes text, never HTML (the page's CSP has Trusted
+// Types with no policy).
+const SVG = 'http://www.w3.org/2000/svg';
+
+export function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'dataset') Object.assign(el.dataset, v);
+    else el.setAttribute(k, v === true ? '' : String(v));
+  }
+  for (const c of children.flat(Infinity)) if (c !== null && c !== undefined && c !== false && c !== '') el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return el;
+}
+
+export function mark(size = 26) {
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', '0 0 64 64');
+  svg.setAttribute('width', size);
+  svg.setAttribute('height', size);
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(SVG, 'path');
+  p.setAttribute('d', 'M42 16.68 A20 20 0 1 1 22 16.68');
+  p.setAttribute('fill', 'none');
+  p.setAttribute('stroke', 'currentColor');
+  p.setAttribute('stroke-width', '5');
+  p.setAttribute('stroke-linecap', 'round');
+  const c = document.createElementNS(SVG, 'circle');
+  c.setAttribute('cx', '32');
+  c.setAttribute('cy', '13');
+  c.setAttribute('r', '5');
+  c.setAttribute('class', 'sun');
+  svg.append(p, c);
+  return svg;
+}
+
+export const $ = (sel) => document.querySelector(sel);
+
+/** Micro-USD as dollars: at least two decimals, up to six. */
+export function fmtMicro(micro) {
+  if (!Number.isFinite(micro)) return '—';
+  const n = Math.round(micro);
+  const abs = Math.abs(n);
+  let frac = String(abs % 1_000_000).padStart(6, '0').replace(/0+$/, '');
+  if (frac.length < 2) frac = frac.padEnd(2, '0');
+  return `${n < 0 ? '-' : ''}$${Math.floor(abs / 1_000_000).toLocaleString('en-US')}.${frac}`;
+}

@@ -35,6 +35,8 @@ export const ERR = Object.freeze({
   UNKNOWN_TASK: 'unknown_task', // R-A2: no such task for this account (a foreign task too: no existence oracle)
   TASK_CLOSED: 'task_closed', // R-A2: the task is closed (section 4: pre-admission, 2026-12-15)
   CAP_BELOW_USED: 'cap_below_used', // R-A2, I9: task.update below spent + held
+  // v0.11 (ERROR_CODES_SINCE): the account console's ops
+  SESSION_REQUIRED: 'session_required',
   INTERNAL: 'internal',
 });
 for (const c of Object.values(ERR)) if (!P.ERROR_CODES[c]) throw new Error(`protocol adapter: unknown code ${c}`);

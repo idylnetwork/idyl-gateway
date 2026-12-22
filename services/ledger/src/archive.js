@@ -315,13 +315,15 @@ export class Archive {
     }
   }
 
-  /** Streams the records of one day file (torn or malformed lines skipped; duplicates NOT removed). */
-  async *#records(day) {
+  /** Streams the records of one day file (torn or malformed lines skipped; duplicates NOT removed); with `containing`, only lines
+   *  that hold that text (cheap, before parsing); `check` runs at every line and may throw to stop. */
+  async *#records(day, containing = null, check = null) {
     const stream = fs.createReadStream(path.join(this.dir, dayName(day)), { encoding: 'utf8' });
     const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
     try {
       for await (const line of rl) {
-        if (!line) continue;
+        check?.();
+        if (!line || (containing !== null && !line.includes(containing))) continue;
         let r;
         try {
           r = JSON.parse(line);
@@ -346,6 +348,22 @@ export class Archive {
       for await (const r of this.#records(day)) if (r.finished_at >= from && r.finished_at < to) out.set(r.request_id, r);
     }
     return [...out.values()];
+  }
+
+  /** Size of one day file (0 when it cannot be read). */
+  daySize(day) {
+    try {
+      return fs.statSync(path.join(this.dir, dayName(day))).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** One account's archived records of one day (duplicates NOT removed). */
+  async ofAccount(day, account_id, check = null) {
+    const out = [];
+    for await (const r of this.#records(day, account_id, check)) if (r.account_id === account_id) out.push(r);
+    return out;
   }
 
   /** R-P5: the archived record of a provider's request id (a scan, newest day first; rare). */

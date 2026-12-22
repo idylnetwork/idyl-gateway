@@ -62,6 +62,8 @@ export const REFUSAL_TEXT = Object.freeze({
   unknown_task: 'This conversation’s budget is no longer open. Send the message again.',
   task_closed: 'This conversation’s budget is no longer open. Send the message again.',
   cap_below_used: 'The cap is below what this conversation has already spent.',
+  session_required: 'Sign in to do this.',
+  unknown_request: 'IDYL no longer has an answer for this request.',
   internal: 'IDYL’s gateway had a problem with this request.',
   bad_envelope: 'IDYL’s gateway could not open this request. Send it again.',
   total_timeout: 'The answer reached the 10-minute limit and was cut off.',
@@ -71,6 +73,12 @@ export const REFUSAL_TEXT = Object.freeze({
 });
 export const refusalText = (code) => REFUSAL_TEXT[code] || GATEWAY_CHECK_TEXT[code] || 'The request was refused.';
 
+export const SIGNING_OUT = 'Signing out…';
+export const SIGNED_OUT = 'You are signed out.';
+/** The page forgot the sign-in, but the gateway did not confirm that it ended. */
+export const SIGN_OUT_UNSURE = 'This page has forgotten your sign-in, but IDYL’s gateway did not confirm that it ended, so it may still be valid there. To end it, sign in again and use “Sign out everywhere” in Settings.';
+
+export const DESKTOP_URL = 'https://idylnetwork.com/download.html';
 export const BETA_BADGE = 'Beta';
 export const BETA_MAIL = 'info@idylnetwork.com';
 export const betaMailUrl = (accountId) => `mailto:${BETA_MAIL}?subject=${encodeURIComponent('IDYL beta access')}&body=${encodeURIComponent(`Please add beta balance to my IDYL account.\n\nAccount ID: ${accountId}\n`)}`;

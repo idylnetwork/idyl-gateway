@@ -198,6 +198,12 @@ export class Ledger {
       emailFinish: (a, group) => this.#emailFinish(a, null, group),
       linkEmail: (account_id, a, group) => this.#emailFinish(a, account_id, group),
     };
+    // history reads (usage): one runs at a time, one per account; see #usageNext
+    this.usageJobs = []; // waiting: { account_id, run, resolve, reject }
+    this.usageBusy = new Set(); // accounts with a call waiting or running
+    this.usageRead = new Map(); // account_id → { at, bytes } read in the current USAGE_WINDOW_MS, oldest first
+    this.usageRunning = false;
+    this.usageStopped = false; // draining: none is taken, the running one ends
     this.apiKeys = {
       create: (account_id, label) => this.#apiKeyCreate(account_id, label),
       list: (account_id) => this.#apiKeyList(account_id),
@@ -1800,13 +1806,14 @@ export class Ledger {
         s.accounts[account_id].login_methods.push(method);
         created = true;
       }
-      s.sessions[A.secretHash(token)] = { account_id, expires_at: this.now() + C.SESSION_TTL_MS };
+      const expires_at = this.now() + C.SESSION_TTL_MS;
+      s.sessions[A.secretHash(token)] = { account_id, expires_at };
       this.byMethod.set(key, account_id);
-      return { account_id, created };
+      return { account_id, created, expires_at };
     });
     await this.#anchored(seq);
     // protocol v0 session result: { session, expires_at, account_id }
-    return { account_id: result.account_id, created: result.created, session_token: token, session: token, expires_at: this.committed.sessions[A.secretHash(token)].expires_at };
+    return { account_id: result.account_id, created: result.created, session_token: token, session: token, expires_at: result.expires_at }; // not read back: endSessions may have ended it in the same commit
   }
 
   async #apiKeyCreate(account_id, label = '') {
@@ -1840,6 +1847,175 @@ export class Ledger {
     });
     await this.#anchored(seq);
     return { id: key_id, revoked: true };
+  }
+
+  // ---------------------------------------------------------------- the account's own view (read only, committed state)
+
+  /**
+   * The account's finished requests, newest first: { entries, next }. `before` { finished_at, request_id }: only rows
+   * strictly before it. Records still in the state, then the archive's day files, newest day first. One call stops
+   * reading at the end of the day that takes it past USAGE_SCAN_MAX_BYTES; `next` then continues with the day before,
+   * also when the page is short or empty. A request reserved and then refused before it was forwarded is a record and
+   * listed (outcome refused, charge 0); one refused before its reservation (no funds, cap, rate) is not. No provider or
+   * route in the rows.
+   *
+   * The files hold every account's records, so calls run one at a time, at most one per account (a second is
+   * rate_limited), and the waiting account that read least in the last minute goes first: polling moves an account
+   * back, never others. What remains: a call waits for the one running and for one call of each waiting account that
+   * read no more than its own (at most USAGE_WAITING_MAX - 1, each up to USAGE_SCAN_MAX_BYTES or one day file, if
+   * larger); only that many fresh accounts at once can make it rate_limited. Draining takes and finishes none.
+   */
+  async usage(account_id, { limit = 50, before = null, maxBytes = C.USAGE_SCAN_MAX_BYTES } = {}) {
+    id32(account_id, 'account_id');
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new LedgerError('bad_request', 'limit');
+    if (before !== null) {
+      id32(before?.request_id, 'before');
+      if (!Number.isSafeInteger(before.finished_at) || before.finished_at < 0) throw new LedgerError('bad_request', 'before');
+    }
+    if (!this.serving) throw new LedgerError('no_service');
+    if (this.usageStopped) throw new LedgerError('draining');
+    if (this.usageBusy.has(account_id)) throw new LedgerError('rate_limited');
+    if (this.usageJobs.length >= C.USAGE_WAITING_MAX) {
+      // full: the account that read most gives way, the newcomer if none read more
+      const most = this.usageJobs.reduce((m, j) => (this.#usageBytes(j.account_id) >= this.#usageBytes(m.account_id) ? j : m));
+      if (this.#usageBytes(most.account_id) <= this.#usageBytes(account_id)) throw new LedgerError('rate_limited');
+      this.usageJobs.splice(this.usageJobs.indexOf(most), 1);
+      most.reject(new LedgerError('rate_limited'));
+    }
+    this.usageBusy.add(account_id);
+    try {
+      return await new Promise((resolve, reject) => {
+        this.usageJobs.push({ account_id, run: () => this.#usage(account_id, limit, before, maxBytes), resolve, reject });
+        this.#usageNext();
+      });
+    } finally {
+      this.usageBusy.delete(account_id);
+    }
+  }
+
+  /** The gateway drains: history reads are refused from now on, the waiting ones too, and the running one stops. */
+  stopUsage() {
+    this.usageStopped = true;
+    for (const j of this.usageJobs.splice(0)) j.reject(new LedgerError('draining'));
+  }
+
+  #usageNext() {
+    if (this.usageRunning || !this.usageJobs.length) return;
+    const job = this.usageJobs.reduce((m, j) => (this.#usageBytes(j.account_id) < this.#usageBytes(m.account_id) ? j : m));
+    this.usageJobs.splice(this.usageJobs.indexOf(job), 1);
+    this.usageRunning = true;
+    this.#usageCount(job.account_id, 1); // a call that reads no file counts too
+    job.run().then(job.resolve, job.reject).finally(() => {
+      this.usageRunning = false;
+      this.#usageNext();
+    });
+  }
+
+  #usageBytes(account_id) {
+    const u = this.usageRead.get(account_id);
+    return u && Math.abs(this.now() - u.at) < C.USAGE_WINDOW_MS ? u.bytes : 0;
+  }
+
+  #usageCount(account_id, bytes) {
+    const t = this.now();
+    for (const [id, u] of this.usageRead) {
+      if (Math.abs(t - u.at) < C.USAGE_WINDOW_MS) break;
+      this.usageRead.delete(id);
+    }
+    const u = this.usageRead.get(account_id);
+    if (u) u.bytes += bytes;
+    else this.usageRead.set(account_id, { at: t, bytes });
+  }
+
+  async #usage(account_id, limit, before, maxBytes) {
+    const newestFirst = (a, b) => b.finished_at - a.finished_at || (a.request_id < b.request_id ? 1 : a.request_id > b.request_id ? -1 : 0);
+    const rows = new Map(); // by request_id: a record can be in both places after a crash (archive.js)
+    const add = (r) => {
+      if (r.account_id === account_id && (before === null || newestFirst(before, r) < 0) && !rows.has(r.request_id)) rows.set(r.request_id, r);
+    };
+    // the state first: a record archived meanwhile is durable in its day file before it leaves the state
+    for (const id in this.committed.records) add(this.committed.records[id]);
+    let floor = null; // everything at or after it has been read; null = everything
+    let read = 0;
+    const first = '0'.repeat(32);
+    const going = () => { if (this.usageStopped) throw new LedgerError('draining'); };
+    // days holding rows before the cursor (a cursor at a day's very start leaves that day out)
+    const inReach = (d) => before === null || Date.parse(d) < before.finished_at || (Date.parse(d) === before.finished_at && before.request_id > first);
+    const days = (this.archive?.days() ?? []).filter(inReach).reverse();
+    for (const [i, day] of days.entries()) {
+      going();
+      const size = this.archive.daySize(day);
+      this.#usageCount(account_id, size);
+      read += size;
+      for (const r of await this.archive.ofAccount(day, account_id, going)) add(r);
+      const start = Date.parse(day);
+      let have = 0;
+      for (const r of rows.values()) if (r.finished_at >= start) have++;
+      if (i + 1 < days.length && (have > limit || read >= maxBytes)) {
+        floor = start;
+        break;
+      }
+    }
+    const sorted = [...rows.values()].filter((r) => floor === null || r.finished_at >= floor).sort(newestFirst);
+    const page = sorted.slice(0, limit);
+    const last = page.at(-1);
+    const next = sorted.length > limit ? { finished_at: last.finished_at, request_id: last.request_id } : floor !== null ? { finished_at: floor, request_id: first } : null;
+    return {
+      entries: page.map((r) => ({
+        request_id: r.request_id, offering_id: r.offering_id ?? null, started_at: r.started_at, finished_at: r.finished_at,
+        tokens_in: r.tokens_in, tokens_out: r.tokens_out, amount: r.amount, outcome: r.outcome,
+        refund_pending: r.refund_rule === 'pending',
+      })),
+      next,
+    };
+  }
+
+  /** R-B8: balance added to the account, newest first. The event id stays inside (it is the team's or processor's). */
+  credits(account_id, { limit = 100 } = {}) {
+    id32(account_id, 'account_id');
+    const all = Object.values(this.committed.payment_events).filter((e) => e.account_id === account_id).sort((a, b) => b.applied_at - a.applied_at);
+    return { credits: all.slice(0, limit).map((e) => ({ amount: e.amount, at: e.applied_at })), more: all.length > limit };
+  }
+
+  /** The account's valid sign-ins, newest first. `current`: the one whose token is given. Nothing else is known of one. */
+  sessions(account_id, token = null, { limit = 100 } = {}) {
+    id32(account_id, 'account_id');
+    const own = token === null ? null : A.secretHash(token);
+    const t = this.now();
+    const all = Object.entries(this.committed.sessions).filter(([, s]) => s.account_id === account_id && s.expires_at > t)
+      .map(([h, s]) => ({ signed_in_at: Math.max(0, s.expires_at - C.SESSION_TTL_MS), expires_at: s.expires_at, current: h === own }))
+      .sort((a, b) => Number(b.current) - Number(a.current) || b.expires_at - a.expires_at);
+    return { sessions: all.slice(0, limit), more: all.length > limit };
+  }
+
+  /**
+   * Sign out: the session with this token ends, no other. Counts at once and resolves once anchored, like endSessions.
+   * Repeatable: a session already over (or never there) changes nothing; one still being ended waits for the same anchor.
+   */
+  async endSession(token) {
+    if (!this.serving) throw new LedgerError('no_service');
+    if (typeof token !== 'string' || !token.startsWith(A.SESSION_PREFIX)) return { ended: true };
+    const h = A.secretHash(token);
+    if (this.working.sessions[h]) {
+      const { seq } = this.#mutate((s) => { delete s.sessions[h]; });
+      await this.#anchored(seq);
+    } else if (this.committed.sessions[h]) await this.#anchored(this.seq);
+    return { ended: true };
+  }
+
+  /**
+   * Sign out everywhere: every session of the account ends, the asking one too. Counts at once (authenticate reads the
+   * working state too) and resolves once anchored, so a restart cannot bring one back. A sign-in made after it is new.
+   */
+  async endSessions(account_id) {
+    id32(account_id, 'account_id');
+    const { result, seq } = this.#mutate((s) => {
+      const own = Object.keys(s.sessions).filter((h) => s.sessions[h].account_id === account_id);
+      for (const h of own) delete s.sessions[h];
+      return own.length;
+    });
+    await this.#anchored(seq);
+    return { ended: result };
   }
 
   // ---------------------------------------------------------------- shutdown

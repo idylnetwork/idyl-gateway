@@ -15,6 +15,13 @@ export const RECOVERY_RECHECK_MS = 60 * 1000;
 export const INPUT_MARGIN_PERMILLE = 1100;
 /** Pilot session lifetime (R-U1 sign-in; not in the logic) [to set]. */
 export const SESSION_TTL_MS = 30 * 24 * 3600 * 1000;
+/**
+ * History reads (usage): archive bytes one call may read before it stops at a day's end, accounts waiting at once (one
+ * call each), and how long what an account read counts against its place in the queue. [to set]
+ */
+export const USAGE_SCAN_MAX_BYTES = 8 * 1024 * 1024;
+export const USAGE_WAITING_MAX = 64;
+export const USAGE_WINDOW_MS = 60_000;
 /** Wallet sign-in nonce lifetime; same 5 minutes as the production gateway (services/gateway/lib/auth.js). */
 export const WALLET_NONCE_TTL_MS = 5 * 60 * 1000;
 export const MAX_PENDING_NONCES = 100_000;

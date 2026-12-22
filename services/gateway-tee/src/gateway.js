@@ -34,11 +34,13 @@ import {
   DRAIN_PAUSE_MS,
   PROVIDER_EVIDENCE_MAX_B64,
   EVIDENCE_GETS_PER_MINUTE,
+  ACCOUNT_READS_PER_MINUTE,
   LOGIN_SEEN_MAX,
   OWN_REFUSALS_MAX,
   OWN_REFUSALS_PER_ACCOUNT,
 } from './constants.js';
 import { createLogin } from './login.js';
+import { SESSION_TTL_MS } from '../../ledger/src/constants.js';
 import { RateLimiter } from './ratelimit.js';
 import { createHash } from 'node:crypto';
 import { createGatewayProbe } from './gateway-probe.js';
@@ -234,6 +236,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   const DECODED_EVIDENCE_KEPT = 8;
   const evidenceLimiter = RateLimiter.perMinute(EVIDENCE_GETS_PER_MINUTE, undefined, { now }); // per account
   const taskGetLimiter = RateLimiter.perMinute(ACCOUNT_OPS_PER_MINUTE, undefined, { now }); // per account (task.get)
+  const accountReadLimiter = RateLimiter.perMinute(ACCOUNT_READS_PER_MINUTE, undefined, { now }); // per account (v0.11 reads)
   const durably = (what, fn) => {
     try {
       fn();
@@ -378,6 +381,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     if (request.op === 'catalog') return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: (id) => routeSpeed.p50(id) }) });
     if (request.op.startsWith('login.')) return loginOnce(ctx);
 
+    if (request.op === 'session.end') return opEndSession(ctx);
+
     // G1 (owned by the ledger): account active, key not revoked.
     let auth;
     try {
@@ -388,6 +393,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const account = {
       id: auth.account_id,
       api_key_id: auth.api_key_id ?? null,
+      via: request.cred?.kind,
       blocked_providers: auth.blocked_providers ?? [],
       prefs: { allow_relay: auth.allow_relay !== false },
     };
@@ -477,6 +483,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       // Reserve. The ledger applies R-G8/I14 (known id), G1, G2 and G6 atomically, and resolves only after the anchor
       // recorded the reservation (R-G3.3). The state machine moves only once the answer is known, so a known id
       // takes the diagram's Sealed → [*] edge.
+      // G1 again: a sign-out, revocation or suspension confirmed during the awaits above must not be followed by a new
+      // reservation. The ledger answers in this tick, and reserve() below takes the reservation in the same one.
+      try {
+        const again = ledger.authenticate(request.cred);
+        if (typeof again?.then === 'function') await again; // test ledgers only
+      } catch (e) {
+        return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
+      }
       if (draining || fenced) {
         counters.inc('draining_refused');
         return refuseEarly(ctx, ERR.ANCHOR);
@@ -1113,7 +1127,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     if (ctx.request.op === 'account') return opResultFrame(ctx, accountResult(await ledger.account(account.id), P.requestProto(ctx.request)));
     if (ctx.request.op === 'evidence.get') return opEvidencePart(ctx, account);
     if (ctx.request.op === 'task.get') return opTaskGet(ctx, account);
-    if (!ctx.request.op.startsWith('task.')) return refuseEarly(ctx, ERR.UNKNOWN_OP);
+    // v0.11: the account's history and sign-ins belong to a signed-in person, never to an API key
+    if (P.SESSION_OPS.includes(ctx.request.op) && account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
+    if (Object.hasOwn(ACCOUNT_READS, ctx.request.op)) return opAccountRead(ctx, account);
+    const endAll = ctx.request.op === 'sessions.end_all';
+    if (!endAll && !ctx.request.op.startsWith('task.')) return refuseEarly(ctx, ERR.UNKNOWN_OP);
     // One clock reading for G7's window and for pruning: an envelope that passed G7 before the awaits above may
     // have expired since; checked again here with the same time the memory is pruned with.
     const t1 = (opsClock = Math.max(opsClock, now())); // never runs backward (a clock step back cannot reopen ids)
@@ -1167,7 +1185,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       return end(frames);
     };
     if (!opsLimiter.take(account.id).ok) return refuseEarly(ctx, ERR.RATE_LIMITED); // recorded as its result
-    return opTask(ctx, account);
+    return endAll ? opEndSessions(ctx, account) : opTask(ctx, account);
   }
 
   /**
@@ -1215,6 +1233,60 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const r = await login.run(ctx.request.op, ctx.request.payload, ctx.sink.peer ?? null);
     if (r.code) return refuseEarly(ctx, r.code);
     return opResultFrame(ctx, r.d);
+  }
+
+  // v0.11 reads: from the ledger's committed state (usage.list also its archive). Not recorded (a replay re-reads).
+  const ACCOUNT_READS = {
+    'usage.list': async (account, p) => {
+      const { entries, next } = await ledger.usage(account.id, { limit: p.limit ?? 50, before: p.before ?? null });
+      return { entries: entries.map(({ offering_id, amount, ...e }) => ({ ...e, offering: offering_id, charge: amount })), next };
+    },
+    'credits.list': async (account) => ledger.credits(account.id, { limit: P.LIMITS.ACCOUNT_LIST_MAX }),
+    'sessions.list': async (account, _p, cred) => ledger.sessions(account.id, cred.value, { limit: P.LIMITS.ACCOUNT_LIST_MAX }),
+    // what this gateway enforces: the same constants its limiters use
+    limits: async () => ({
+      requests_per_minute: ACCOUNT_REQUESTS_PER_MINUTE, concurrent_requests: ACCOUNT_CONCURRENT_REQUESTS, account_ops_per_minute: ACCOUNT_OPS_PER_MINUTE,
+      first_token_timeout_ms: t.firstToken, total_timeout_ms: t.total, max_request_bytes: P.LIMITS.MAX_REQUEST_BYTES,
+      session_ttl_ms: SESSION_TTL_MS,
+    }),
+  };
+  async function opAccountRead(ctx, account) {
+    if (!accountReadLimiter.take(account.id).ok) return refuseEarly(ctx, ERR.RATE_LIMITED);
+    let d;
+    try {
+      d = await ACCOUNT_READS[ctx.request.op](account, ctx.request.payload, ctx.request.cred);
+    } catch (e) {
+      return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.INTERNAL);
+    }
+    return opResultFrame(ctx, d);
+  }
+
+  /**
+   * session.end: sign out the asking session. Before G1, so that asking again (its session is over by then) or from a
+   * suspended account gets the same answer, which says nothing about whether the token was ever valid. Only a holder of
+   * a live token changes anything, once, so it needs no replay record and no limiter. An answer already coming in is
+   * finished and charged as usual.
+   */
+  async function opEndSession(ctx) {
+    const { cred } = ctx.request;
+    if (cred?.kind !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
+    try {
+      return opResultFrame(ctx, await ledger.endSession(cred.value));
+    } catch (e) {
+      return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.INTERNAL);
+    }
+  }
+
+  /**
+   * sessions.end_all: sign out everywhere, once per request_id (opOnce). An answer already coming in is finished and
+   * charged as usual. A resend after it is auth_failed (its own session ended too), which a client reads as signed out.
+   */
+  async function opEndSessions(ctx, account) {
+    try {
+      return opResultFrame(ctx, await ledger.endSessions(account.id));
+    } catch (e) {
+      return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.INTERNAL);
+    }
   }
 
   async function opTask(ctx, account) {
@@ -1278,6 +1350,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
    */
   async function drain() {
     draining = true;
+    ledger.stopUsage?.(); // history reads never hold a drain (requests in flight do)
     gwProbe.stop(); // E5: no gateway probe runs during or after the drain
     log('draining', { inflight: inflight.size });
     // Policy (2026-12-15): a release pauses service for at most 10 min. Requests still running when that bound
