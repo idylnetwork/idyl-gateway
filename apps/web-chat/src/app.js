@@ -7,7 +7,8 @@ import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf } from './cha
 import { openHistory, memoryHistory, titleOf } from './history.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
-import { h, mark, $, fmtMicro } from './dom.js';
+import { h, mark, $, fmtMicro, scoreBadge } from './dom.js';
+import { groupModels, modelName, scoreOf, scoreText } from './model-info.js';
 import { createAccountApi } from './account-api.js';
 import { createAccountView, SECTIONS, sectionOf } from './account-view.js';
 import * as T from './text.js';
@@ -28,7 +29,7 @@ globalThis.idyl = Object.freeze({
 const state = {
   gateway: null, gw: { state: 'checking', code: null, record: null },
   session: null, account: null, offerings: [], methods: ['wallet'],
-  history: null, convs: [], conv: null, pref: { offering: null, effort: null, cap: DEFAULT_CAP }, abort: null,
+  history: null, kept: new Set(), convs: [], conv: null, pref: { offering: null, effort: null, cap: DEFAULT_CAP }, abort: null,
 };
 
 function loadSession() {
@@ -164,13 +165,14 @@ async function afterSignIn(created = false) {
   if (created) notice(T.RECOVERY_NOTICE);
   renderTop();
   renderSide();
-  openConv(state.convs[0]?.id ?? null);
+  openConv(state.convs.reduce((a, c) => (a && a.updatedAt >= c.updatedAt ? a : c), null)?.id ?? null); // the latest, not the first pinned
   showSection();
 }
 
 // ---- sections -------------------------------------------------------------------------------------------------
 // The address's #part names the section (so a link can open one); after sign-in with none: Home.
 function showSection() {
+  closeMenu();
   const id = sectionOf(globalThis.location.hash);
   for (const a of document.querySelectorAll('#sections a')) {
     if (a.dataset.section === id) a.setAttribute('aria-current', 'page');
@@ -207,6 +209,10 @@ function shell(config) {
     desktop: ['M8 4H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-4M12 8v5m-3-3 3 3 3-3M7 21h10', 12, 4],
     new: ['M12 4H7a4 4 0 0 0-4 4v9a4 4 0 0 0 4 4h9a4 4 0 0 0 4-4v-5M17 7l-7 7-2 1 1-2 7-7', 20, 3],
     expand: ['m6 9 6 6 6-6'],
+    kept: ['M6 11h12v9H6ZM8.5 11V7.5a3.5 3.5 0 0 1 7 0V11', 12, 15.5],
+    pin: ['M9 3h6l-1 7 4 4H6l4-4ZM12 14v7'],
+    more: ['M5 12h.01M12 12h.01M19 12h.01'],
+    trash: ['M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6'],
   };
   const icon = (id) => {
     const [outline, x, y] = glyphs[id];
@@ -227,6 +233,7 @@ function shell(config) {
     }
     return svg;
   };
+  state.icon = icon;
   const link = (id, name, href) => h('a', {
     href, title: name, 'aria-label': name,
     ...(href.startsWith('#') ? { dataset: { section: id } } : { target: '_blank', rel: 'noopener noreferrer' }),
@@ -269,11 +276,6 @@ function shell(config) {
   const labels = { none: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
   const order = Object.keys(labels);
   const presentChoices = () => {
-    const offerings = new Map(state.offerings.map((o) => [o.id, o]));
-    for (const option of model.options) {
-      const item = offerings.get(option.value);
-      if (item) option.textContent = item.model + (item.tier && item.tier !== 'standard' ? ' · ' + item.tier : '');
-    }
     model.title = model.selectedOptions[0]?.textContent || 'Model';
     const levels = Array.from(effort.options, (o) => o.value).filter(Boolean);
     effortWrap.hidden = !model.value;
@@ -305,7 +307,8 @@ function shell(config) {
         h('div', { id: 'side-chat', class: 'wc-side-chat', hidden: true },
           h('button', { class: 'wc-new', type: 'button', onclick: () => { openConv(null); $('#prompt').focus(); } }, icon('new'), 'New chat'),
           h('div', { class: 'wc-history-title', text: 'Conversations' }),
-          h('nav', { id: 'convs', class: 'wc-convs', 'aria-label': 'Conversations' }))),
+          h('nav', { id: 'convs', class: 'wc-convs', 'aria-label': 'Conversations' }),
+          h('div', { id: 'convs-foot', class: 'wc-kept' }))),
       h('main', { class: 'wc-main' },
         h('header', { id: 'top', class: 'wc-top' }),
         h('div', { id: 'notice', class: 'wc-notice', hidden: true, role: 'status' }),
@@ -368,6 +371,7 @@ function wasUnsure() {
 }
 
 function leaveAccount(text = null) {
+  closeMenu();
   state.leftText = text;
   state.abort?.abort(); // an answer still coming in belongs to the account that leaves
   saveSession(null);
@@ -456,15 +460,98 @@ function emailForm() {
 
 // ---- conversations ----------------------------------------------------------------------------------------------
 function renderSide() {
-  $('#convs').replaceChildren(...state.convs.map((c) => h('button', { type: 'button', class: `wc-conv${state.conv?.id === c.id ? ' is-on' : ''}`, onclick: () => openConv(c.id), title: c.title, text: c.title })));
+  const at = menu?.el.contains(document.activeElement) ? menu.opener : document.activeElement;
+  const focused = at?.closest('.wc-row')?.dataset.conv;
+  const button = at?.classList.contains('wc-more') ? '.wc-more' : '.wc-conv';
+  closeMenu();
+  $('#convs').replaceChildren(...state.convs.map((c) => h('div', { class: `wc-row${state.conv?.id === c.id ? ' is-on' : ''}${c.pinnedAt ? ' is-pinned' : ''}`, dataset: { conv: c.id } },
+    h('button', { type: 'button', class: 'wc-conv', onclick: () => openConv(c.id), title: c.title, 'aria-current': state.conv?.id === c.id ? 'true' : null }, c.pinnedAt ? [state.icon('pin'), h('span', { class: 'sr', text: 'Pinned: ' })] : null, c.title),
+    h('button', { type: 'button', class: 'wc-more', title: 'Pin or delete', 'aria-label': `Pin or delete: ${c.title}`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (ev) => openMenu(c, ev.currentTarget) }, state.icon('more')))));
+  if (focused) document.querySelector(`.wc-row[data-conv="${focused}"] ${button}`)?.focus();
+  const kept = state.history.persistent;
+  $('#convs-foot').replaceChildren(
+    h('span', { title: kept ? T.HISTORY_NOTE : null, text: kept ? T.KEPT_HERE : T.NOT_KEPT }),
+    state.convs.length ? h('button', { type: 'button', id: 'delete-all', title: 'Delete every conversation kept in this browser', onclick: deleteAll }, state.icon('trash'), 'Delete all') : '');
+}
+
+// The menu of one conversation: pin or delete. Closed by a choice, a click elsewhere, Escape, Tab, scrolling the list, a new width or leaving the chat.
+let menu = null;
+function closeMenu(refocus = false) {
+  if (!menu) return;
+  const { el, opener, off } = menu;
+  menu = null;
+  off.abort();
+  el.remove();
+  opener.setAttribute('aria-expanded', 'false');
+  if (refocus) opener.focus();
+}
+
+function openMenu(c, opener) {
+  const again = menu?.opener === opener;
+  closeMenu();
+  if (again) return;
+  const item = (id, icon, name, fn) => h('button', { type: 'button', role: 'menuitem', id, onclick: () => { closeMenu(true); fn(c); } }, state.icon(icon), name);
+  const el = h('div', { class: 'wc-menu', role: 'menu', 'aria-label': c.title }, item('pin-conv', 'pin', c.pinnedAt ? 'Unpin' : 'Pin', togglePin), item('delete-conv', 'trash', 'Delete', deleteConv));
+  $('#side-chat').append(el);
+  const at = opener.getBoundingClientRect();
+  const { innerWidth: w, innerHeight: hh } = globalThis;
+  el.style.left = `${Math.max(8, Math.min(at.left, w - el.offsetWidth - 8))}px`;
+  el.style.top = `${at.bottom + 4 + el.offsetHeight > hh - 8 ? at.top - 4 - el.offsetHeight : at.bottom + 4}px`;
+  opener.setAttribute('aria-expanded', 'true');
+  const off = new AbortController();
+  const on = (type, fn) => globalThis.addEventListener(type, fn, { capture: true, signal: off.signal });
+  menu = { el, opener, off };
+  on('pointerdown', (ev) => { if (!el.contains(ev.target) && !opener.contains(ev.target)) closeMenu(); });
+  on('scroll', (ev) => { if (ev.target.contains(opener)) closeMenu(); }); // not the thread, which scrolls by itself while an answer comes in
+  on('resize', () => { if (globalThis.innerWidth !== w) closeMenu(); }); // a phone's keyboard going away changes only the height
+  on('keydown', (ev) => {
+    const items = [...el.children];
+    const i = items.indexOf(document.activeElement);
+    if (ev.key === 'Escape' || ev.key === 'Tab') { ev.preventDefault(); closeMenu(true); } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); items[(i + 1) % items.length].focus(); }
+  });
+  el.firstChild.focus({ preventScroll: true });
+}
+
+async function togglePin(conv) {
+  const { session } = state;
+  const pinnedAt = conv.pinnedAt ? undefined : Date.now();
+  let convs;
+  try {
+    // only the pin changes: another tab may have kept newer messages
+    if (await state.history.update(conv.id, (old) => ({ ...old, pinnedAt }))) { if (state.conv?.id === conv.id) state.conv.pinnedAt = pinnedAt; } else notice(T.DELETED_ELSEWHERE);
+    convs = await state.history.list(session.account_id);
+  } catch { return notice(T.NOT_SAVED); }
+  if (state.session !== session) return; // signed out meanwhile
+  state.convs = convs;
+  renderSide();
+}
+
+async function deleteConv(conv) {
+  const { session } = state;
+  const open = () => state.conv?.id === conv.id;
+  if (state.abort && open()) return notice(T.STILL_ANSWERING); // it would be saved again when it ends
+  if (!globalThis.confirm(`Delete “${conv.title}” from this browser? This cannot be undone.`)) return;
+  let convs;
+  try {
+    await state.history.remove(conv.id);
+    convs = await state.history.list(session.account_id);
+  } catch { return notice(T.NOT_SAVED); }
+  if (state.session !== session) return; // signed out meanwhile
+  state.convs = convs;
+  if (!open()) return renderSide();
+  await openConv(null);
+  $('#prompt').focus();
 }
 
 async function openConv(id) {
-  if (state.abort) return notice('An answer is still coming in. Stop it first.');
+  if (state.abort) return notice(T.STILL_ANSWERING);
   const { session } = state;
   const conv = id ? await state.history.get(id) : null;
   if (state.session !== session) return; // signed out meanwhile
   state.conv = conv;
+  if (conv) state.kept.add(conv.id);
+  // Kept while its answer was still coming in, and the page was closed: that answer was cut off.
+  for (const m of conv?.messages ?? []) if (m.pending) Object.assign(m, { pending: false, error: 'cut', label: 'cut' });
   if (state.conv) {
     state.pref.offering = state.offerings.some((o) => o.id === state.conv.offering) ? state.conv.offering : state.pref.offering;
     state.pref.effort = state.conv.effort ?? null; // null = Auto: never the last conversation's effort
@@ -479,18 +566,30 @@ function newConv(text) {
   return { id: globalThis.crypto.randomUUID(), accountId: state.session.account_id, title: titleOf(text), createdAt: now, updatedAt: now, offering: state.pref.offering, effort: state.pref.effort, capMicro: state.pref.cap, messages: [] };
 }
 
-async function save(conv) {
+/** Keeps the conversation. One that was kept before is only changed, never brought back after a delete in another tab. */
+async function keep(conv) {
   conv.updatedAt = Date.now();
-  await state.history.put(conv);
+  if (!state.kept.has(conv.id)) {
+    await state.history.put(conv);
+    state.kept.add(conv.id);
+    return true;
+  }
+  return await state.history.update(conv.id, (old) => ({ ...conv, pinnedAt: old.pinnedAt })) !== null;
+}
+
+async function save(conv) {
+  if (!await keep(conv)) notice(T.DELETED_ELSEWHERE);
   state.convs = await state.history.list(state.session.account_id);
   renderSide();
 }
 
 async function deleteAll() {
+  if (state.abort) return notice(T.STILL_ANSWERING); // it would be saved again when it ends
   if (!globalThis.confirm('Delete every conversation kept in this browser? This cannot be undone.')) return;
-  await state.history.clear();
+  try { await state.history.clear(); } catch { return notice(T.NOT_SAVED); }
   state.convs = [];
-  openConv(null);
+  await openConv(null);
+  if (!$('#view-chat').hidden) $('#prompt').focus();
 }
 
 // ---- thread -----------------------------------------------------------------------------------------------------
@@ -504,21 +603,35 @@ function renderThread() {
       h('div', { class: 'wc-examples' }, T.EXAMPLE_PROMPTS.map((p) => h('button', { type: 'button', class: 'wc-example', onclick: () => { const ta = $('#prompt'); ta.value = p; ta.focus(); }, text: p })))));
     return;
   }
-  t.replaceChildren(...conv.messages.map(messageEl));
+  const open = new Set([...t.querySelectorAll('.wc-think[open]')].map((el) => el.closest('[data-id]').dataset.id)); // stays as the reader left it
+  t.replaceChildren(...conv.messages.map((m) => messageEl(m, open.has(m.id))));
   t.scrollTop = t.scrollHeight;
 }
 
-function messageEl(m) {
+const seconds = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
+/** What a pending answer is doing now, with the time it has taken. */
+const pendingWord = (m) => (m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
+const pendingTime = (m) => (m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
+const pendingEl = (m) => h('span', { class: 'wc-pending', 'aria-live': 'off' }, h('span', {}, h('span', { class: 'wc-doing', text: pendingWord(m) }), h('span', { class: 'wc-dots', text: '...' }), h('span', { class: 'wc-time tnum', text: pendingTime(m) })));
+const thoughtText = (m) => (m.pending && !m.content.trim() ? 'Thinking' : m.thinkingMs >= 1000 ? `Thought for ${seconds(m.thinkingMs)}` : 'Thinking');
+
+/** The model's thinking: open while it thinks, closed once the answer starts. */
+function thinkingEl(m, open) {
+  return h('details', { class: 'wc-think', open, 'aria-live': 'off' }, h('summary', { text: thoughtText(m) }), h('div', { class: 'wc-think-text', tabindex: '0', role: 'group', 'aria-label': 'The model’s thinking', text: m.thinking }));
+}
+
+function messageEl(m, open = false) {
   if (m.role === 'user') return h('div', { class: 'chat-msg is-user', dataset: { id: m.id } }, h('div', { class: 'chat-text', text: m.content }));
   const cls = ['chat-msg', 'is-assistant', m.pending ? 'is-pending' : '', m.label ? `is-${m.label}` : '', m.error ? 'is-error' : ''].join(' ');
   const body = m.content ? markdownEl(document, m.content) : h('div', { class: 'chat-text' });
   const foot = [];
-  if (m.pending) foot.push(h('span', { class: 'wc-pending', text: 'Answering…' }));
+  if (m.pending) foot.push(pendingEl(m));
   if (m.label) foot.push(h('span', { class: `wc-badge is-${m.label}`, title: [T.LABEL_TITLE[m.label], T.PROOF_TEXT[m.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[m.label] }));
   if (Number.isSafeInteger(m.charge)) foot.push(h('span', { class: 'wc-charge tnum', text: `Charged ${fmtMicro(m.charge)}` }));
   if (m.evidence) foot.push(evidenceEl(m));
   const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing ? `${T.refusalText(m.error)} Nothing was sent.` : T.refusalText(m.error)) : m.error === 'stopped' ? h('p', { class: 'muted', text: 'Stopped.' }) : null;
-  return h('div', { class: cls, dataset: { id: m.id } }, body, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
+  const silent = !m.pending && !m.error && m.thinking && !m.content.trim() ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
+  return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, body, silent, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
 }
 
 function evidenceEl(m) {
@@ -570,7 +683,16 @@ function composer() {
 function renderComposer() {
   const model = $('#model');
   if (!model) return;
-  model.replaceChildren(...(state.offerings.length ? state.offerings.map((o) => h('option', { value: o.id, selected: o.id === state.pref.offering, text: `${o.model}${o.tier && o.tier !== 'standard' ? ` · ${o.tier}` : ''} · ${fmtMicro(o.price_out)}/M out` })) : [h('option', { value: '', text: 'No models available' })]));
+  // Themed lists draw the brain and the note; a plain system list shows only text, so there the score is a word.
+  const themed = globalThis.CSS?.supports('appearance', 'base-select');
+  model.replaceChildren(...(state.offerings.length ? groupModels(state.offerings).map((g) => h('optgroup', { label: g.title, title: g.note },
+    themed ? h('legend', {}, g.title, h('small', { text: g.note })) : null,
+    g.items.map((o) => {
+      const score = scoreOf(o);
+      const props = { value: o.id, selected: o.id === state.pref.offering };
+      if (!themed) return h('option', props, modelName(o) + (score === null ? '' : ` (intelligence ${score})`));
+      return h('option', { ...props, title: scoreText(o) || null }, h('span', {}, o.model, h('span', { class: 'wc-tier', text: modelName(o).slice(o.model.length) })), scoreBadge(o));
+    }))) : [h('option', { value: '', text: 'No models available' })]));
   const off = state.offerings.find((o) => o.id === state.pref.offering);
   const levels = effortsOf(off);
   $('#effort-wrap').hidden = levels.length === 0;
@@ -612,30 +734,63 @@ async function send() {
   const session = state.session;
   state.abort = new AbortController();
   renderComposer();
+  let live = null; // the reply being written
+  const shown = () => live && document.querySelector(`[data-id="${live.id}"]`);
+  const status = () => { // the dots' own element is left alone, so their animation runs on
+    const el = shown()?.querySelector('.wc-pending');
+    if (!el) return;
+    el.querySelector('.wc-doing').textContent = pendingWord(live);
+    el.querySelector('.wc-time').textContent = pendingTime(live);
+  };
+  const follow = (t, fn) => { const near = t && t.scrollHeight - t.scrollTop - t.clientHeight < 160; fn(); if (near) t.scrollTop = t.scrollHeight; };
+  // Thinking comes in thousands of small pieces: written at most ten times a second, always onto the one text node.
+  let thinkTimer = null;
+  const writeThinking = () => {
+    clearTimeout(thinkTimer);
+    thinkTimer = null;
+    const box = shown()?.querySelector('.wc-think-text');
+    if (box) follow($('#thread'), () => follow(box, () => box.firstChild.appendData(live.thinking.slice(box.firstChild.length))));
+  };
+  let started = false;
   const pending = state.chat.send({
     conv, offering: off, text, effort: state.pref.effort, signal: state.abort.signal,
-    onDelta: (_d, reply) => {
-      const el = document.querySelector(`[data-id="${reply.id}"]`);
+    onThinking: (_d, reply) => {
+      if (shown()?.querySelector('.wc-think')) thinkTimer ??= setTimeout(writeThinking, 100);
+      else follow($('#thread'), () => shown()?.replaceWith(messageEl(reply, !reply.content.trim())));
+    },
+    onDelta: (d, reply) => {
+      const el = shown();
+      if (!started && d.trim()) { // the answer starts: the thinking folds away
+        started = true;
+        if (thinkTimer) writeThinking();
+        const think = el?.querySelector('.wc-think');
+        if (think) { think.open = false; think.querySelector('summary').textContent = thoughtText(reply); }
+        status();
+      }
       const target = el?.querySelector('.chat-text');
       if (target) { if (!target.classList.contains('is-md')) target.classList.add('is-md'); streamInto(target, reply.content); }
       const t = $('#thread');
       if (t && t.scrollHeight - t.scrollTop - t.clientHeight < 160) t.scrollTop = t.scrollHeight;
     },
   });
+  live = conv.messages.at(-1);
   renderThread();
+  const timer = setInterval(status, 1000);
   let reply;
   try {
     reply = await pending;
   } catch (e) {
     notice(e?.message || 'The message could not be sent.');
   }
+  clearInterval(timer);
+  clearTimeout(thinkTimer);
   state.abort = null;
   if (state.session !== session) { // signed out meanwhile: keep the text in its own history, touch nothing on screen
-    await state.history.put(conv);
+    await keep(conv);
     return renderComposer();
   }
   if (reply?.error === 'auth_failed') {
-    await state.history.put(conv);
+    await keep(conv);
     return leaveAccount(T.refusalText('auth_failed'));
   }
   if (Number.isSafeInteger(reply?.balanceAfter) && state.account) state.account.balance_usd_micro = reply.balanceAfter;
@@ -647,7 +802,10 @@ async function send() {
 
 // ---- verify panel -----------------------------------------------------------------------------------------------
 function verifyDialog() {
-  return h('dialog', { id: 'verify', class: 'wc-verify', 'aria-labelledby': 'verify-title' },
+  // A click beside the window closes it too. The press must start there as well: selecting text and letting go outside does not.
+  const beside = (ev) => { const r = ev.currentTarget.getBoundingClientRect(); return ev.target === ev.currentTarget && (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom); };
+  let pressed = false;
+  return h('dialog', { id: 'verify', class: 'wc-verify', 'aria-labelledby': 'verify-title', onpointerdown: (ev) => { pressed = beside(ev); }, onclick: (ev) => { if (pressed && beside(ev)) ev.currentTarget.close(); } },
     h('div', { class: 'wc-verify-head' }, h('h2', { id: 'verify-title', text: T.VERIFY_TEXT.title }), h('button', { type: 'button', class: 'wc-link', onclick: () => $('#verify').close(), text: 'Close' })),
     h('div', { id: 'verify-body' }));
 }

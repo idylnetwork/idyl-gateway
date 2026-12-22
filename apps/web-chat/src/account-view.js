@@ -1,8 +1,9 @@
 // The account console's screens: markup only. Data and refusals come from account-api.js, looks from
 // styles/account.css (classes ac-*). Each screen: "Loading…", then its content, or the message with "Try again".
-import { h, fmtMicro } from './dom.js';
+import { h, fmtMicro, scoreBadge } from './dom.js';
 import { CAP_CHOICES, DEFAULT_CAP, NO_LIMIT } from './chat.js';
 import * as T from './text.js';
+import { INDEX_NAME, contextText, groupModels, modelName } from './model-info.js';
 
 export const SECTIONS = Object.freeze([
   { id: 'home', name: 'Home' }, { id: 'chat', name: 'Chat' }, { id: 'models', name: 'Models', detail: { id: 'keys', name: 'API keys' } },
@@ -92,28 +93,38 @@ function chargeChart(requests) {
     h('figure', {}, svg, h('figcaption', {}, 'Charge per request', h('span', { text: 'Newest →' }))));
 }
 
+const EFFORT = { none: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
+/** ['low', 'high', 'max'] → "Low to Max", every level in its tooltip. */
+function effortRange(levels) {
+  if (!levels.length) return h('span', { class: 'muted', title: 'This model uses its own default.', text: 'Fixed' });
+  const names = levels.map((l) => (levels.length === 2 && levels[0] === 'none' && l !== 'none' ? 'On' : EFFORT[l] ?? l));
+  return h('span', { title: names.join(', '), text: names.length === 1 ? names[0] : names[0] + (names.length === 2 ? ' or ' : ' to ') + names.at(-1) });
+}
+
 function catalogView(models, useModel) {
   const search = h('input', { type: 'search', placeholder: 'Search models', 'aria-label': 'Search models' });
   const available = h('input', { type: 'checkbox' });
-  const results = h('div', { class: 'ac-results' });
+  const results = h('div', { class: 'ac-groups' });
   const refresh = () => {
     const q = search.value.trim().toLowerCase();
     const list = models.filter((m) => (!available.checked || m.available) &&
       [m.model, m.id, m.tier].some((value) => value?.toLowerCase().includes(q)));
-    results.replaceChildren(list.length ? table('Models', ['Model', 'Input', 'Output', 'Context', 'Reasoning effort', 'Status', 'Use'], list.map((m) => [
-      h('span', { class: 'ac-model' }, m.tier === 'standard' ? m.model : m.model + ' · ' + m.tier, h('code', { text: m.id })),
-      fmtMicro(m.price_in_micro), fmtMicro(m.price_out_micro),
-      m.context_window ? num(m.context_window) + ' tokens' : 'Not stated',
-      m.efforts.length ? m.efforts.join(', ') : 'Not adjustable',
-      h('span', { class: m.available ? 'ac-ok' : 'muted', text: m.available ? 'Available' : 'Unavailable' }),
-      m.available ? h('button', { type: 'button', class: 'btn-ghost btn-sm', 'aria-label': 'Chat with ' + m.model, onclick: () => useModel(m.id), text: 'Chat' }) : '—',
-    ])) : h('p', { class: 'ac-empty', role: 'status', text: 'No matching models. Try another name or change the filter.' }));
+    results.replaceChildren(...(list.length ? groupModels(list).map((g) => h('section', { class: 'ac-results', dataset: { group: g.key } },
+      h('div', { class: 'ac-group' }, h('h2', { text: g.title }), note(g.note)),
+      table(g.title + ' models', ['Model', 'Input', 'Output', 'Context', 'Reasoning effort', 'Status', 'Use'], g.items.map((m) => [
+        h('span', { class: 'ac-model' }, m.model, scoreBadge(m)),
+        fmtMicro(m.price_in_micro), fmtMicro(m.price_out_micro),
+        m.context_window ? h('span', { title: num(m.context_window) + ' tokens, input and output together', text: contextText(m.context_window) }) : '—',
+        effortRange(m.efforts),
+        h('span', { class: m.available ? 'ac-ok' : 'muted', text: m.available ? 'Available' : 'Unavailable' }),
+        m.available ? h('button', { type: 'button', class: 'btn-ghost btn-sm', 'aria-label': 'Chat with ' + modelName(m), onclick: () => useModel(m.id), text: 'Chat' }) : '—',
+      ])))) : [h('p', { class: 'ac-results ac-empty', role: 'status', text: 'No matching models. Try another name or change the filter.' })]));
   };
   search.addEventListener('input', refresh);
   available.addEventListener('change', refresh);
   refresh();
   return [
-    note('Prices are per 1 million tokens. Each request is charged to your balance.'),
+    note('Prices are per 1 million tokens; cached input costs the same as other input. The number beside a model is its intelligence score (' + INDEX_NAME + '): higher is better.'),
     h('div', { class: 'ac-filters' }, search, h('label', {}, available, 'Available only')),
     results,
   ];

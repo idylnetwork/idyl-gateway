@@ -1,5 +1,7 @@
 // Small DOM and formatting helpers. DOM nodes only: a string becomes text, never HTML (the page's CSP has Trusted
 // Types with no policy).
+import { BRAIN_PATHS, scoreOf, scoreText } from './model-info.js';
+
 const SVG = 'http://www.w3.org/2000/svg';
 
 export function h(tag, props, ...children) {
@@ -35,6 +37,22 @@ export function mark(size = 26) {
   c.setAttribute('class', 'sun');
   svg.append(p, c);
   return svg;
+}
+
+/** The brain and an offering's intelligence score, explained on hover and to screen readers; null without a score. */
+export function scoreBadge(o) {
+  const n = scoreOf(o);
+  if (n === null) return null;
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of BRAIN_PATHS) {
+    const p = document.createElementNS(SVG, 'path');
+    p.setAttribute('d', d);
+    svg.append(p);
+  }
+  // The number is drawn by the stylesheet, so that the closed model list, which repeats an option's text, shows only the name.
+  return h('span', { class: 'wc-score', role: 'img', 'aria-label': scoreText(o), title: scoreText(o), dataset: { n } }, svg);
 }
 
 export const $ = (sel) => document.querySelector(sel);

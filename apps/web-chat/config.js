@@ -18,5 +18,5 @@ export const RELEASE_THRESHOLD = 1;
  * browser that has seen a newer list also keeps that version (localStorage), but a private window or cleared storage
  * starts again from this floor.
  */
-export const MIN_LIST_VERSION = 2;
+export const MIN_LIST_VERSION = 4;
 export const SIMULATED = false;

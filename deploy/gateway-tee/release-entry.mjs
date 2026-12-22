@@ -31,9 +31,23 @@ export function canonicalJson(v) {
 }
 export const composeHash = (appComposeJson) => createHash('sha256').update(appComposeJson, 'utf8').digest('hex');
 
+/**
+ * The init script Phala adds to every CVM it creates or updates since 2026-12-22 (seen on a new empty CVM; without it
+ * the compose hash Phala computes is another one). It runs in the measured guest before the containers: it checks a
+ * signature on the host's optional .user-config file and replaces that file with {} when the check fails. The gateway
+ * neither mounts nor reads that file. Pinned byte for byte: another text is refused here, and a change at Phala stops
+ * `upgrade.mjs` before it touches the CVM.
+ */
+export const HOST_INIT_SCRIPT_SHA256 = '31bdb7e71f97cdfdbb9360976dfc7bc30edfb4cce58cbfe43e9481db6a5dd605';
+export function hostInitScript() {
+  const text = readFileSync(join(here, 'host-init-script.txt'), 'utf8');
+  if (createHash('sha256').update(text, 'utf8').digest('hex') !== HOST_INIT_SCRIPT_SHA256) throw new Error('host-init-script.txt is not the pinned script');
+  return text;
+}
+
 const PHALA_DEFAULTS = {
   features: ['kms', 'tproxy-net'],
-  init_script: [],
+  init_script: [hostInitScript()],
   key_provider: 'kms',
   local_key_provider_enabled: false,
   manifest_version: '3',

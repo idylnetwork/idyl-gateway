@@ -37,10 +37,11 @@ export function turns(messages) {
 }
 
 /** Reads checked frames into deltas and one end summary (Desktop frames.js). */
-export async function readFrames(frames, end, onDelta) {
+export async function readFrames(frames, end, onDelta, onThinking = () => {}) {
   for await (const f of frames) {
     if (f?.t === 'data') {
       end.data++;
+      if (typeof f.d?.reasoning === 'string' && f.d.reasoning) onThinking(f.d.reasoning);
       const text = typeof f.d?.content === 'string' ? f.d.content : '';
       if (text) onDelta(text);
     } else if (f?.t === 'error') end.error = String(f.code || 'internal');
@@ -61,7 +62,7 @@ const capOf = (v) => (v === NO_LIMIT ? null : v);
 
 /**
  * createChat({ gateway, credential: () => cred|null, balance: () => micro|null, now })
- *   .send({ conv, offering, text, effort, onDelta }) → the reply message (also appended to conv.messages)
+ *   .send({ conv, offering, text, effort, onDelta, onThinking }) → the reply message (also appended to conv.messages)
  *   conv: { id, messages: [], capMicro (number|'none'), taskId?, gwCap?, spentMicro? } (mutated; the caller saves it)
  */
 export function createChat({ gateway, credential, balance = () => null, now = Date.now, newId = () => globalThis.crypto.randomUUID() }) {
@@ -87,7 +88,7 @@ export function createChat({ gateway, credential, balance = () => null, now = Da
   /** What this conversation may still spend: the cap minus its spend (none: no limit). */
   const roomOf = (conv) => (conv.capMicro === NO_LIMIT ? null : Math.max(0, conv.capMicro - (conv.taskSpent || 0)));
 
-  async function send({ conv, offering, text, effort = null, onDelta = () => {}, signal }) {
+  async function send({ conv, offering, text, effort = null, onDelta = () => {}, onThinking = () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
@@ -118,14 +119,29 @@ export function createChat({ gateway, credential, balance = () => null, now = Da
         const end = newEnd();
         let thrown = null;
         let it = null;
+        let started = false; // the answer itself, not blank lines before the thinking
         try {
           it = gateway.chat(payload, { credential: cred, signal });
           reply.requestId = it.requestId;
-          await readFrames(it, end, (d) => { reply.content += d; onDelta(d, reply); });
+          // The model's thinking is shown and kept beside the answer; it is never sent back as part of the conversation.
+          await readFrames(it, end, (d) => {
+            if (!started && d.trim()) {
+              started = true;
+              if (reply.thinkingFrom) reply.thinkingMs = now() - reply.thinkingFrom;
+            }
+            reply.content += d;
+            onDelta(d, reply);
+          }, (d) => {
+            reply.thinkingFrom ??= now();
+            if (started) reply.thinkingMs ??= 0; // thinking after the answer began: its time is not told apart
+            reply.thinking = (reply.thinking ?? '') + d;
+            onThinking(d, reply);
+          });
         } catch (e) {
           thrown = e;
         }
         if (it?.requestId) reply.requestId = it.requestId;
+        if (reply.thinkingFrom) reply.thinkingMs ??= now() - reply.thinkingFrom;
         if (end.settlement?.task) conv.taskSpent = end.settlement.task.spent;
         if (end.settlement && Number.isSafeInteger(end.settlement.balance_after)) reply.balanceAfter = end.settlement.balance_after;
         if (end.settlement) reply.charge = end.settlement.charge;

@@ -8,6 +8,9 @@ function req(r) {
   return new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
 }
 
+/** Pinned conversations first (the last pinned on top), then the newest. */
+const byPlace = (a, b) => (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) || b.updatedAt - a.updatedAt;
+
 /** IndexedDB history; memoryHistory() when IndexedDB is not there (a private window that refuses it, tests). */
 export async function openHistory(idb = globalThis.indexedDB) {
   if (!idb) return memoryHistory();
@@ -27,10 +30,19 @@ export async function openHistory(idb = globalThis.indexedDB) {
     persistent: true,
     async list(accountId) {
       const all = await req(tx('readonly').index('account').getAll(accountId));
-      return all.sort((a, b) => b.updatedAt - a.updatedAt);
+      return all.sort(byPlace);
     },
     async get(id) { return (await req(tx('readonly').get(id))) ?? null; },
     async put(conv) { await req(tx('readwrite').put(JSON.parse(JSON.stringify(conv)))); },
+    /** Changes a kept conversation in one transaction: fn(kept) → what to keep. null: it is gone (deleted, maybe in another tab). */
+    async update(id, fn) {
+      const s = tx('readwrite');
+      const old = await req(s.get(id));
+      if (!old) return null;
+      const next = JSON.parse(JSON.stringify(fn(old)));
+      await req(s.put(next));
+      return next;
+    },
     async remove(id) { await req(tx('readwrite').delete(id)); },
     async clear() { await req(tx('readwrite').clear()); },
   };
@@ -41,9 +53,10 @@ export function memoryHistory() {
   const copy = (v) => JSON.parse(JSON.stringify(v));
   return {
     persistent: false,
-    async list(accountId) { return [...m.values()].filter((c) => c.accountId === accountId).sort((a, b) => b.updatedAt - a.updatedAt).map(copy); },
+    async list(accountId) { return [...m.values()].filter((c) => c.accountId === accountId).sort(byPlace).map(copy); },
     async get(id) { return m.has(id) ? copy(m.get(id)) : null; },
     async put(conv) { m.set(conv.id, copy(conv)); },
+    async update(id, fn) { if (!m.has(id)) return null; m.set(id, copy(fn(copy(m.get(id))))); return copy(m.get(id)); },
     async remove(id) { m.delete(id); },
     async clear() { m.clear(); },
   };

@@ -9,6 +9,7 @@
 // Loading = the promise is still pending. `message` is plain English, ready to show.
 // Money is integer USD micro-units (1_000_000 = $1), times are ms since 1970, both as the gateway gives them.
 import { refusalText, betaMailUrl } from './text.js';
+import { modelName } from './model-info.js';
 
 const DAY = 24 * 3600 * 1000;
 export const SUMMARY_DAYS = 7;
@@ -40,7 +41,7 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
   let models = null; // offering id → model name, for the history rows
   async function catalog() {
     const { offerings } = await gateway.op('catalog', {});
-    models = new Map(offerings.map((o) => [o.id, o.model]));
+    models = new Map(offerings.map((o) => [o.id, modelName(o)]));
     return offerings;
   }
 
