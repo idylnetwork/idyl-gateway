@@ -1,0 +1,20 @@
+{
+  "name": "@idyl/protocol",
+  "version": "0.0.0",
+  "private": true,
+  "description": "IDYL protocol v0: formats, codecs and test vectors shared by idyl-verify, the gateway enclave, the ledger, Desktop and the agent engine. Zero dependencies (vendored ML-KEM-768 and ML-DSA-65).",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.js",
+    "./fixture": "./test/fixture.js",
+    "./vectors/*": "./test/vectors/*"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "vectors": "node scripts/gen-vectors.mjs --write"
+  }
+}

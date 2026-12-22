@@ -1,0 +1,10 @@
+{
+  "name": "@idyl/anchor",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "IDYL state anchor: writer epoch and latest state version (R-G3, R-G9). No dependencies.",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test test/*.test.js" }
+}

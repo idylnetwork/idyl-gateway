@@ -1,0 +1,170 @@
+// Section 10 counters and the gateway's only logger. G5 / I1: no content anywhere.
+//
+// Both take names from fixed lists and values only as numbers or members of fixed enums, so no string that
+// came from a request (prompt, answer, upstream error body, account id, request id) can reach a log line or a
+// metric: anything outside the lists is dropped and counted as `dropped_field`.
+
+import { ERR } from './protocol.js';
+import { S } from './state.js';
+import { ADMIN_OPS, ADMIN_RESULTS } from './admin.js';
+
+const REASONS = new Set([...Object.values(ERR), 'ok']);
+const STATES = new Set(Object.values(S));
+const PROOFS = new Set(['valid', 'invalid', 'missing', 'none_partial', 'channel_only']);
+
+/** provider-tee's alert names from the stack outage drill; health.js says which of them page. */
+export const D_ALERTS = Object.freeze([
+  'provider_rate_limited', 'provider_quota_low', 'provider_request_failed', 'key_unauthorized', 'route_down_slow',
+  'route_probe_ok', 'recheck_kept_cached', 'tcb_grace_in_use', 'provider_state_write_failed',
+  'usage_record_ambiguous', 'usage_record_fetch_failed', 'usage_record_too_many_rows', 'measurement_admitted_by_rule',
+]);
+/** provider-tee's content-free log events (createProviders `log`); their fields pass only through the enums below. */
+export const D_LOG_EVENTS = Object.freeze([
+  'accepted_list_loaded', 'key_refused_shared_with_failed_machine', 'review_for_unconfigured_route', 'route_entries_dropped',
+  'route_recheck_due', 'slow_for_unconfigured_route_dropped',
+]);
+
+/** Section 10: counts by reason. Label values must be in the enum given. */
+const COUNTERS = Object.freeze({
+  refused: REASONS, // Refused, per guard / reason
+  ended: STATES, // end state reached
+  proof: PROOFS, // proof by value
+  unverified: null,
+  replays_refused: REASONS, // G7 / R-G8 refusals (expired, other release, in progress)
+  replays_answered: null, // R-G8 recorded result returned
+  usage_estimated: null, // usage estimated share (numerator)
+  usage_malformed: null, // U1: provider usage that was not two safe non-negative integers, treated as absent
+  usage_total: null, // denominator
+  draining_refused: null,
+  restarts_with_held_reservations: null, // set by the ledger at boot; listed here so the name exists
+  ledger_boot_retries: null, // maintenance.js: a transient no_service at boot, retried
+  alert_sink_sent: null, // O4: the gateway's own sender, removed 2026-12-16 (alerts.mjs sends): stays 0
+  alert_sink_dropped: null, // O4: as alert_sink_sent, stays 0
+  // a provider billing beyond a reservation (I4 loss) is alerted by the ledger, which sees the charge
+  // The gateway's own alerts, then the ledger's (onAlert types): section 10 "anchor mismatch or refused checkpoint",
+  // "restarts with held reservations", "provider bills beyond a reservation" are raised by the ledger and counted here.
+  alert: new Set([
+    'proof_invalid', 'proof_missing', 'provider_check_failure', 'anchor_unavailable', 'provider_evidence_too_large', 'provider_evidence_evicted',
+    'anchor_unreachable', 'anchor_back', 'checkpoint_failed', 'ledger_fenced', 'no_service',
+    'provider_billed_beyond_reservation', 'margin_cap_reached', 'implausible_provider_usage',
+    'implausible_provider_record', 'settle_without_count', 'restart_with_held_reservations',
+    'account_blocked_for_provider', 'ledger_task_failed',
+    // Ledger: record archive, snapshots and restore (policy (12)-(15)); `restored_with_held_reservations` renamed
+    'archive_failed', 'restored_from_snapshot', 'restored_held_reservations', 'rolled_back_to_snapshot', 'snapshots_off',
+    'snapshot_store_failed', 'snapshot_store_back', 'stale_restore_marker', 'unusable_provider_request_id',
+    // provider-tee (onAlert): quarantines and review states (G4, R-K1)
+    'machine_quarantined', 'route_quarantined', 'route_review_missing_rate', 'accepted_list_refused',
+    'accepted_list_conflict', 'key_banned', 'key_pool_exhausted', 'reconcile_loss', 'replay_store_failed', 'billing_public_ids_missing', 'accepted_archive_failed', 'maintenance_mode', 'vm_boot_id_missing', 'result_shape_refused',
+    // Gateway: R-C1 offering left out (price below its dearest route), R-G6 answer from a machine in its TCB grace, E5
+    // route down after first-token timeouts
+    'offering_price_below_cost', 'tcb_grace', 'own_refusal_store_failed',
+    // R-G3.6: the anchor did not take a release list the gateway accepted (anchor-wiring.js; offered again later)
+    'anchor_release_list_offer_failed', 'release_list_checker_refused',
+    'mail_send_failed', // email sign-in: the mail service did not take a code (mailer.js); a warning
+    'probe_key_missing', // a provider with pool keys and no probe key (boot)
+    'alert_sink_failed', // O4: a page alert could not be pushed (hybrid-only TLS refused, timeout, non-2xx); a warning
+    // provider-tee's usage_record_fetch_failed 3 times in a row (usage-streak.js); pages
+    'usage_record_fetch_failing',
+    // provider-tee, stack outage drill: were counted as dropped_field
+    ...D_ALERTS,
+  ]),
+  gateway_probe_failed: new Set(['rejected', 'rate_limited', 'error', 'check_failed']), // E5 gateway probe, no verdict
+  dropped_field: null,
+});
+
+/** An allow-listed alert name (COUNTERS.alert): the cron check's messages name nothing else (alert-sink.js isPageAlert). */
+export const isAllowedAlert = (name) => COUNTERS.alert.has(name);
+
+export function createCounters() {
+  const values = new Map();
+  let onAlert = null;
+  return {
+    inc(name, label = null, by = 1) {
+      const allowed = COUNTERS[name];
+      if (allowed === undefined || (allowed === null && label !== null) || (allowed && !allowed.has(label))) {
+        name = 'dropped_field';
+        label = null;
+      }
+      const key = label === null ? name : `${name}{${label}}`;
+      values.set(key, (values.get(key) || 0) + by);
+      if (name === 'alert' && onAlert) {
+        try {
+          onAlert(label, by); // O4: the alert sink (never awaits, never throws into the caller)
+        } catch {
+          /* never into the caller's path */
+        }
+      }
+    },
+    /** O4: one listener for allow-listed alert increments (main.js: the alert sink). */
+    setAlertListener(fn) {
+      onAlert = typeof fn === 'function' ? fn : null;
+    },
+    get(name, label = null) {
+      return values.get(label === null ? name : `${name}{${label}}`) || 0;
+    },
+    /** Prometheus-style text; every line is a fixed name, an enum label and a number. */
+    render() {
+      return [...values].map(([k, v]) => `idyl_gateway_${k.replace('{', '{reason="').replace('}', '"}')} ${v}`).join('\n') + '\n';
+    },
+    snapshot() {
+      return Object.fromEntries(values);
+    },
+  };
+}
+
+const EVENTS = new Set([
+  'boot',
+  'listening', 'route_speed_save_failed',
+  'request_end',
+  'draining',
+  'drained',
+  'boot_refused',
+  'alert',
+  'internal_error',
+  'drain_failed',
+  'admin_op',
+  'code_check', // main.js: a TEST staging compose skipped the code-hash boot check (code-hash.js isStagingCompose)
+  ...D_LOG_EVENTS,
+]);
+const FIELD_ENUMS = Object.freeze({
+  state: STATES,
+  reason: REASONS,
+  proof: PROOFS,
+  alert: COUNTERS.alert,
+  admin_op: new Set(ADMIN_OPS),
+  admin_result: new Set(ADMIN_RESULTS),
+  code_check: new Set(['staging']),
+  phase: new Set(['open', 'auth', 'reserve', 'route', 'verify', 'forward', 'stream', 'settle', 'boot', 'drain', 'admin_listen']),
+});
+// R-P3: a measurement admitted by a release rule is logged with its public release; only with that alert, strict shapes
+const RULE_FIELDS = Object.freeze({
+  kind: /^tinfoil-(?:config|code)-digest$/,
+  project: /^(?:tinfoil-inference|tinfoilsh)\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/,
+  version: /^v?\d[A-Za-z0-9.+_-]{0,99}$/,
+  measurement: /^[0-9a-f]{64}$/,
+});
+const NUMERIC_FIELDS = new Set(['ms', 'inflight', 'count', 'port']);
+
+/**
+ * The only logger in gateway-tee. `write` is the sink (stdout in production; a buffer in tests).
+ * Strings are accepted only for fields with an enum and only when the value is in it; numbers only for
+ * NUMERIC_FIELDS. Errors are never logged: callers pass a phase and a reason code.
+ * `offerings`: the catalog's offering ids (measured config, never request data), the enum of field `offering`.
+ */
+export function createLogger(write = (line) => process.stdout.write(line), { offerings = [] } = {}) {
+  const enums = { ...FIELD_ENUMS, offering: new Set(offerings) };
+  return function log(event, fields = {}) {
+    if (!EVENTS.has(event)) return;
+    const line = { event };
+    for (const [k, v] of Object.entries(fields)) {
+      if (enums[k] && typeof v === 'string' && enums[k].has(v)) line[k] = v;
+      else if (fields.alert === 'measurement_admitted_by_rule' && Object.hasOwn(RULE_FIELDS, k) && typeof v === 'string' && RULE_FIELDS[k].test(v)) line[k] = v;
+      else if (NUMERIC_FIELDS.has(k) && Number.isFinite(v)) line[k] = v;
+    }
+    try {
+      write(JSON.stringify(line) + '\n');
+    } catch {
+      /* logging never throws */
+    }
+  };
+}

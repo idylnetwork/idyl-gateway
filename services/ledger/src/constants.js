@@ -1,0 +1,83 @@
+// Named constants. Values marked [to set] are pilot defaults (policy 2026-12-15: built as named constants with
+// the proposed defaults; to be confirmed before launch). Section 13 of the system logic lists them.
+
+/** R-G3.2 checkpoint batch interval, 100–200 ms [to set]. */
+export const CHECKPOINT_INTERVAL_MS = 150;
+/** Retry interval while the anchor is unreachable (R-G3.5). */
+export const ANCHOR_RETRY_MS = 1000;
+/** R-B4: the journal records out_tokens every 2 s. */
+export const JOURNAL_INTERVAL_MS = 2000;
+/** R-B4 (b): how long a provider's per-request usage record is waited for. */
+export const PROVIDER_RECORD_WINDOW_MS = 24 * 3600 * 1000;
+/** How often pending R-B4 (b) recoveries ask the provider again. */
+export const RECOVERY_RECHECK_MS = 60 * 1000;
+/** R-B1 input margin, in permille of our own input count [to set]. 1100 = ×1.1. */
+export const INPUT_MARGIN_PERMILLE = 1100;
+/** Pilot session lifetime (R-U1 sign-in; not in the logic) [to set]. */
+export const SESSION_TTL_MS = 30 * 24 * 3600 * 1000;
+/** Wallet sign-in nonce lifetime; same 5 minutes as the production gateway (services/gateway/lib/auth.js). */
+export const WALLET_NONCE_TTL_MS = 5 * 60 * 1000;
+export const MAX_PENDING_NONCES = 100_000;
+/** Email sign-in code: lifetime and attempts [to set]. */
+export const EMAIL_CODE_TTL_MS = 10 * 60 * 1000;
+export const EMAIL_CODE_ATTEMPTS = 5;
+export const MAX_PENDING_EMAIL_CODES = 100_000;
+/** One million: prices are per 1M tokens (system logic 2.1 Offering). */
+export const PER_MILLION = 1_000_000n;
+/** R-B2 "implausible": provider input above our own input count × margin × this factor [to set; to be decided]. */
+export const IMPLAUSIBLE_INPUT_FACTOR = 4;
+/** I4 automatic margin raises stop here; past it an alert asks for review [to set]. 4000 = ×4. */
+export const MAX_INPUT_MARGIN_PERMILLE = 4000;
+/** I6: how often a serving ledger checks it still holds the epoch at the anchor, also without traffic. */
+export const HEAD_CHECK_MS = 5000;
+/** R-U2 email sign-in: wrong codes per address per window, across new starts [to set]. */
+export const EMAIL_FAILS_PER_WINDOW = 10; // per (address, client group): U2
+export const EMAIL_FAILS_PER_ADDRESS_WINDOW = 50; // R-U2 ceiling across groups: ≤ 50 guesses × 8 codes / 1e8 per hour
+export const EMAIL_STARTS_PER_WINDOW = 5; // per (address, client group): U2
+export const EMAIL_LIVE_CODES_PER_ADDRESS = 8; // live codes of one address across groups (U2)
+export const EMAIL_WINDOW_MS = 3600 * 1000;
+/** R-B6: factor applied to a route's R-B4 (c) tail per reconciliation alert, permille; cap. */
+export const TAIL_RAISE_PERMILLE = 1500;
+export const MAX_TAIL_FACTOR_PERMILLE = 10_000;
+/** Bound on one provider call during recovery (R-B4 (b)); past it the record counts as not there yet. */
+export const PROVIDER_CALL_TIMEOUT_MS = 10_000;
+/** close() waits at most this long for the anchor before giving up (R-B4 recovers the rest). */
+export const CLOSE_WAIT_MS = 5000;
+/** Recorded reserve-time refusals are kept this long. Must stay ≥ 2 × the R-G8 replay window (5 min [to set]) +
+ * margin: an envelope is valid |now − issued_at| ≤ window. Raise it if the window is set above 7.5 min. */
+export const REFUSAL_KEEP_MS = 15 * 60 * 1000;
+export const REFUSAL_PRUNE_MS = 60 * 1000;
+/** Finished RequestRecords stay in the anchored state at least this long, then move to the archive (archive.js).
+ * Same bound as REFUSAL_KEEP_MS (≥ 2 × the R-G8 replay window + margin): a resend the gateway still accepts always
+ * finds its record in the state, so replays and I14 are answered exactly as before. Never below REFUSAL_KEEP_MS. */
+export const RECORD_KEEP_MS = REFUSAL_KEEP_MS;
+/** How often old records are archived, and at most how many per state mutation (bounded event-loop time). */
+export const ARCHIVE_INTERVAL_MS = 60 * 1000;
+export const ARCHIVE_BATCH = 1000;
+/** Archived records kept in memory after a lookup (most recently used). */
+export const ARCHIVE_CACHE_MAX = 1000;
+
+// R-B4 (b) Tinfoil (policy 2026-12-15 (9)): a usage record matches a request by key + model + time. Its `time`
+// must lie within this distance of our forwarded_at (whether Tinfoil's time is the request's start is to be
+// measured live; a request whose record is outside it is not matched and falls to (c)/(d) after the window).
+export const TINFOIL_MATCH_SKEW_MS = 5_000;
+// Providers whose R-B4 (b) record is found by key + model + time, not by provider_request_id (policy (9)).
+export const TIME_MATCHED_PROVIDERS = new Set(['tinfoil']);
+// Such a record is looked for only once the export is final for the request: its longest life (R-B3: 10 min)
+// plus an ingestion lag (5 min, to measure live). Until then the reservation stays pending (charged in full).
+export const TIME_MATCH_FINAL_MS = 15 * 60 * 1000;
+
+/** Policy (12): bound on one snapshot-sink call (put, has, putNote); a timeout is a failed put (R-G3.5). Same 5 s
+ * as the anchor client's timeout. */
+export const SINK_CALL_TIMEOUT_MS = 5000;
+
+/** R-B3: an answer is cut at 10 min total. Policy (14) uses it to bound a restored request's run time. */
+export const REQUEST_MAX_MS = 10 * 60 * 1000;
+
+/** R-P5: a provider's abuse report: domain of the signed bytes; accepted within this age (and this far ahead of our
+ * clock); the same report is refused again within that window (kept in the anchored state). */
+export const ABUSE_REPORT_DOMAIN = 'idyl-abuse-report/v1\0';
+export const ABUSE_REPORT_MAX_AGE_MS = 10 * 60 * 1000;
+export const ABUSE_REPORT_FUTURE_SKEW_MS = 2 * 60 * 1000;
+/** R-P5: replay entries kept per provider within the window (one per provider_request_id); beyond: refused. */
+export const ABUSE_REPORTS_PER_PROVIDER = 10_000;

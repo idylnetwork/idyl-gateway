@@ -1,0 +1,22 @@
+{
+  "_comment": "dstack app settings that are part of the measured app compose (R-G5). Merged into app-compose.json by the deploy step.",
+  "public_logs": false,
+  "public_sysinfo": false,
+  "kms_enabled": true,
+  "gateway_enabled": true,
+  "_comment_spike": "Spike S1/S2 (2026-12-15): port_policy forwards 8443 with PROXY v2 (client address for login limits; must match proxy_protocol in config/gateway.json) and 8090 (dstack guest agent: Phala Cloud reads status and logs through it; public_sysinfo false). Deploy with deploy.sh (--no-pre-launch-script): Phala's default pre-launch script is measured into app-compose and does registry login, root password and SSH keys, none needed here.",
+  "public_tcbinfo": false,
+  "port_policy": {
+    "restrict_mode": true,
+    "ports": [
+      {
+        "port": 8090,
+        "pp": false
+      },
+      {
+        "port": 8443,
+        "pp": true
+      }
+    ]
+  }
+}

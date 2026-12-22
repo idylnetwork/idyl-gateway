@@ -1,0 +1,213 @@
+// Admin endpoint: POST /v1/admin on the gateway's TLS listener (TLS ends in the enclave, R-G4). Operator actions on
+// the ledger that no user op covers:
+//   grant          R-B8 pilot top-up: { event_id, account_id, amount } applied once per event_id
+//   setStatus      G1 account status: { account_id, status: active | suspended }
+//   blockProvider  R-P5 / E6 abuse report: { provider, provider_request_id } blocks that account for that provider only
+//   providerReport R-P5: { provider, provider_request_id, issued_at (ms), signature (ed25519, 128 hex) } a provider's
+//                  own signed abuse report, relayed by the operator; ledger.providerReport checks the signature
+//                  with that provider's key in the measured config (`abuse_report_keys`), its age and replay, then
+//                  blocks that account for that provider only (G3 skips the provider for it from the next request).
+//                  Refusals: report_not_authenticated, report_stale, report_replayed, report_rate_limited.
+//   raiseTail      R-B6 after a reconciliation alert: { route_id, factor_permille? } raises the R-B4 (c) tail
+//   reconcile      R-B6 daily run inside the enclave: { from, to, bills: [{ provider, provider_key_id, billed_usd_micro }] }
+//                  → ledger reconcile() over the committed RequestRecords (content-free: amounts per provider key)
+//   publishReleaseList  R-G1: { document } a signed release list; checked against the release key(s) in the measured
+//                  config (verifyList: signature, expiry, schema) and stored only if its version is higher than the
+//                  stored one (same version: only the identical document); GET /v1/release-list serves it
+//   clearReview    R-K1: { route_id } a route in `review` (proof invalid, or missing above the rate) takes requests
+//                  again once IDYL checked it; providers.clearReview → { route_id, cleared: true }. A route not in
+//                  review (or unknown to provider-tee) answers 409 not_in_review: the operator's clear did nothing.
+//                  provider-tee persists the review in its provider state (state v2), so a restart never clears it
+//                  without IDYL.
+//   banKey         E6 / R-P4: { provider, key_id } a provider key the provider banned (or the operator retires after an
+//                  abuse report); providers.banKey(provider, key_id) → { moved, unassigned } (groups of accounts
+//                  moved to a spare key / left without a key). provider-tee's pool (key-pool.js) then serves the
+//                  accounts of that key from one spare key (a group already moved once is halved over two spares); with
+//                  no spare left their requests on that provider are refused (alert key_pool_exhausted). provider-tee
+//                  persists the ban (its state store) and alerts key_banned. key_id is provider-tee's id (sha256(key)
+//                  hex, first 16), never the key.
+//   health         section 10: content-free state for the operator's alert script (health.js)
+//   publishAcceptedList  G4/R-G7: { document } a signed AcceptedList, loaded by provider-tee (same checks there) and
+//                  kept on the encrypted volume for the next boot; GET /v1/accepted-list serves it
+//   recoveryInfo, snapshotList, snapshotExport, snapshotImportPart, moveStateAside, restoreFromSink, prepareRollback
+//                  The ledger's snapshots, restore and rollback (recovery.js); the last four only in maintenance mode
+//
+// Authentication: `authorization: Bearer <token>`, compared (constant time, as SHA-256 digests) with the CVM secret
+// named IDYL_ADMIN_TOKEN (env.js). The token's value is entered by a human as a CVM secret and is never in the
+// repository, the image or a log. No secret configured → the endpoint answers 404, as if it did not exist. The token
+// is 32+ random characters, so guessing is not the risk; failed attempts are limited per client address group only to shed
+// load, and a request with the right token is never refused by that limit (nobody can lock the operator out).
+// Whether the secret is set switches the endpoint on, as a provider key's presence switches that provider on (R-G5:
+// env carries secrets only; this is the secret's presence, not a flag).
+//
+// Body: JSON { op, payload } ≤ ADMIN_MAX_BODY. Answers JSON: 200 { result }, or { code } with 400 (malformed),
+// 401 (auth_failed), 409 (the ledger refused: its code), 429 (rate_limited), 500 (internal).
+// G5: a log line carries the op name and a result code from fixed lists; never ids, amounts or the token.
+
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { RateLimiter } from './ratelimit.js';
+import { addressKey } from './address.js';
+import { ADMIN_AUTH_FAILURES_PER_MINUTE, ADMIN_MAX_BODY } from './constants.js';
+import { planRecovery, RECOVERY_OPS, RECOVERY_CODES } from './recovery.js';
+import { PROVIDERS } from '../../provider-tee/src/constants.js';
+
+export const ADMIN_PATH = '/v1/admin';
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'clearReview', 'banKey', ...RECOVERY_OPS]);
+/** Ledger refusal codes passed back to the operator (anything else is `internal`). */
+export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
+/** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
+ *  list_version (not newer than the stored list), no_release_keys (none in the measured config). */
+export const ADMIN_LIST_CODES = Object.freeze(['list_signature', 'list_expired', 'list_malformed', 'list_version', 'no_release_keys']);
+/** provider-tee's refusals for provider ops: not_in_review (clearReview on a route not in review, or unknown to provider-tee). */
+export const ADMIN_PROVIDER_CODES = Object.freeze(['not_in_review']);
+export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES]);
+
+const str = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
+const ACCOUNT_ID = /^[0-9a-f]{32}$/; // The ledger's account ids (randomId: 16 random bytes, hex)
+// Ids used as keys of the ledger's plain-object state: plain characters only, and never a name Object.prototype has
+// (`__proto__`, `constructor`...), so an admin call cannot reach the prototype.
+const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const keyId = (v) => typeof v === 'string' && KEY_ID.test(v) && !(v in Object.prototype);
+const int = (v, min) => Number.isSafeInteger(v) && v >= min;
+// provider-tee's route ids: `<provider>:<upstream model>` (provider-tee routeIdOf); the model part may hold '/' and ':'
+// (NEAR's `z-ai/glm-5.3`). The provider prefix keeps it from ever being an Object.prototype name.
+const ROUTE_ID = new RegExp(`^(${PROVIDERS.join('|')}):[\\x21-\\x7e]{1,200}$`);
+const routeId = (v) => typeof v === 'string' && ROUTE_ID.test(v);
+const provider = (v) => typeof v === 'string' && PROVIDERS.includes(v); // known providers (E6 banKey, R-P5 providerReport)
+const providerRequestId = (v) => typeof v === 'string' && v.length >= 1 && v.length <= 256 && !/[\x00-\x1f\x7f]/.test(v); // The ledger's provId
+
+/**
+ * R-P5: the measured config's `abuse_report_keys` { provider: ed25519 public key hex | [hex] } → abuseReportKeys.
+ * Only known providers, 64-hex keys; anything else refuses the boot (a typo would leave that provider without a key,
+ * every report refused as report_not_authenticated). Absent → {} (no provider can report).
+ */
+export function loadAbuseReportKeys(keys) {
+  if (keys === undefined) return {};
+  if (!keys || typeof keys !== 'object' || Array.isArray(keys)) throw new Error('abuse_report_keys: { provider: ed25519 public key hex | [hex] }');
+  const out = {};
+  for (const [name, v] of Object.entries(keys)) {
+    if (!provider(name)) throw new Error(`abuse_report_keys: unknown provider ${JSON.stringify(name).slice(0, 40)}`);
+    const list = Array.isArray(v) ? v : [v];
+    if (!list.length || list.length > 8 || !list.every((k) => typeof k === 'string' && /^[0-9a-f]{64}$/.test(k))) throw new Error(`abuse_report_keys.${name}: 1-8 ed25519 public keys, 64 lowercase hex`);
+    out[name] = [...list];
+  }
+  return out;
+}
+
+/** Checks an admin payload; returns the ledger call or null when malformed. Extra fields are refused. */
+function plan(op, p) {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return null;
+  const only = (...k) => Object.keys(p).every((x) => k.includes(x));
+  switch (op) {
+    case 'grant':
+      if (!only('event_id', 'account_id', 'amount') || !keyId(p.event_id) || !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)) || !int(p.amount, 1)) return null;
+      return (l) => l.grant({ event_id: p.event_id, account_id: p.account_id, amount: p.amount });
+    case 'setStatus':
+      if (!only('account_id', 'status') || !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)) || (p.status !== 'active' && p.status !== 'suspended')) return null;
+      return async (l) => {
+        await l.setStatus(p.account_id, p.status);
+        return { account_id: p.account_id, status: p.status };
+      };
+    case 'blockProvider':
+      if (!only('provider', 'provider_request_id') || !keyId(p.provider) || !str(p.provider_request_id, 256)) return null;
+      return (l) => l.blockProvider({ provider: p.provider, provider_request_id: p.provider_request_id });
+    case 'providerReport':
+      // The ledger's own checks, kept here so a malformed report is a 400, never a ledger call (R-P5)
+      if (!only('provider', 'provider_request_id', 'issued_at', 'signature') || !provider(p.provider) || !providerRequestId(p.provider_request_id)) return null;
+      if (!int(p.issued_at, 0) || !(typeof p.signature === 'string' && /^[0-9a-f]{128}$/.test(p.signature))) return null;
+      return (l) => l.providerReport({ provider: p.provider, provider_request_id: p.provider_request_id, issued_at: p.issued_at, signature: p.signature });
+    case 'raiseTail':
+      if (!only('route_id', 'factor_permille') || !routeId(p.route_id) || (p.factor_permille !== undefined && !int(p.factor_permille, 1000))) return null;
+      return (l) => (p.factor_permille === undefined ? l.raiseTail(p.route_id) : l.raiseTail(p.route_id, p.factor_permille));
+    case 'reconcile': {
+      if (!only('from', 'to', 'bills') || !isoTime(p.from) || !isoTime(p.to) || Date.parse(p.from) >= Date.parse(p.to) || !Array.isArray(p.bills) || p.bills.length > 300) return null;
+      const okBill = (b) => b && typeof b === 'object' && Object.keys(b).every((k) => ['provider', 'provider_key_id', 'billed_usd_micro'].includes(k)) && keyId(b.provider) && (b.provider_key_id === undefined || b.provider_key_id === null || keyId(b.provider_key_id)) && int(b.billed_usd_micro, 0);
+      if (!p.bills.every(okBill)) return null;
+      return (_l, x) => x.reconcile({ from: Date.parse(p.from), to: Date.parse(p.to), bills: p.bills });
+    }
+    case 'clearReview':
+      if (!only('route_id') || !routeId(p.route_id)) return null;
+      return (_l, x) => x.clearReview(p.route_id);
+    case 'banKey':
+      if (!only('provider', 'key_id') || !provider(p.provider) || !(typeof p.key_id === 'string' && /^[0-9a-f]{16}$/.test(p.key_id))) return null;
+      return (_l, x) => x.banKey(p.provider, p.key_id);
+    case 'health':
+      if (Object.keys(p).length) return null;
+      return (_l, x) => x.health();
+    case 'publishReleaseList':
+    case 'publishAcceptedList':
+      if (!only('document') || !p.document || typeof p.document !== 'object') return null;
+      return (_l, x) => x[op](p.document);
+    default: {
+      const r = planRecovery(op, p, only); // recovery.js: snapshots, restore, rollback, recoveryInfo
+      return r === undefined ? null : r;
+    }
+  }
+}
+const isoTime = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z$/.test(v) && Number.isFinite(Date.parse(v));
+
+/** The admin ops that call provider-tee (main.js passes them in `extra`): R-K1 clearReview, E6 banKey. */
+export function providerOps(providers) {
+  return {
+    clearReview: (route_id) => {
+      if (providers.clearReview(route_id) !== true) throw Object.assign(new Error('not in review'), { code: 'not_in_review' });
+      return { route_id, cleared: true };
+    },
+    banKey: (provider, key_id) => {
+      const r = providers.banKey(provider, key_id);
+      return { provider, key_id, moved: r?.moved ?? 0, unassigned: r?.unassigned ?? 0 };
+    },
+  };
+}
+
+/**
+ * @param {object} o
+ * @param {object} o.ledger           the ledger
+ * @param {Buffer|null} o.tokenSha256 SHA-256 of the admin token (env.js adminTokenSha256), or null: endpoint off
+ * @param {Function} o.log            observe.js logger
+ * @param {Function} [o.now]
+ * @param {object} [o.extra]          { reconcile({from,to,bills}) → report, publishReleaseList(doc) → { version } }
+ */
+export function createAdmin({ ledger, tokenSha256, log = () => {}, now = Date.now, extra = {} }) {
+  const failures = RateLimiter.perMinute(ADMIN_AUTH_FAILURES_PER_MINUTE, ADMIN_AUTH_FAILURES_PER_MINUTE, { now }); // per address group
+
+  function authorized(header) {
+    const m = typeof header === 'string' ? /^Bearer ([\x21-\x7e]{1,512})$/.exec(header) : null;
+    const given = createHash('sha256').update(m ? m[1] : '').digest();
+    return m !== null && timingSafeEqual(given, tokenSha256);
+  }
+
+  /** (req, body Buffer|null) → { status, body }. The caller reads the body (≤ ADMIN_MAX_BODY) and sends the JSON. */
+  async function handle(req, body) {
+    if (!tokenSha256) return { status: 404, body: { code: 'not_found' } };
+    if (!authorized(req.headers?.authorization)) {
+      const ok = failures.take(addressKey(req.socket?.remoteAddress ?? 'invalid')).ok;
+      return answer(null, ok ? 401 : 429, ok ? 'auth_failed' : 'rate_limited');
+    }
+    let msg;
+    try {
+      msg = body ? JSON.parse(body.toString('utf8')) : null;
+    } catch {
+      msg = null;
+    }
+    const op = msg && typeof msg === 'object' && ADMIN_OPS.includes(msg.op) ? msg.op : null;
+    const run = op ? plan(op, msg.payload ?? {}) : null;
+    if (!run) return answer(op, 400, 'bad_request');
+    try {
+      const result = await run(ledger, extra);
+      return answer(op, 200, 'ok', result);
+    } catch (e) {
+      const code = ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) ? e.code : 'internal';
+      return answer(op, code === 'internal' ? 500 : 409, code);
+    }
+  }
+
+  function answer(op, status, code, result) {
+    log('admin_op', { admin_op: op ?? undefined, admin_result: code });
+    return { status, body: code === 'ok' ? { result } : { code } };
+  }
+
+  // The body (up to ADMIN_MAX_BODY) is read only for a request carrying the right token: others are answered from
+  // the headers alone (no 64 KiB reads for strangers).
+  return { handle, maxBody: ADMIN_MAX_BODY, mayReadBody: (req) => !!tokenSha256 && authorized(req.headers?.authorization) };
+}

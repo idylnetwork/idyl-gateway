@@ -1,0 +1,82 @@
+// Error codes of protocol v0. `where`: who produces it. `retry`: what the client may do.
+//   'reverify'  re-run G0, then send again (same request_id is fine: the envelope was never opened)
+//   'new_id'    a deliberate retry is a new request with a new request_id (R-G8, section 5.4)
+//   'later'     same request may be sent again later (nothing was admitted)
+//   'ask'       stop and ask the user (agent: R-A2; offering choice: R-C4)
+//   'no'        do not retry as is
+// Plain (unsealed) codes are only those the gateway must send before it can open the envelope (R-G10: every other
+// error to the client is sealed).
+export const ERROR_CODES = Object.freeze({
+  // Client-side G0 refusals (nothing is sent; never on the wire).
+  g0_list_signature: { where: 'client', retry: 'no', rule: 'R-G1/R-G7' },
+  g0_list_expired: { where: 'client', retry: 'later', rule: 'R-G1' },
+  g0_list_version: { where: 'client', retry: 'no', rule: 'R-G1' },
+  g0_quote: { where: 'client', retry: 'no', rule: 'G0' },
+  g0_tcb: { where: 'client', retry: 'no', rule: 'G0/R-G6' },
+  g0_event_log: { where: 'client', retry: 'no', rule: 'G0/I7' },
+  g0_release: { where: 'client', retry: 'no', rule: 'G0/R-G1/I7' },
+  g0_report_data: { where: 'client', retry: 'no', rule: 'G0' },
+  g0_code: { where: 'client', retry: 'no', rule: 'G0' }, // the running code is not the code the attested compose names
+  g0_record_age: { where: 'client', retry: 'reverify', rule: 'G0' },
+  g0_tls_group: { where: 'client', retry: 'no', rule: 'G0/R-G4/I8' },
+  g0_tls_spki: { where: 'client', retry: 'reverify', rule: 'G0/R-G4' },
+  g0_unreachable: { where: 'client', retry: 'later', rule: 'G0' },
+  // Plain HTTP answers of POST /v1/sealed (content-free, before the envelope is opened).
+  reverify: { where: 'gateway-plain', http: 421, retry: 'reverify', rule: 'R-G2/G7' },
+  bad_envelope: { where: 'gateway-plain', http: 400, retry: 'no', rule: 'G7' },
+  draining: { where: 'gateway-plain', http: 503, retry: 'later', rule: 'section 4 Draining' },
+  // Sealed error frames.
+  envelope_expired: { where: 'gateway', retry: 'new_id', rule: 'G7/R-G8' },
+  wrong_release: { where: 'gateway', retry: 'reverify', rule: 'G7/R-G8' },
+  in_progress: { where: 'gateway', retry: 'later', rule: 'R-G8' },
+  auth_failed: { where: 'gateway', retry: 'no', rule: 'G1' },
+  suspended: { where: 'gateway', retry: 'no', rule: 'G1' },
+  no_funds: { where: 'gateway', retry: 'ask', rule: 'G2' },
+  agent_cap: { where: 'gateway', retry: 'ask', rule: 'G6/R-A2' },
+  no_route: { where: 'gateway', retry: 'ask', rule: 'G3/R-C4' },
+  provider_check_failed: { where: 'gateway', retry: 'new_id', rule: 'G4' },
+  provider_refused: { where: 'gateway', retry: 'new_id', rule: 'section 4' },
+  rate_limited: { where: 'gateway', retry: 'new_id', rule: 'R-P7' },
+  first_token_timeout: { where: 'gateway', retry: 'new_id', rule: 'R-B3' },
+  total_timeout: { where: 'gateway', retry: 'new_id', rule: 'R-B3 (10 min total; answer cut, none_partial)' },
+  provider_error: { where: 'gateway', retry: 'new_id', rule: 'section 4 (provider error mid-stream; answer cut)' },
+  anchor_unavailable: { where: 'gateway', retry: 'later', rule: 'R-G3.5' },
+  bad_request: { where: 'gateway', retry: 'no', rule: 'protocol' },
+  unknown_op: { where: 'gateway', retry: 'no', rule: 'protocol' },
+  unknown_request: { where: 'gateway', retry: 'no', rule: 'R-B7' },
+  // v0.5 (ERROR_CODES_SINCE): task refusals, before admission, content-free.
+  // An older client gets bad_request instead (errorCodeFor).
+  unknown_task: { where: 'gateway', retry: 'no', rule: 'R-A2 (no such task for this account; a foreign task is unknown)' },
+  task_closed: { where: 'gateway', retry: 'no', rule: 'R-A2 (the task is closed; open a new one)' },
+  cap_below_used: { where: 'gateway', retry: 'ask', rule: 'R-A2/I9 (task.update below spent + held)' },
+  internal: { where: 'gateway', retry: 'new_id', rule: 'protocol' },
+  // Client-side stream checks.
+  cut: { where: 'client', retry: 'new_id', rule: 'R-G8' },
+  bad_frame: { where: 'client', retry: 'new_id', rule: 'R-G8' },
+  bad_evidence: { where: 'client', retry: 'no', rule: 'I17/R-K2' },
+});
+
+/**
+ * Compatibility rule 5: sealed error codes added after v0.4, with the minor version that added them.
+ * A gateway sends errorCodeFor(code, requestProto(request)): a client older than the code gets `fallback`, a code it
+ * knows (its frame check refuses codes it does not know). Every future error code is added here.
+ */
+export const ERROR_CODES_SINCE = Object.freeze({
+  unknown_task: { since: 5, fallback: 'bad_request' },
+  task_closed: { since: 5, fallback: 'bad_request' },
+  cap_below_used: { since: 5, fallback: 'bad_request' },
+});
+/** The code a client of protocol minor version `proto` is sent for `code` (itself, or the fallback it knows). */
+export const errorCodeFor = (code, proto) => {
+  const s = Object.hasOwn(ERROR_CODES_SINCE, String(code)) ? ERROR_CODES_SINCE[code] : null;
+  return s && !(proto >= s.since) ? s.fallback : code;
+};
+
+export class ProtocolError extends Error {
+  constructor(code, message = code, extra = {}) {
+    super(message);
+    this.name = 'ProtocolError';
+    this.code = code;
+    Object.assign(this, extra);
+  }
+}

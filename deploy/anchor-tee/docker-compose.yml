@@ -1,0 +1,22 @@
+# IDYL anchor enclave, dstack app compose. Measured: its hash is the anchor entry's compose hash
+# (R-G3.6). GENERATED: this file is deploy/anchor-tee/release-entry.mjs renderAnchorCompose() with the placeholder
+# digest, and check-release.mjs --role anchor accepts only that rendering, byte for byte; never edit it alone.
+# Env: the literal IDYL_ENV=production only (never ${IDYL_ENV}: the ledger's guard then refuses plain mode). No secrets.
+services:
+  anchor:
+    image: ghcr.io/idylnetwork/idyl-anchor-tee@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    restart: "no"
+    ports:
+      - "8443:8443"
+    volumes:
+      - /var/run/dstack.sock:/var/run/dstack.sock
+      - anchor-data:/data
+    environment:
+      - IDYL_ENV=production
+    ulimits:
+      core: 0
+    mem_limit: 1g
+    memswap_limit: 1g
+    stop_grace_period: 30s
+volumes:
+  anchor-data:

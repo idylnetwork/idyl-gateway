@@ -1,0 +1,31 @@
+{
+  "name": "@idyl/provider-tee",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Provider modules of the IDYL gateway enclave (G4, R-P1-R-P4, R-P6, R-K1, I2). One interface for Tinfoil, NEAR AI and Phala; every outbound connection hybrid post-quantum TLS only.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./mock": "./src/mock.js",
+    "./recheck": "./src/recheck.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@nearai/inference-sdk": "0.4.0",
+    "@phala/aci-verifier": "0.12.0"
+  },
+  "devDependencies": {
+    "@noble/ciphers": "1.3.0",
+    "@noble/hashes": "2.5.0",
+    "@phala/dcap-qvl": "0.7.5",
+    "ed2curve": "0.3.0",
+    "tweetnacl": "1.0.3"
+  }
+}

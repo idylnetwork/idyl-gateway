@@ -1,0 +1,37 @@
+# IDYL gateway enclave, dstack app compose. Measured: its hash is the release's compose hash
+# (R-G1). GENERATED: this file is services/gateway-tee/src/env.js renderCompose() with the placeholder digest, and
+# checkCompose accepts only that rendering, byte for byte; change renderCompose, never this file alone.
+# The release step renders it with the digest of the image it built (reproducible build: Dockerfile). Env: the
+# literal IDYL_ENV=production (never ${IDYL_ENV}: the ledger's guard refuses the unattested plain anchor, R-G3.6) and the
+# secrets as ${NAME} references (env.js SECRET_NAMES); their values are CVM secrets entered by a human, never here.
+services:
+  gateway:
+    image: ghcr.io/idylnetwork/idyl-gateway-tee@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    labels:
+      idyl.code_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    restart: "no"
+    ports:
+      - "8443:8443"
+    volumes:
+      - /var/run/dstack.sock:/var/run/dstack.sock
+      - gateway-data:/data
+    environment:
+      - IDYL_ENV=production
+      - IDYL_PROVIDER_KEYS_TINFOIL=${IDYL_PROVIDER_KEYS_TINFOIL}
+      - IDYL_PROVIDER_KEYS_NEARAI=${IDYL_PROVIDER_KEYS_NEARAI}
+      - IDYL_PROVIDER_KEYS_PHALA=${IDYL_PROVIDER_KEYS_PHALA}
+      - IDYL_ADMIN_TOKEN=${IDYL_ADMIN_TOKEN}
+      - IDYL_PROBE_KEYS_TINFOIL=${IDYL_PROBE_KEYS_TINFOIL}
+      - IDYL_PROBE_KEYS_NEARAI=${IDYL_PROBE_KEYS_NEARAI}
+      - IDYL_PROBE_KEYS_PHALA=${IDYL_PROBE_KEYS_PHALA}
+      - IDYL_BILLING_KEY_TINFOIL=${IDYL_BILLING_KEY_TINFOIL}
+      - IDYL_ALERT_WEBHOOK=${IDYL_ALERT_WEBHOOK}
+      - IDYL_PROVIDER_PRICES=${IDYL_PROVIDER_PRICES}
+      - IDYL_MAIL_KEY=${IDYL_MAIL_KEY}
+    ulimits:
+      core: 0
+    mem_limit: 3g
+    memswap_limit: 3g
+    stop_grace_period: 14m
+volumes:
+  gateway-data:

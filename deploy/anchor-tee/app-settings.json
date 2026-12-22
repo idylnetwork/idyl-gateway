@@ -1,0 +1,21 @@
+{
+  "_comment": "dstack app settings of the anchor CVM's measured app compose (R-G5); must equal release-entry.mjs ANCHOR_APP_SETTINGS. 8443: the attested anchor channel, no PROXY header (the anchor does not read one); reached by the gateway through the dstack gateway's TLS passthrough (https://<app_id>-8443s.<base domain>). 8090: dstack guest agent (Phala Cloud status and logs).",
+  "public_logs": false,
+  "public_sysinfo": false,
+  "kms_enabled": true,
+  "gateway_enabled": true,
+  "public_tcbinfo": false,
+  "port_policy": {
+    "restrict_mode": true,
+    "ports": [
+      {
+        "port": 8090,
+        "pp": false
+      },
+      {
+        "port": 8443,
+        "pp": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,31 @@
+IDYL verification components
+Copyright 2026 Lowtide Labs LLC
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes third-party software and data under their own licenses.
+Their copyright notices and license texts are kept with them: inline at the top
+of each vendored file, and in each npm package's own LICENSE or README file.
+See THIRD-PARTY.md for the full list.
+
+Vendored into packages/idyl-protocol/vendor/ (MIT License):
+  noble-post-quantum, noble-hashes, noble-curves
+  Copyright (c) 2022-2024 Paul Miller (https://paulmillr.com)
+
+npm dependencies installed from the committed lockfiles (container images and
+the client) are under the MIT, ISC, BSD-3-Clause, 0BSD, Unlicense and
+Apache-2.0 licenses. None of them ships a NOTICE file.
+
+Adapted code:
+  services/provider-tee/src/providers/phala-collateral.js and near-collateral.js
+  are adapted from @phala/dcap-qvl 0.7.5 src/collateral.js
+  (https://github.com/Phala-Network/dcap-qvl), Copyright (c) 2026 Phala Network,
+  MIT License (the npm package declares Apache-2.0); modified by IDYL to fetch over
+  hybrid post-quantum TLS with no fallback. The MIT license text is in THIRD-PARTY.md.
+
+Container images built from these sources also contain the node:22-bookworm-slim
+base image (Debian 12 and Node.js). Its components keep their own licenses,
+including the GNU GPL and LGPL; see /usr/share/doc/*/copyright and
+/usr/local/LICENSE inside the image.
+The exact Debian sources (snapshot 20261123T000000Z) and IDYL's written offer for
+them are in base-image/SOURCES.md.

@@ -1,0 +1,446 @@
+// Requirement labels in comments (R-G8, G4, I14, section N, ...) are explained in GLOSSARY.md at the repository root.
+// Boot of the gateway enclave in the CVM.
+//
+// Order: R-G5 env check → measured config (baked into the image, so it is part of the measured compose) →
+// running release from the quote's event log (G7) → per-boot keys (R-G2) → TLS key on the encrypted disk (R-G2) →
+// provider modules (provider-tee) → ledger (it applies R-G3.4: serves only with the current epoch and the
+// anchor's version) → hybrid-only TLS server (R-G4), metrics on the internal listener (R-G10).
+// Any failure refuses boot (fail closed). SIGTERM = planned restart: Draining first (section 4); the process
+// exits only after the ledger's drain reports no reservation held.
+//
+// Paths are constants, not env (R-G5). DATA_DIR must be the CVM's encrypted volume (deploy/gateway-tee).
+
+import { readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { validateEnv, providerPricesOf, adminTokenSha256, BootRefused, probePoolsOf, probeKeyMissing, billingKeyOf, tinfoilBilling, checkTeeMode, checkTeeProxy, checkDataWritable, adminListenOf } from './env.js';
+import { providerStateStore } from './provider-state.js';
+import { acceptedArchive } from './accepted-archive.js';
+import { recoveryOps, readVmBootId, SNAPSHOT_SINK_DIR } from './recovery.js';
+import { openWithRetry, maintenanceApp } from './maintenance.js';
+import { keyIdOf } from '../../provider-tee/src/key-pool.js';
+import { createAdmin, providerOps, loadAbuseReportKeys } from './admin.js';
+import { releaseListStore } from './release-lists.js';
+import { usageFetchStreak } from './usage-streak.js';
+import { healthOf } from './health.js';
+import { createReplayStore } from './replay-store.js';
+import { createRouteSpeed } from './route-speed.js';
+import { REPLAY_CACHE_MAX_BYTES, EVIDENCE_STORE_MAX_BYTES, OWN_REFUSALS_MAX } from './constants.js';
+
+const REPLAY_DISK_ENTRIES = Math.floor(REPLAY_CACHE_MAX_BYTES / 5500);
+import { createBootKeys, P } from './protocol.js';
+import { ANCHOR_TLS_DIR, loadOrCreateAnchorIdentity, createAnchorClient, productionVerifiers, releasesFrom, dcapVerifierFrom, publishWithAnchor, offerToAnchor } from './anchor-wiring.js';
+import { loadCatalog, bootPriceCheck } from './routing.js';
+import { createGateway } from './gateway.js';
+import { mailerOf } from './mailer.js';
+import { createLogger, createCounters } from './observe.js';
+import { loadOrCreateTlsKey, spkiOfCert, certMatchesKey, dstackQuoter, releaseOf } from './tee.js';
+import { bootCodeCheck, APP_ROOT } from './code-hash.js';
+import { createHandler, createTlsServer, createMetricsServer, createAdminHandler, createAdminTlsServer } from './server.js';
+import { selfSignedCert, certNames } from './x509.js';
+import { createAcmeClient, createCertManager, loadOrCreateKey, writeDurable } from './acme.js';
+import { mainName, extraNames, createExtraCerts } from './extra-names.js';
+
+const STARTED_AT = Date.now(); // health: alert counters restart from 0 with the process
+
+/** A stored signed list, or null when absent or unreadable (then every check fails closed). */
+function readStoredList(path, onBad) {
+  if (!existsSync(path)) return null;
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    onBad();
+    return null;
+  }
+}
+
+// provider-tee's loadAcceptedList reasons → admin result codes (admin.js ADMIN_LIST_CODES).
+const ACCEPTED_REASON = { no_release_key: 'no_release_keys', signature: 'list_signature', expired: 'list_expired', malformed: 'list_malformed', version: 'list_version', version_conflict: 'list_version' };
+
+export const CONFIG_PATH = '/app/config/gateway.json';
+export const DATA_DIR = '/data';
+export const PORT = 8443;
+export const METRICS_HOST = '127.0.0.1'; // internal only: the scraper runs in the same CVM [to confirm with S1]
+export const METRICS_PORT = 9100;
+
+const log = createLogger();
+
+// G5: an uncaught error must not print a stack (which can hold request text). Count it and exit; a crash is
+// handled by R-B4 on the next boot.
+process.on('uncaughtException', () => {
+  log('internal_error', { phase: 'boot', reason: 'internal' });
+  process.exit(70);
+});
+process.on('unhandledRejection', () => {
+  log('internal_error', { phase: 'boot', reason: 'internal' });
+  process.exit(70);
+});
+
+/** R-G3.6: idyl-verify's DCAP verifier for the anchor's quotes; collateral from its evidence, else the PCCS (collateral.js PCCS_URL). */
+async function anchorQuoteVerifier() {
+  const D = await import('../../../packages/idyl-verify/src/quote/dcap.js');
+  const { PCCS_URL } = await import('./collateral.js');
+  return dcapVerifierFrom({ createDcapQuoteVerifier: D.createDcapQuoteVerifier, pccsCollateralSource: () => D.pccsCollateralSource(PCCS_URL) });
+}
+
+async function boot() {
+  const pools = validateEnv(process.env);
+  // R-C1 cost prices: only from the encrypted CVM secret (policy 2026-12-16); missing or malformed refuses boot.
+  // Never logged, never in health (commercial).
+  const routePrices = providerPricesOf(process.env);
+  checkTeeMode(process.env); // in a TEE only with IDYL_ENV=production (the measured compose's literal line)
+  checkDataWritable(DATA_DIR); // a root-owned volume from an older image refuses boot by name
+  const config = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
+  checkTeeProxy(config); // in a TEE the client address comes from PROXY v2 (spike S1)
+  const adminListen = adminListenOf(config); // K8: null → admin on the public port, as before
+  // R-U1 email sign-in: null (off) unless the measured config turns it on; then a bad setting or a missing key refuses boot
+  const mailer = mailerOf(config, process.env, {
+    onFail: () => {
+      counters.inc('alert', 'mail_send_failed');
+      log('alert', { alert: 'mail_send_failed' });
+    },
+  });
+  // R-C1 prices live only in IDYL_PROVIDER_PRICES: the old route_costs table or a route's provider_price in the
+  // measured config is refused, never silently ignored (policy 2026-12-16: no cost price in the measured config)
+  loadCatalog(config.catalog); // the catalog's shape, before anything else (fail closed); priced against routePrices below
+  try {
+    bootPriceCheck(config, routePrices); // route_costs, route_price_in_config, route_price_missing (routing.js)
+  } catch (e) {
+    throw new BootRefused(String(e.message).slice(0, 300)); // fixed text and config ids only, never a price
+  }
+  const quoter = dstackQuoter();
+  const info = await quoter.info();
+  const { identity, releaseHash } = releaseOf(info); // G7: what this CVM is running, from its own event log
+  // Code hash (lesson from the TEST upgrades): the code this process runs must be the code the measured compose names
+  // (label idyl.code_sha256), or an old container kept under a newly attested compose would serve; refused by name.
+  // A TEST staging compose is the one exception: its code is inline, not an image layer (code-hash.js bootCodeCheck).
+  const codeSha256 = bootCodeCheck(info, { root: APP_ROOT, log });
+
+  const keys = createBootKeys();
+  const tls = loadOrCreateTlsKey(join(DATA_DIR, 'tls'));
+  // R-G4: the certificate comes from ACME inside the CVM (acme.js, TLS-ALPN-01 on this port). Until the first one
+  // is issued the gateway serves a self-signed certificate over the SAME key: tls_spki (G0) is identical, so
+  // Desktop and SDK verify as usual; only browsers need the CA certificate.
+  let domain;
+  let also;
+  try {
+    domain = mainName(config.tls, identity.app_id);
+    also = extraNames(config.tls);
+  } catch {
+    throw new BootRefused('tls.domain or tls.also in the measured config is not a DNS name'); // printed: fixed text (rehearsal)
+  }
+  if (typeof config.tls?.acme_directory !== 'string' || !config.tls.acme_directory.startsWith('https://')) throw new BootRefused('no ACME directory in the measured config');
+  const certPath = join(DATA_DIR, 'tls', 'cert.pem');
+  const stored = existsSync(certPath) ? readFileSync(certPath) : null;
+  const cert = stored && certMatchesKey(stored, tls.key) && certNames(stored, domain) ? stored : selfSignedCert(tls.key, domain);
+
+  // The ledger and provider-tee, imported by fixed path; until they exist boot is refused.
+  const C = await import('../../ledger/src/index.js');
+  const { bootLedger } = await import('./ledger-boot.js');
+  const { createProviders } = await import('../../provider-tee/index.js');
+  if (!config.anchor_url) throw new BootRefused('no anchor_url in the measured config (R-G3)');
+  const counters = createCounters();
+  // O4: the gateway pushes no alert itself (alert-sink.js): the operator's cron check reads these counters through
+  // health and owns every message; IDYL_ALERT_WEBHOOK is still validated at boot (env.js)
+  // provider-tee (G4, R-G7): the AcceptedList is signed by the same release key(s) as the release list; the latest one
+  // published (admin publishAcceptedList) is kept on the encrypted volume and loaded at boot. Without keys or a
+  // list every provider check fails closed.
+  const acceptedPath = join(DATA_DIR, 'accepted-list.json');
+  const acceptedLists = acceptedArchive(join(DATA_DIR, 'accepted-lists')); // v0.4 ?version=N
+  const { matchTinfoilRecord } = await import('../../ledger/src/index.js');
+  const tinfoilAdmin = billingKeyOf(process.env, 'tinfoil');
+  const { publicIds, unmapped } = tinfoilBilling(config, pools.tinfoil, keyIdOf);
+  if (tinfoilAdmin && unmapped > 0) {
+    counters.inc('alert', 'billing_public_ids_missing'); // admin key set, a pool key unmapped: its usage records 'unsupported'
+    log('alert', { alert: 'billing_public_ids_missing' });
+  }
+  // 3 usage-record fetch failures in a row page (usage-streak.js); each one alone warns
+  const fetchStreak = usageFetchStreak({
+    onPage: () => {
+      counters.inc('alert', 'usage_record_fetch_failing');
+      log('alert', { alert: 'usage_record_fetch_failing' });
+    },
+  });
+  // a provider with pool keys but no probe key: its half-open routes are probed only by user requests
+  const probePools = probePoolsOf(process.env);
+  const probeProviders = Object.keys(probePools).filter((p) => probePools[p]?.length > 0);
+  for (const _p of probeKeyMissing(pools, probePools)) {
+    counters.inc('alert', 'probe_key_missing');
+    log('alert', { alert: 'probe_key_missing' }); // G5: the name only; which provider: compare the env secret names
+  }
+  const providers = await createProviders({
+    pools,
+    log, // provider-tee's content-free log events through the G5 logger (observe.js D_LOG_EVENTS; fields only via enums)
+    // provider-tee: AcceptedList floor, key bans and pool layout on the encrypted volume; malformed → boot refused
+    stateStore: providerStateStore(join(DATA_DIR, 'provider-state.json')),
+    probePools, // separate probe keys, never pool keys (env.js)
+    // R-B4 (b): Tinfoil's billing export (admin key: a CVM secret; key public ids: measured config), ledger matcher
+    billing: tinfoilAdmin ? { tinfoil: { adminKey: tinfoilAdmin, publicIds, match: matchTinfoilRecord } } : {},
+    routes: config.routes,
+    releaseKeys: config.release_keys ?? [],
+    releaseThreshold: config.release_threshold ?? 1, // R-G7: distinct signers of the AcceptedList (provider-tee)
+    acceptedList: readStoredList(acceptedPath, () => log('alert', { alert: 'accepted_list_refused' })),
+    onAlert: (what, fields) => {
+      counters.inc('alert', what);
+      // R-P3: the log names the measurement a release rule admitted (strict shapes, observe.js); any other alert: name only
+      log('alert', what === 'measurement_admitted_by_rule' ? { ...fields, alert: what } : { alert: what });
+      fetchStreak.onAlert(what);
+    },
+  });
+  // R-C1: an offering priced below its dearest route (IDYL_PROVIDER_PRICES; provider-tee's own provider_price is
+  // ignored) is left out of the catalog (routing.js); a route provider-tee does not know refuses boot
+  const dRoutes = await providers.routes();
+  let catalog;
+  try {
+    catalog = loadCatalog(config.catalog, { routeCosts: routePrices, knownRoutes: new Set([...(dRoutes instanceof Map ? dRoutes.values() : dRoutes)].map((r) => r.id)) });
+  } catch (e) {
+    throw new BootRefused(String(e.message).slice(0, 200)); // fixed text and config ids only
+  }
+  const archiveList = (doc) => {
+    try {
+      acceptedLists.put(doc); // optional (?version=N): a write failure never stops boot or a publish
+    } catch {
+      counters.inc('alert', 'accepted_archive_failed');
+      log('alert', { alert: 'accepted_archive_failed' });
+    }
+  };
+  if (providers.acceptedList?.()) archiveList(providers.acceptedList()); // the list in force at boot, D-checked
+  // Policy (12)/(15): continuous snapshots into a FileSink on the encrypted disk, a sibling of the state dir,
+  // sealed with the KMS key of this app identity (dstack GetKey); R-B4 (c): the VM's boot id from the kernel.
+  const ledgerDir = join(DATA_DIR, 'ledger');
+  let abuseReportKeys;
+  try {
+    abuseReportKeys = loadAbuseReportKeys(config.abuse_report_keys); // malformed → boot refused (R-P5)
+  } catch (e) {
+    throw new BootRefused(e.message);
+  }
+  // R-G1 lists first: the attested anchor checks the anchor's identity against the signed release list (R-G3.6)
+  const lists = releaseListStore({ path: join(DATA_DIR, 'release-list.json'), releaseKeys: config.release_keys ?? [], threshold: config.release_threshold ?? 1 });
+  const releases = releasesFrom({ C, P, list: lists.current(), releaseKeys: config.release_keys ?? [], threshold: config.release_threshold ?? 1 });
+  // R-G3.6: the ledger's attested channel; plain anchor only for an http:// URL its guard allows (never in a TEE)
+  const { plainAnchorAllowed } = await import('../../ledger/src/anchor-client.js');
+  const attestedUrl = typeof config.anchor_url === 'string' && config.anchor_url.startsWith('https://');
+  const { anchor, attested } = createAnchorClient({
+    url: config.anchor_url,
+    C,
+    plainAnchorAllowed,
+    identity: attestedUrl ? loadOrCreateAnchorIdentity(join(DATA_DIR, ANCHOR_TLS_DIR), { selfSignedCert: C.selfSignedCert }) : null,
+    quoter,
+    ...(attestedUrl ? productionVerifiers({ C, P, quoteVerifier: await anchorQuoteVerifier(), releases }) : {}),
+  });
+  if (attested) await offerToAnchor({ anchor, doc: lists.current(), counters, log }); // keeps the anchor current; bootstraps one with no list
+  const snapshotKey = await quoter.getKey(C.SNAPSHOT_KEY_PATH);
+  const sink = new C.FileSink(join(DATA_DIR, SNAPSHOT_SINK_DIR));
+  const vmBootId = readVmBootId();
+  if (!vmBootId) {
+    counters.inc('alert', 'vm_boot_id_missing'); // R-B4 (c) never applies on this VM
+    log('alert', { alert: 'vm_boot_id_missing' });
+  }
+  const recovery = (reason, head) => recoveryOps({ dir: ledgerDir, sink, key: snapshotKey, anchor, C, reason, ...(head ? { head } : {}) });
+  // The ledger refuses to serve (`no_service`): transient reasons are retried (maintenance.js), the others (empty or
+  // lost state dir, a disk the anchor does not know, a rollback not approved yet) start maintenance mode: the admin
+  // endpoint only, with the recovery ops (runbook 8); nothing else is served.
+  const opened = await openWithRetry(
+    () =>
+      bootLedger({
+        dir: ledgerDir,
+        anchor,
+        snapshots: { sink, key: snapshotKey },
+        vmBootId,
+        catalog,
+        providers: fetchStreak.wrap(providers), // The ledger's R-B4 (b) usageRecord calls end a fetch-failure streak
+        bootId: keys.bootId,
+        // Measured config: true only in the first release, so the ledger creates the writer on a fresh anchor (n = 0,
+        // no writer). The ledger refuses genesis on any anchor that already has a writer or a version.
+        genesis: config.ledger_genesis === true,
+        abuseReportKeys, // R-P5: providers' report keys (measured config), checked at boot
+        counters,
+        log,
+      }),
+    { log, counters },
+  );
+  const publishReleaseList = publishWithAnchor({ lists, releases, anchor, counters, log });
+  if (opened.reason) return maintenance({ reason: opened.reason, recovery: recovery(opened.reason), keys, tls, cert, quoter, config, counters, lists, publishReleaseList, anchor, codeSha256 });
+  const { ledger } = opened;
+
+  // Without a mailer login.email.start answers `internal` and creates no code; wallet login works.
+  // R-G8/R-B7 across restarts: recorded outcomes and provider evidence on the encrypted volume (replay-store.js).
+  // As many records as memory keeps by bytes (~5.5 KB each: REPLAY_CACHE_MAX_BYTES / 5.5 KB ≈ 48k, ~270 MB, plus one
+  // segment), provider evidence as in memory.
+  const replayStore = createReplayStore({ dir: join(DATA_DIR, 'replay'), maxEntries: REPLAY_DISK_ENTRIES, maxEvidenceBytes: EVIDENCE_STORE_MAX_BYTES });
+  // The gateway's own R-P7 refusals in a store of their own: a refusal flood never evicts chat records.
+  // Room for every refusal memory keeps (OWN_REFUSALS_MAX) twice over. Their watermarks are memory only (gateway.js:
+  // boot keys).
+  const ownStore = createReplayStore({ dir: join(DATA_DIR, 'own-refusals'), maxEntries: 2 * OWN_REFUSALS_MAX, maxEvidenceBytes: 0 });
+  // R-C3: per-route speed from real traffic (7 days, content-free counts), kept across restarts on the encrypted disk
+  const routeSpeed = createRouteSpeed({ path: join(DATA_DIR, 'route-speed.json') });
+  setInterval(() => {
+    try {
+      routeSpeed.save();
+    } catch {
+      log('route_speed_save_failed', {});
+    }
+  }, 10 * 60_000).unref();
+  const gateway = createGateway({ keys, release: releaseHash, catalog, ledger, providers, counters, mailer, replayStore, ownStore, routeSpeed, probeProviders });
+  // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
+  const probeTimer = setInterval(() => {
+    try {
+      gateway.probeTick().catch(() => {});
+    } catch {
+      /* a probe never takes the process down */
+    }
+  }, 10_000);
+  probeTimer.unref();
+  const admin = createAdmin({
+    ledger,
+    tokenSha256: adminTokenSha256(process.env),
+    log,
+    extra: {
+      // R-B6: the ledger's reconcile over the anchored state AND the record archive (a blocker before real traffic;
+      // records older than 15 min leave the state), one row per request; content-free amounts per provider key.
+      reconcile: async ({ from, to, bills }) => {
+        const report = await ledger.reconcile({ from, to, bills });
+        if (report.alerts > 0) {
+          counters.inc('alert', 'reconcile_loss'); // R-B6: a provider billed more than we charged; seen by health
+          log('alert', { alert: 'reconcile_loss' });
+        }
+        return report;
+      },
+      publishReleaseList, // R-G1 + R-G3.6: stored, then offered to the anchor (anchor-wiring.js)
+      ...providerOps(providers), // R-K1 clearReview, E6/R-P4 banKey: provider-tee's calls (admin.js)
+      ...recovery(null, () => ({ n: ledger.n, hash: ledger.committedHash })), // export default: the anchored head; recoveryInfo, snapshotList, snapshotExport (the rest refuse: not_in_maintenance)
+      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health() }),
+      publishAcceptedList: (doc) => {
+        // a failed write answers internal and the next boot loads the previous stored list (a lower version than
+        // the one in memory now): republish after a write error
+        const r = providers.loadAcceptedList(doc); // provider-tee checks signature, expiry, version (never lower)
+        if (!r.ok) throw Object.assign(new Error('accepted list refused'), { code: ACCEPTED_REASON[r.reason] ?? 'list_malformed' });
+        if (!r.unchanged) writeDurable(acceptedPath, JSON.stringify(doc)); // tmp + fsync + rename + dir fsync
+        archiveList(doc);
+        return { version: r.version };
+      },
+    },
+  });
+  const handler = createHandler({
+    gateway,
+    keys,
+    tlsSpki: spkiOfCert(cert),
+    quoter,
+    releaseList: () => lists.current(),
+    acceptedList: () => providers.acceptedList?.() ?? null,
+    acceptedVersion: (v) => acceptedLists.get(v),
+    admin: adminListen ? null : admin, // K8: on its own port when configured; the public port then answers 404
+    codeSha256, // GET /v1/attestation?code=1 (report_data v2)
+  });
+  // Measured config: true when the app-compose port policy sends PROXY v2 on the gateway port (spike S1).
+  const challenges = new Map();
+  const acmeClient = () =>
+    createAcmeClient({
+      directoryUrl: config.tls.acme_directory,
+      accountKeyPem: loadOrCreateKey(join(DATA_DIR, 'acme', 'account-key.pem')), // created in the CVM, encrypted disk
+      challenges: { set: (d, c) => challenges.set(d, c), clear: (d) => challenges.delete(d) },
+    });
+  const extra = createExtraCerts({ names: also, tlsDir: join(DATA_DIR, 'tls'), tlsKeyPem: tls.key, clientFor: acmeClient, log });
+  const server = createTlsServer({
+    key: tls.key,
+    cert,
+    handler,
+    proxyProtocol: config.proxy_protocol === true,
+    // only names of the measured config ever have a challenge (the map is filled by the two kinds of manager below)
+    acme: { challenge: (sni) => challenges.get(sni) ?? null },
+    namedCerts: extra.certs,
+  });
+  server.listen(PORT, () => log('listening', { port: PORT }));
+  const adminServer = listenAdmin(adminListen, { admin, key: tls.key, cert });
+  const certs = createCertManager({
+    domain,
+    tlsDir: join(DATA_DIR, 'tls'),
+    tlsKeyPem: tls.key,
+    client: acmeClient(),
+    onCert: (pem) => {
+      server.updateCert(pem); // same key: tls_spki unchanged, attestation unaffected
+      adminServer?.updateCert(pem);
+    },
+    log,
+  });
+  certs.start();
+  extra.start((name, pem) => server.updateNamedCert(name, pem));
+  const metrics = createMetricsServer(gateway);
+  metrics.listen(METRICS_PORT, METRICS_HOST);
+
+  let stopping = false;
+  process.on('SIGTERM', async () => {
+    if (stopping) return;
+    stopping = true;
+    // gateway.drain() ends with the ledger's drain, which returns only when no reservation is held and the last
+    // checkpoint is anchored (section 4 Draining). Exit only after it: an anchor outage keeps the VM up, never
+    // exits with a reservation held (the compose's stop_grace_period is the hard bound, then R-B4 at next boot).
+    // R-C3: the route speed bins of this run go to disk before exit (also when the drain fails)
+    const saveSpeed = () => {
+      try {
+        routeSpeed.save();
+      } catch {
+        log('route_speed_save_failed', {});
+      }
+    };
+    clearInterval(probeTimer);
+    gateway.stopProbes();
+    try {
+      await gateway.drain();
+      saveSpeed();
+      anchor.close?.(); // after the drain (its last checkpoint): stops the ledger's background session renewal
+      certs.stop();
+      extra.stop();
+      server.close();
+      adminServer?.close();
+      metrics.close();
+      process.exit(0);
+    } catch {
+      log('drain_failed', { reason: 'ledger' });
+      saveSpeed();
+      anchor.close?.();
+      process.exit(75);
+    }
+  });
+}
+
+/**
+ * Maintenance mode (maintenance.js): the admin endpoint (recovery ops, health) and nothing else, on the same TLS key
+ * and port. No metrics listener and no ACME renewal here (runbook 8): the boot certificate serves.
+ */
+function maintenance({ reason, recovery, keys, tls, cert, quoter, config, counters, lists, publishReleaseList, anchor, codeSha256 }) {
+  // publishReleaseList stays open here: a fresh volume holds no list, so the attested anchor cannot be verified and the
+  // ledger cannot open; the operator publishes the list (stored + offered to the anchor) and restarts (runbook 8)
+  const { admin, gateway } = maintenanceApp({ reason, recovery, counters, tokenSha256: adminTokenSha256(process.env), log, publishReleaseList });
+  // the stored release list still serves: ops.mjs --g0-release-key runs G0 against it before sending the token
+  const adminListen = adminListenOf(config); // K8: checked at boot already
+  const handler = createHandler({ gateway, keys, tlsSpki: spkiOfCert(cert), quoter, releaseList: () => lists.current(), acceptedList: () => null, admin: adminListen ? null : admin, codeSha256 });
+  const server = createTlsServer({ key: tls.key, cert, handler, proxyProtocol: config.proxy_protocol === true });
+  const adminServer = listenAdmin(adminListen, { admin, key: tls.key, cert });
+  server.listen(PORT, () => log('listening', { port: PORT })); // the alert maintenance_mode says which mode
+  process.on('SIGTERM', () => {
+    anchor?.close?.();
+    adminServer?.close();
+    server.close();
+    process.exit(0);
+  });
+}
+
+/** K8: the admin endpoint on its own port (env.js adminListenOf), same TLS key and certificate; null when not configured. */
+function listenAdmin(where, { admin, key, cert }) {
+  if (!where) return null;
+  const s = createAdminTlsServer({ key, cert, handler: createAdminHandler(admin) });
+  // a host that is not an address of this container (EADDRNOTAVAIL) or a port in use (EADDRINUSE) refuses boot
+  s.on('error', () => {
+    log('boot_refused', { phase: 'admin_listen' });
+    process.exit(78);
+  });
+  s.listen(where.port, where.host, () => log('listening', { port: where.port }));
+  return s;
+}
+
+boot().catch((e) => {
+  log('boot_refused', { phase: 'boot' });
+  // BootRefused messages hold fixed text and env names only (never values), so they may be printed.
+  if (e instanceof BootRefused) process.stderr.write(e.message + '\n');
+  process.exit(78);
+});

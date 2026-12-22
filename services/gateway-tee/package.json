@@ -1,0 +1,12 @@
+{
+  "name": "@idyl/gateway-tee",
+  "version": "0.0.0",
+  "private": true,
+  "description": "IDYL gateway enclave (Desktop pilot): request pipeline. Zero runtime dependencies.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

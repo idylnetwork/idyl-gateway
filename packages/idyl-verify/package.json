@@ -1,0 +1,18 @@
+{
+  "name": "@idyl/verify",
+  "version": "0.0.0",
+  "private": true,
+  "description": "IDYL client verification library (Node main process): G0 gateway check, sealed calls, evidence store and re-check. Zero dependencies.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node scripts/with-tmp.mjs node --test test/*.test.js test/s3/*.test.js",
+    "attack": "node scripts/with-tmp.mjs node --test --test-concurrency=1 attack/*.attack.js"
+  }
+}

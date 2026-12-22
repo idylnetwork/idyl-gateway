@@ -1,0 +1,1465 @@
+// The request pipeline: section 4 of the system logic, gateway side.
+//
+// createGateway() wires the pieces; handleSealed() takes one sealed request through the state machine and
+// writes sealed answer frames (idyl-protocol v0 frame grammar) to a sink. It owns:
+// section 4 incl. Draining; G3, G5, G7; R-C1, R-C2, R-C4; R-G8, R-G10; R-P7; R-B3; R-B7; R-K2 (server half); I1, I3;
+// section 10 counters. It consumes, never re-implements: the ledger (G1, G2, G6, R-B1
+// max_cost, R-B2 charge, I14, R-G3 anchoring), the provider modules (G4, R-P1..R-P3, R-K1 proof values and route
+// review) and the protocol package.
+//
+// Content rule (G5, I1): prompt, answer and upstream error text live only in local variables of one call and in
+// sealed frames. Nothing here passes them to the logger, the counters, an Error message or the ledger.
+
+import { ERR, P, openEnvelope, plainError, signEvidence, settlementFields } from './protocol.js';
+import { RequestFsm, S } from './state.js';
+import { pickRoute, publicCatalog, usesNativeTools } from './routing.js';
+import { createCounters, createLogger } from './observe.js';
+import {
+  REPLAY_WINDOW_MS,
+  FIRST_TOKEN_TIMEOUT_MS,
+  TOTAL_TIMEOUT_MS,
+  DRAIN_MAX_MS,
+  ABORT_READ_MAX_MS,
+  PROVIDER_CALL_MAX_MS,
+  JOURNAL_INTERVAL_MS,
+  FRAME_BATCH_MS,
+  ACCOUNT_REQUESTS_PER_MINUTE,
+  ACCOUNT_CONCURRENT_REQUESTS,
+  REPLAY_CACHE_MAX,
+  REPLAY_CACHE_MAX_BYTES,
+  ACCOUNT_OPS_PER_MINUTE,
+  OPS_SEEN_MAX,
+  OPS_SEEN_PER_ACCOUNT,
+  EVIDENCE_STORE_MAX_BYTES,
+  DRAIN_PAUSE_MS,
+  PROVIDER_EVIDENCE_MAX_B64,
+  EVIDENCE_GETS_PER_MINUTE,
+  LOGIN_SEEN_MAX,
+  OWN_REFUSALS_MAX,
+  OWN_REFUSALS_PER_ACCOUNT,
+} from './constants.js';
+import { createLogin } from './login.js';
+import { RateLimiter } from './ratelimit.js';
+import { createHash } from 'node:crypto';
+import { createGatewayProbe } from './gateway-probe.js';
+import { createRouteSpeed, sampleTokens } from './route-speed.js';
+
+const PROOFS = new Set(['valid', 'invalid', 'missing', 'channel_only']); // values a complete answer may carry (R-K1)
+const sha256hex = (b) => createHash('sha256').update(b).digest('hex');
+
+/** provider-tee's provider evidence as the bytes the evidence frame carries (base64), or null. */
+function providerEvidenceB64(e) {
+  if (e == null) return null;
+  if (Buffer.isBuffer(e) || e instanceof Uint8Array) return Buffer.from(e).toString('base64');
+  return Buffer.from(typeof e === 'string' ? e : JSON.stringify(e)).toString('base64');
+}
+
+/**
+ * Upstream request fields the gateway forwards from payload.params; everything else is stripped (R-G10).
+ * reasoning_effort: routes that take it (provider-tee) refuse a bad value before any provider call, charge 0; a route
+ * that does not take it drops it silently. The catalog's `reasoning_effort` is true when one route of the offering
+ * takes it; a request that sets it prefers such a route within the same grade (routing.js pickRoute `effort`), so the
+ * effort is dropped only when no route that takes it passes G3 and the request's other filters (native tools, E5's
+ * probe avoidance). A level the route's model does not have is read as the nearest one (idyl-protocol nearestEffort).
+ */
+const FORWARD_PARAMS = Object.freeze(['reasoning_effort', 'temperature', 'top_p', 'stop', 'tools', 'tool_choice', 'parallel_tool_calls', 'response_format', 'seed', 'presence_penalty', 'frequency_penalty']);
+
+/** Errors from the provider module carry one of these codes (interface with provider-tee); anything else = 'error'. */
+const PROVIDER_CODES = new Set(['rejected', 'rate_limited', 'error']);
+
+/** LedgerError codes → what the gateway does before admission. */
+const PRE_LEDGER = Object.freeze({
+  unauthenticated: ERR.AUTH,
+  revoked: ERR.AUTH,
+  suspended: ERR.SUSPENDED,
+  unknown_task: ERR.UNKNOWN_TASK, // v0.5 code; bad_request for an older client (refuseEarly)
+  unknown_offering: ERR.BAD_REQUEST,
+  bad_request: ERR.BAD_REQUEST,
+  request_id_conflict: ERR.BAD_REQUEST, // another account's request_id: never revealed, never reserved (I14)
+  anchor_unavailable: ERR.ANCHOR, // R-G3.5: admits nothing new
+  no_service: ERR.ANCHOR,
+  fenced: ERR.ANCHOR, // R-G9: this VM lost the writer epoch; it stops admitting
+  halted: ERR.ANCHOR,
+  draining: ERR.ANCHOR, // the ledger drains with the gateway; "retry later" (the plain 503 is sent before this)
+  rate_limited: ERR.RATE_LIMITED,
+  cap_below_used: ERR.CAP_BELOW_USED, // task.update below what is spent and held
+  task_closed: ERR.TASK_CLOSED, // 2026-12-15: pre-admission like an unknown task (no reservation, no record)
+});
+
+/** Billed usage for a refusal after forwarding: what the provider reported, else nothing billed (the ledger, R-B0). */
+const NOTHING_BILLED = Object.freeze({ input_tokens: 0, output_tokens: 0 });
+/**
+ * U1 (threat model): a provider's usage is used only when both counts are safe non-negative
+ * integers; anything else is treated as absent (our own count then applies, R-B2), so the ledger never refuses the end
+ * and the reservation always reaches a settlement (R-B7, section 4). Only the two counts pass on.
+ */
+const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
+export const safeUsage = (u) => (u && typeof u === 'object' && isCount(u.input_tokens) && isCount(u.output_tokens) ? { input_tokens: u.input_tokens, output_tokens: u.output_tokens } : null);
+/** LedgerError codes after admission (refused at reserve: error + settlement, charge 0). */
+const POST_LEDGER = Object.freeze({ no_funds: ERR.NO_FUNDS, cap_reached: ERR.AGENT_CAP });
+/** A recorded refusal's reason (the ledger's lookup) → the error code its replay shows: the ledger's codes mapped, the gateway's own as given. */
+const ERR_VALUES = new Set(Object.values(ERR));
+// Codes that tell the client to resend the same request later (idyl-protocol's errors.js retry 'later') are never
+// replayed: the recorded refusal is final, so a resend would get the same answer for ever. They show as internal (retry
+// new_id).
+const NOT_REPLAYED = new Set([ERR.ANCHOR, ERR.DRAINING, ERR.IN_PROGRESS]);
+const replayCode = (reason) => POST_LEDGER[reason] ?? (ERR_VALUES.has(reason) && !NOT_REPLAYED.has(reason) ? reason : null);
+
+class Timeout extends Error {}
+/** Run a provider call with a time limit and an abort signal; throws Timeout or the signal's reason. */
+function bounded(promiseFn, ms, signal) {
+  return new Promise((resolve, reject) => {
+    const done = (fn) => (v) => {
+      clearTimeout(t);
+      signal?.removeEventListener('abort', onAbort);
+      fn(v);
+    };
+    const onAbort = done(() => reject(new Timeout()));
+    const t = setTimeout(onAbort, ms);
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve().then(promiseFn).then(done(resolve), done(reject)); // a call that never settles is left behind
+  });
+}
+
+/**
+ * @param {object} o
+ * @param {object} o.keys        createBootKeys() result (R-G2)
+ * @param {string} o.release     the running release hash, hex32 (P.releaseHash of this release's entry) (G7)
+ * @param {Map}    o.catalog     loadCatalog() result (R-C1)
+ * @param {object} o.ledger      the ledger's in-process API (or test/mocks/mock-ledger.js)
+ * @param {object} o.providers   the provider module's API (or test/mocks/mock-provider.js)
+ * @param {Function} [o.now]
+ * @param {Function} [o.logWrite] log sink (G5 tests capture it)
+ * @param {object} [o.timing]    overrides of the timeouts, tests only
+ * @param {Function} [o.onEnd]   (request_id, state, path, sink) after each request ends; tests only, content-free
+ * @param {object} [o.mailer]    delivers login.email.start codes (login.js); none → email login answers internal
+ * @param {object} [o.replayStore] replay-store.js on the encrypted volume: recorded outcomes of chats (R-G8, R-B7)
+ * @param {object} [o.ownStore]  a second replay-store.js (own dir and budget): the gateway's own refusals, so a
+ *                               refusal flood never evicts chat records
+ */
+export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null }) {
+  const t = {
+    firstToken: FIRST_TOKEN_TIMEOUT_MS,
+    total: TOTAL_TIMEOUT_MS,
+    drainMax: DRAIN_MAX_MS,
+    abortRead: ABORT_READ_MAX_MS,
+    providerCall: PROVIDER_CALL_MAX_MS,
+    journal: JOURNAL_INTERVAL_MS,
+    batch: FRAME_BATCH_MS,
+    drainPause: DRAIN_PAUSE_MS,
+    opsSeenMax: OPS_SEEN_MAX,
+    loginSeenMax: LOGIN_SEEN_MAX,
+    ownRefusalsMax: OWN_REFUSALS_MAX,
+    replayCacheMax: REPLAY_CACHE_MAX,
+    ...timing,
+  };
+  const counters = given ?? createCounters();
+  const log = createLogger(logWrite, { offerings: [...catalog.keys()] });
+  const limiter = RateLimiter.perMinute(ACCOUNT_REQUESTS_PER_MINUTE, undefined, { now });
+  const opsLimiter = RateLimiter.perMinute(ACCOUNT_OPS_PER_MINUTE, undefined, { now });
+  const concurrent = new Map(); // account id → in-flight count (R-P7)
+  const inflight = new Set(); // admitted-or-about-to-be requests (Draining waits for these)
+  // R-G8 replays and the result op: for each ended request, its refusal code or its signed evidence frame. Content-
+  // free (codes, hashes, ids). Also kept on the encrypted volume (replay-store.js) when main.js gives a replayStore,
+  // so a resend after a restart gets the original boot's evidence bundle (the client checks it against that boot).
+  // Bounded by count and by bytes (an evidence frame carries the provider's evidence, capped in buildEvidence).
+  const recorded = new Map();
+  let recordedBytes = 0;
+  // G7 / R-G8 for ops the ledger does not record (task.*, account, result): request_ids seen in the replay window,
+  // memory only (an envelope from an earlier boot cannot be opened). id → { account, at, frames | null (running) }.
+  const opsSeen = new Map();
+  let opsClock = -Infinity;
+  const opsPerAccount = new Map(); // account → entries in opsSeen (R-P7: one account cannot fill the table)
+  // account → highest issued_at refused without being recorded. A client clock up to +5 min ahead can hold its own
+  // account's later ops for at most that long (G7's window); pruned once it can no longer block anything.
+  const opsWatermark = new Map();
+  const cutters = new Set(); // abort(reason) of each running chat (Draining bound)
+  const login = createLogin({ ledger, mailer, now, timing: { mailer: timing.mailer } });
+  // G7 / R-G8 for login.* (anonymous): request_id → { at, frames | null (running) } for the replay window, so a
+  // resend gets the recorded answer (sealed to the sender's answer key) instead of a second run.
+  const loginSeen = new Map();
+  // Refusals B ends itself before any reservation (own R-P7 limit): not in the ledger, so kept here for R-G8/R-B7, and
+  // on the encrypted volume in their own store (ownStore: records { own: { a, at, code, s } }, loaded at boot), so a
+  // resend or `result` after a restart still gets the recorded refusal and settlement. request_id → { account (ownKey of
+  // the account id), at, code, settlement }; its own bounds (keepOwnRefusal), apart from `recorded`.
+  const ownRefusals = new Map();
+  const ownPerAccount = new Map();
+  // account (ownKey) → highest issued_at of an own refusal that could not be kept (share or cap full): no chat of that
+  // account issued at or before it is admitted, so a replay of the refused envelope never runs (pruned after G7's window).
+  // Memory only, on purpose: the boot keys (createBootKeys, R-G2) are new at every boot, so an envelope of an
+  // earlier boot cannot be opened at all (plain `reverify`) and nobody can replay one across a restart; only this boot's
+  // envelopes need the watermark. Pruned by a timer, not on the request path.
+  const ownWatermark = new Map();
+  const OWN_WATERMARK_PRUNE_MS = 30_000;
+  const watermarkPruner = setInterval(() => {
+    const t1 = Math.max(opsClock, now());
+    for (const [a, w] of ownWatermark) if (w < t1 - REPLAY_WINDOW_MS) ownWatermark.delete(a);
+  }, OWN_WATERMARK_PRUNE_MS);
+  watermarkPruner.unref?.();
+  const chatInFlight = new Map(); // request_id → account, chats between lookup and their end (R-G8 "in progress")
+  let draining = false;
+  let fenced = false;
+  const alert = (what) => {
+    counters.inc('alert', what);
+    log('alert', { alert: what });
+  };
+  // E5 has one owner, the provider module (2026-12-15): it keeps the slow-route state, takes the half-open probe slot
+  // in chat and shows a tripped route as down in routes(); the gateway reports each R-B3 first-token timeout by the
+  // chat's signal. Gateway probes on the probe key (gateway-probe.js): no ledger, no account; main.js ticks them,
+  // drain stops them
+  // providers with a probe key (main.js: env; else provider-tee's describe().probe_keys); only their
+  // half-open routes are avoided by user traffic, since only they are probed by the gateway
+  const probeKeyProviders = (() => {
+    if (probeProviders) return new Set(probeProviders);
+    try {
+      return new Set((providers.describe?.()?.probe_keys ?? []).map((k) => k?.provider).filter((p) => typeof p === 'string'));
+    } catch {
+      return new Set();
+    }
+  })();
+  const gwProbe = createGatewayProbe({ providers, counters, now, firstTokenMs: t.firstToken, providerCallMs: t.providerCall, abortReadMs: t.abortRead });
+  // R-G6: when an answer last used a provider machine accepted in its TCB grace (OutOfDate after an Intel TCB recovery)
+  let tcbGraceAt = null;
+  let tcbGraceUntil = null; // the earliest grace end provider-tee reported for a machine an answer used (provider-tee: tcb_grace_until)
+  // R-C1: offerings left out of the catalog at load because their price is below their dearest route (routing.js)
+  for (let i = 0; i < (catalog.belowCost?.length ?? 0); i++) alert('offering_price_below_cost');
+
+  // One copy of each provider evidence (per enclave check), shared by the requests that cite it.
+  const evidenceStore = new Map(); // provider_attestation_hash → base64, own byte budget
+  let evidenceBytes = 0;
+  const decodedEvidence = new Map(); // provider_attestation_hash → raw bytes, for evidence.get parts
+  const DECODED_EVIDENCE_KEPT = 8;
+  const evidenceLimiter = RateLimiter.perMinute(EVIDENCE_GETS_PER_MINUTE, undefined, { now }); // per account
+  const taskGetLimiter = RateLimiter.perMinute(ACCOUNT_OPS_PER_MINUTE, undefined, { now }); // per account (task.get)
+  const durably = (what, fn) => {
+    try {
+      fn();
+    } catch {
+      // the answer still goes out; only a replay after a restart loses it (an own refusal stays in memory: counted apart)
+      const name = what === 'own' ? 'own_refusal_store_failed' : 'replay_store_failed';
+      counters.inc('alert', name);
+      log('alert', { alert: name });
+    }
+  };
+  /** Provider evidence by hash: memory, else the volume (an answer of an earlier boot), else undefined. */
+  const evidenceOf = (h) => {
+    let b64 = evidenceStore.get(h);
+    if (b64 === undefined && replayStore) {
+      b64 = replayStore.getEvidence(h);
+      if (b64 !== undefined) storeEvidence(h, b64, false);
+    }
+    return b64;
+  };
+  const storeEvidence = (h, b64, persist = true) => {
+    if (persist && replayStore) durably('evidence', () => replayStore.putEvidence(h, b64));
+    if (evidenceStore.has(h)) evidenceStore.delete(h);
+    else evidenceBytes += b64.length;
+    evidenceStore.set(h, b64); // most recently used last
+    while (evidenceStore.size > 1 && evidenceBytes > EVIDENCE_STORE_MAX_BYTES) {
+      const [k, old] = evidenceStore.entries().next().value;
+      evidenceStore.delete(k);
+      decodedEvidence.delete(k);
+      evidenceBytes -= old.length;
+    }
+  };
+  // large: provider evidence too big for the evidence frame (sent with provider_evidence null); kept here and served
+  // in parts by op evidence.get (protocol v0.2), never put back into a replayed frame.
+  const remember = (requestId, v0, large = null, persist = true) => {
+    let v = v0;
+    if (v0.evidence?.provider_evidence) {
+      const h = v0.evidence.bundle.body.provider_attestation_hash;
+      storeEvidence(h, v0.evidence.provider_evidence);
+      v = { ...v0, evidence: { ...v0.evidence, provider_evidence: null }, evidenceRef: h };
+    } else if (large && v0.evidence) {
+      const h = v0.evidence.bundle.body.provider_attestation_hash;
+      storeEvidence(h, large);
+      v = { ...v0, evidenceRef: h, evidenceParted: true };
+    }
+    if (persist && replayStore) durably('record', () => replayStore.append(requestId, v));
+    keep(requestId, v);
+  };
+  const keep = (requestId, v) => {
+    const size = v.evidence ? JSON.stringify(v.evidence).length : 64;
+    const prev = recorded.get(requestId);
+    if (prev) {
+      recorded.delete(requestId);
+      recordedBytes -= prev.size;
+    }
+    recorded.set(requestId, { ...v, size });
+    recordedBytes += size;
+    while (recorded.size > 0 && (recorded.size > t.replayCacheMax || recordedBytes > REPLAY_CACHE_MAX_BYTES)) {
+      const [k, old] = recorded.entries().next().value;
+      recorded.delete(k);
+      recordedBytes -= old.size;
+    }
+  };
+
+  // Records of earlier boots (oldest first), back into the bounded map; their evidence is read from the volume on use.
+  // Own refusals go back to their own table (pruned by age at the next refusal or check).
+  if (replayStore) {
+    try {
+      for (const [id, v] of replayStore.load()) keep(id, v);
+    } catch {
+      counters.inc('alert', 'replay_store_failed');
+    }
+  }
+  // Own refusals of earlier boots, from their own store (pruned by age at the next refusal).
+  if (ownStore) {
+    try {
+      for (const [id, v] of ownStore.load()) if (v.own) loadOwnRefusal(id, v.own);
+    } catch {
+      counters.inc('alert', 'replay_store_failed');
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------------
+  // One request
+
+  async function handleSealed(bytes, sink) {
+    const fsm = new RequestFsm();
+    const opened = openEnvelope(keys, bytes);
+    if (opened.plain) {
+      // Cannot seal an answer without the envelope's keys: a plain, content-free error (R-G2 "re-verify").
+      fsm.to(S.Refused);
+      counters.inc('refused', opened.plain);
+      if (opened.plain === ERR.REVERIFY) counters.inc('replays_refused', opened.plain);
+      counters.inc('ended', S.Refused);
+      onEnd(null, fsm.state, fsm.path, sink);
+      return sink.plain(plainError(opened.plain));
+    }
+    const ctx = {
+      fsm,
+      out: frameWriter(opened.writer, sink, t.batch),
+      sink,
+      request: opened.request,
+      requestHash: opened.requestHash,
+      requestId: opened.request?.request_id ?? null,
+      reserved: false, // the ledger holds a reservation for this request
+      forwarded: false, // markForwarded done
+      ledgerEnded: false, // settle/refuse recorded
+      counted: { input_tokens: 0, output_tokens: 0 },
+    };
+    if (opened.refuse) {
+      refuseEarly(ctx, opened.refuse);
+      return onEnd(ctx.requestId, fsm.state, fsm.path, sink);
+    }
+    // Draining (section 4): no new chat is admitted; it is answered before it joins the requests the drain
+    // waits for, so steady traffic cannot keep a drain from ending. Other ops (result, account...) still answer.
+    if ((draining || fenced) && ctx.request.op === 'chat') {
+      counters.inc('draining_refused');
+      fsm.to(S.Refused);
+      counters.inc('ended', S.Refused);
+      sink.plain(plainError(ERR.DRAINING));
+      return onEnd(ctx.requestId, fsm.state, fsm.path, sink);
+    }
+    const p = handle(ctx).catch(() => internalEnd(ctx));
+    inflight.add(p);
+    try {
+      await p;
+    } finally {
+      inflight.delete(p);
+      onEnd(ctx.requestId, fsm.state, fsm.path, sink);
+    }
+  }
+
+  async function handle(ctx) {
+    const { request } = ctx;
+
+    // G7: release hash = running release; issued_at inside the replay window. (Sealed to this boot's key was
+    // checked by openEnvelope; request_id shape by the protocol.) request_id known → R-G8, after authentication.
+    if (request.release_hash !== release) return refuseEarly(ctx, ERR.OTHER_RELEASE, true);
+    if (Math.abs(now() - request.issued_at) > REPLAY_WINDOW_MS) return refuseEarly(ctx, ERR.EXPIRED, true);
+
+    // Compatibility rule (idyl-protocol, v0.4): an op the client's version does not have is unknown to it
+    if (!P.opAllowed(request.op, P.requestProto(request))) return refuseEarly(ctx, ERR.UNKNOWN_OP);
+    if (request.op === 'catalog') return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: (id) => routeSpeed.p50(id) }) });
+    if (request.op.startsWith('login.')) return loginOnce(ctx);
+
+    // G1 (owned by the ledger): account active, key not revoked.
+    let auth;
+    try {
+      auth = await ledger.authenticate(request.cred);
+    } catch (e) {
+      return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
+    }
+    const account = {
+      id: auth.account_id,
+      api_key_id: auth.api_key_id ?? null,
+      blocked_providers: auth.blocked_providers ?? [],
+      prefs: { allow_relay: auth.allow_relay !== false },
+    };
+
+    if (request.op !== 'chat') return opOnce(ctx, account);
+
+    // R-G8: request_id already known → the recorded outcome and charge; nothing reserved or forwarded.
+    const known = await ledger.lookup(ctx.requestId, account.id);
+    if (known) return replayed(ctx, known);
+    const own = ownRefusal(ctx.requestId, account.id);
+    if (own === 'other') return refuseEarly(ctx, ERR.BAD_REQUEST, true); // another account's id: never revealed
+    if (own) return replayed(ctx, own);
+
+    // Checked again after the awaits above (and once more right before the reservation): a drain that began
+    // meanwhile admits nothing new.
+    if (draining || fenced) {
+      counters.inc('draining_refused');
+      return refuseEarly(ctx, ERR.ANCHOR);
+    }
+
+    const offering = catalog.get(request.payload.offering);
+    if (!offering) return refuseEarly(ctx, ERR.BAD_REQUEST);
+
+    // R-G8: the same id while in flight → in progress (no await since the lookup and ownRefusal checks above)
+    // (another account's id: bad_request, never revealed, as everywhere else)
+    const flying = chatInFlight.get(ctx.requestId);
+    if (flying !== undefined) return refuseEarly(ctx, flying === account.id ? ERR.IN_PROGRESS : ERR.BAD_REQUEST, flying === account.id);
+    chatInFlight.set(ctx.requestId, account.id);
+    concurrent.set(account.id, (concurrent.get(account.id) || 0) + 1);
+    try {
+      return await runChat(ctx, account, offering);
+    } finally {
+      chatInFlight.delete(ctx.requestId);
+      const left = (concurrent.get(account.id) || 1) - 1;
+      if (left <= 0) concurrent.delete(account.id);
+      else concurrent.set(account.id, left);
+    }
+  }
+
+  async function runChat(ctx, account, offering) {
+    const { fsm, out, sink, request, requestId } = ctx;
+    const payload = request.payload;
+    // R-B3: 10 min total, counted from admission, also bounds the provider calls before forwarding.
+    const ac = new AbortController();
+    let cutReason = null; // why the gateway aborted upstream
+    const abort = (why) => {
+      if (!cutReason) cutReason = why;
+      ac.abort();
+    };
+    const totalTimer = setTimeout(() => abort(ERR.TOTAL_TIMEOUT), t.total);
+    cutters.add(abort);
+    const onClose = () => abort('client_disconnected');
+    sink.onClose(onClose);
+    out.onBroken = (why) => abort(why === 'internal' ? ERR.INTERNAL : 'client_disconnected');
+    try {
+      return await chatSteps();
+    } finally {
+      clearTimeout(totalTimer);
+      cutters.delete(abort);
+      sink.offClose?.(onClose);
+    }
+
+    async function chatSteps() {
+      // R-P7: IDYL's own per-account limits, below the provider's per-key limits (Admitted → Refused, charge 0).
+      // R-G8 fail closed: while the account's share of kept own refusals is full, or for an envelope issued at or
+      // before one that was refused unkept, every chat of the account is refused the same way (see keepOwnRefusal).
+      if (ownBlocked(account.id, request.issued_at) || (concurrent.get(account.id) || 0) > ACCOUNT_CONCURRENT_REQUESTS || !limiter.take(account.id).ok) {
+        return refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
+      }
+      let routes;
+      let inputTokens = 0;
+      const askedMax = payload.max_tokens;
+      try {
+        routes = await bounded(() => routesMap(), t.providerCall, ac.signal);
+        // R-B1 (ledger): our own input count (provider-tee's countInput; the route is picked after the reservation, so
+        // the largest count over the offering's routes); the ledger applies the margin and max_tokens.
+        const probe = buildUpstream(payload, askedMax ?? offering.default_max_tokens);
+        for (const id of offering.routes) {
+          const r = routes.get(id);
+          if (r) inputTokens = Math.max(inputTokens, await bounded(() => providers.countInput(r, probe), t.providerCall, ac.signal));
+        }
+      } catch {
+        return refuseEarly(ctx, ERR.INTERNAL);
+      }
+      ctx.counted.input_tokens = inputTokens;
+
+      // Reserve. The ledger applies R-G8/I14 (known id), G1, G2 and G6 atomically, and resolves only after the anchor
+      // recorded the reservation (R-G3.3). The state machine moves only once the answer is known, so a known id
+      // takes the diagram's Sealed → [*] edge.
+      if (draining || fenced) {
+        counters.inc('draining_refused');
+        return refuseEarly(ctx, ERR.ANCHOR);
+      }
+      let res;
+      try {
+        res = await ledger.reserve({
+          request_id: requestId,
+          account_id: account.id,
+          api_key_id: account.api_key_id,
+          offering_id: offering.id,
+          input_tokens: inputTokens,
+          max_tokens: askedMax,
+          task_id: payload.task_id ?? null,
+        });
+      } catch (e) {
+        if (e?.code === 'anchor_unavailable') counters.inc('alert', 'anchor_unavailable');
+        // Anchor down at reserve: pre-admission anchor_unavailable, never a settlement. R-G3.5 "nothing new is
+        // admitted", and the ledger's close of that reservation is not anchored, so showing it would break R-G3.3.
+        if (e?.code === 'fenced' || e?.code === 'halted') fenced = true;
+        // The ledger records these (charge 0, anchored) and hands the settlement back: `result` and a resend replay them
+        if (POST_LEDGER[e?.code]) return e.settlement ? refusedAtReserve(ctx, POST_LEDGER[e.code], e.settlement) : refuseUnreserved(ctx, account, POST_LEDGER[e.code]);
+        return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.INTERNAL);
+      }
+      if (res.status !== 'reserved') return replayed(ctx, res);
+      fsm.to(S.Admitted);
+      fsm.to(S.Reserved);
+      ctx.reserved = true;
+      const upstream = buildUpstream(payload, res.max_tokens); // R-B1: max_tokens always sent upstream
+
+      // RouteCheck: G3 + R-C2 (one route, 5.4), then G4 by provider-tee, bounded and raced with a
+      // client disconnect.
+      fsm.to(S.RouteCheck);
+      // native tool fields go only to a route that passes them natively (provider-tee's tools mode); none → no_route,
+      // never a forward that provider-tee would refuse after the reservation
+      // E5: provider-tee shows a slow route down (and a half-open one down while its probe runs), so G3 skips it here.
+      // A half-open route (provider-tee: needs_probe) is picked only when no other route passes: provider-tee's chat
+      // refuses a barred account or a second request for the probe slot with rejected {0,0}, and the ledger allows one
+      // forward per request (already_forwarded), so that refusal cannot be re-picked after markForwarded; avoiding it
+      // here serves the request on the other route. The gateway's own probes (probeCandidates) still
+      // bring such a route back.
+      // G3 runs on the real statuses (relay clause intact); the half-open route is dropped only afterwards
+      const route = pickRoute(offering, routes, account, { nativeTools: usesNativeTools(upstream), avoidProbe: probeKeyProviders, effort: upstream.reasoning_effort !== undefined });
+      if (!route) return refuseReserved(ctx, ERR.NO_ROUTE);
+      // a route that does not take a reasoning effort never receives one (provider-tee's route field; its modules
+      // would forward it to a model that may reject it)
+      if (route.reasoning_effort !== true) delete upstream.reasoning_effort;
+      // a level this model does not have is read as the nearest it has (an unknown word stays, and provider-tee refuses it)
+      else if (upstream.reasoning_effort !== undefined && route.reasoning_efforts?.length) upstream.reasoning_effort = P.nearestEffort(upstream.reasoning_effort, route.reasoning_efforts) ?? upstream.reasoning_effort;
+      let enclaves = null;
+      try {
+        enclaves = await bounded(() => providers.verify(route), t.providerCall, ac.signal);
+      } catch {
+        enclaves = null;
+      }
+      if (cutReason) return refuseReserved(ctx, cutReason === ERR.TOTAL_TIMEOUT ? ERR.TOTAL_TIMEOUT : ERR.INTERNAL);
+      if (!Array.isArray(enclaves) || enclaves.length === 0) {
+        counters.inc('alert', 'provider_check_failure');
+        return refuseReserved(ctx, ERR.PROVIDER_CHECK);
+      }
+      const enclave = enclaves[0];
+      // R-G6 (section 13: OutOfDate accepted for 30 days of grace "with an alert"). Contract expected from
+      // provider-tee: a verify() entry carries `tcb_grace: true` when G4 accepted that machine only through the
+      // policy's grace period (idyl-protocol's evalTcb / evalSnpTcb result `grace`); absent or anything else = not in
+      // grace. Counted per answer that uses such a machine; health warns while one was used recently.
+      if (enclave?.tcb_grace === true) {
+        tcbGraceAt = now();
+        const until = enclave.tcb_grace_until;
+        if (Number.isSafeInteger(until) && until > 0) tcbGraceUntil = tcbGraceUntil === null || until < tcbGraceUntil || tcbGraceUntil < now() ? until : tcbGraceUntil;
+        alert('tcb_grace');
+      }
+      // R-B2 estimate: our own count with the chosen route's tokenizer (the reservation used the largest count).
+      try {
+        ctx.counted.input_tokens = await bounded(() => providers.countInput(route, upstream), t.providerCall, ac.signal);
+      } catch {
+        /* keep the reservation's count */
+      }
+      if (cutReason) return refuseReserved(ctx, cutReason === ERR.TOTAL_TIMEOUT ? ERR.TOTAL_TIMEOUT : ERR.INTERNAL);
+      ctx.accountId = account.id; // provider-tee: chat's 5th argument picks the account's provider key (R-P4)
+      return forward(ctx, offering, route, enclave, upstream, ac, abort, () => cutReason);
+    }
+  }
+
+  async function forward(ctx, offering, route, enclave, upstream, ac, abort, getCut) {
+    const { fsm, out, requestId } = ctx;
+    ctx.route = route;
+    ctx.enclave = enclave;
+    // markForwarded first: it makes "forwarded" durable for R-B4 (a) before the upstream POST.
+    // provider_key_id: the key provider-tee's pool assigns to this account (R-B6 reconciliation per key).
+    // provider-tee (R-B6): chat gets this same key id and refuses before the POST if a ban moved the account meanwhile,
+    // so the recorded id is always the key that was used.
+    ctx.providerKeyId = providers.keyIdFor?.(route, ctx.accountId) ?? null;
+    ledger.markForwarded(requestId, { route_id: route.id, provider: route.provider, provider_key_id: ctx.providerKeyId });
+    ctx.forwarded = true;
+    fsm.to(S.Forwarding);
+
+    const firstTimer = setTimeout(() => abort(ERR.FIRST_TOKEN_TIMEOUT), t.firstToken);
+    let providerRequestId = null;
+    const journalTimer = setInterval(() => {
+      try {
+        Promise.resolve(ledger.journal(requestId, { out_tokens: ctx.counted.output_tokens, provider_request_id: providerRequestId ?? undefined })).catch(() => {});
+      } catch {
+        /* never crash the process from a timer; R-B4 (c) bounds a stale journal */
+      }
+    }, t.journal);
+    let deadlineTimer = null;
+    let armDeadline = null;
+    let tokensArrived = false; // the provider generated output, whether or not it reached the client
+    let final = null;
+    let providerError = null;
+    let streamed = false;
+    let iter = null;
+    let completed = false;
+    const startStreaming = () => {
+      if (streamed) return;
+      streamed = true;
+      clearTimeout(firstTimer);
+      fsm.to(S.Streaming);
+    };
+    out.onFirstData = startStreaming; // Forwarding → Streaming: the first data frame actually sent
+    const fromProvider = (e) => Object.assign(new Error('provider'), { code: e?.code, usage: e?.usage, fromProvider: true });
+
+    try {
+      // R-B3: after an abort the stream is read to its close, but bounded by abortRead, also for a next()
+      // that was already pending when the abort came.
+      const readDeadline = new Promise((resolve) => {
+        armDeadline = () => (deadlineTimer = setTimeout(() => resolve({ done: true, timedOut: true }), t.abortRead));
+        if (ac.signal.aborted) armDeadline();
+        else ac.signal.addEventListener('abort', armDeadline, { once: true });
+      });
+      try {
+        iter = providers.chat(route, upstream, ac.signal, enclave, { account_id: ctx.accountId, key_id: ctx.providerKeyId ?? undefined })[Symbol.asyncIterator]();
+      } catch (e) {
+        throw fromProvider(e);
+      }
+      for (;;) {
+        let step;
+        try {
+          step = await Promise.race([iter.next(), readDeadline]);
+        } catch (e) {
+          throw fromProvider(e);
+        }
+        if (step.done) {
+          completed = !step.timedOut;
+          break;
+        }
+        const ev = step.value;
+        if (ev?.type === 'final') {
+          final = { ...ev, usage: safeUsage(ev.usage) };
+          if (ev.usage && !final.usage) counters.inc('usage_malformed');
+          if (final.usage) ctx.billed = final.usage;
+          if (typeof ev.provider_request_id === 'string') providerRequestId = ev.provider_request_id;
+          // v0.4: what protects native tool fields on this route (provider-tee), for an answer that used them (signed
+          // below)
+          ctx.toolCoverage = P.TOOL_COVERAGE.includes(ev.tool_coverage) ? ev.tool_coverage : null;
+          continue;
+        }
+        if (ev?.type !== 'delta') continue;
+        // R-B2 (estimate input): everything the provider generated counts, also what arrives after a cut; a chunk
+        // with no token (role only, empty) counts nothing.
+        const generated = Number.isInteger(ev.tokens) && ev.tokens > 0 ? ev.tokens : ev.text || ev.reasoning || ev.tool_calls?.length ? 1 : 0;
+        ctx.counted.output_tokens += generated;
+        if (generated) tokensArrived = true;
+        if (ac.signal.aborted) continue; // nothing reaches the client after a cut
+        // Forwarding → Streaming on the first token that becomes a data frame; an empty or role-only chunk is not
+        // one, so the first-token timer keeps running and a cut before any data ends Refused (section 4).
+        if (!out.delta(ev)) continue;
+        clearTimeout(firstTimer); // a first token arrived; Streaming begins when its data frame is sent
+        ctx.firstTokenAt ??= now(); // R-C3 speed sample (route-speed.js)
+      }
+    } catch (e) {
+      if (!e?.fromProvider) throw e; // a gateway-side failure: internalEnd, after the finally aborted upstream
+      providerError = PROVIDER_CODES.has(e.code) ? e.code : 'error';
+      const billed = safeUsage(e.usage); // U1: a malformed usage counts as absent
+      if (e.usage && !billed) counters.inc('usage_malformed');
+      if (billed && !final?.usage) final = { ...final, usage: billed }; // what the provider billed, if it said
+      if (billed) ctx.billed = billed;
+    } finally {
+      if (!completed) {
+        ac.abort(); // R-B3: never leave the provider generating
+        Promise.resolve()
+          .then(() => iter?.return?.())
+          .catch(() => {});
+      }
+      clearTimeout(firstTimer);
+      clearInterval(journalTimer);
+      clearTimeout(deadlineTimer); // after the abort above, which may have armed it
+      if (armDeadline) ac.signal.removeEventListener('abort', armDeadline); // a later abort (a failed last write) arms nothing
+    }
+    out.flush(); // the last batch; a frame that cannot be sealed here cuts the answer (onBroken → internal)
+    const cutReason = getCut();
+    // E5 (provider-tee): the R-B3 first-token timeout, reported by the signal given to chat (provider-tee: once per
+    // request, its source)
+    if (cutReason === ERR.FIRST_TOKEN_TIMEOUT) reportSlow(route, ac.signal);
+    // A complete answer with no delta (an empty answer) is still an answer: Forwarding → Streaming → end.
+    if (!streamed && final && completed && !providerError && !cutReason) startStreaming();
+
+    const usage = final?.usage ?? null;
+    const estimate = { ...ctx.counted };
+    // R-C3: a complete answer is one speed sample of its route (content-free: tokens and times)
+    if (completed && !cutReason && !providerError && ctx.firstTokenAt !== undefined) routeSpeed.record(ctx.route.id, sampleTokens(usage?.output_tokens, ctx.counted.output_tokens), ctx.firstTokenAt, now()); // route-speed.js sampleTokens
+    counters.inc('usage_total');
+    if (!usage) counters.inc('usage_estimated');
+
+    // Not streamed: Forwarding → Refused, charge = what the provider billed (usually 0), rest released.
+    if (!streamed) {
+      const code =
+        cutReason === ERR.FIRST_TOKEN_TIMEOUT
+          ? ERR.FIRST_TOKEN_TIMEOUT
+          : cutReason === ERR.TOTAL_TIMEOUT
+            ? ERR.TOTAL_TIMEOUT
+            : providerError === 'rate_limited'
+              ? ERR.RATE_LIMITED
+              : cutReason === 'client_disconnected' || cutReason === ERR.INTERNAL
+                ? ERR.INTERNAL // no protocol code for "client gone"; nobody reads this frame
+                : ERR.PROVIDER_REFUSED;
+      fsm.to(S.Refused);
+      // Section 4/7: "charge = what the provider billed (usually 0)"; R-B0. The provider's report; else, if it
+      // generated tokens, our count (R-B2); else {0,0}.
+      const s = await ledger.refuse({
+        request_id: requestId,
+        reason: cutReason === 'client_disconnected' ? 'client_disconnected' : code,
+        usage: usage ?? (tokensArrived ? null : NOTHING_BILLED),
+        estimate: tokensArrived ? estimate : null,
+      });
+      ctx.ledgerEnded = true;
+      return refusedAfterAdmission(ctx, code, s);
+    }
+
+    // Streamed: cut (disconnect, 10 min, provider error) → Settled with none_partial; else proof from provider-tee
+    // (R-K1).
+    const cut = cutReason !== null || providerError !== null || !final;
+    const proof = cut ? 'none_partial' : PROOFS.has(final.proof) ? final.proof : 'missing';
+    const end = !cut && (proof === 'invalid' || proof === 'missing') ? S.Unverified : S.Settled;
+    fsm.to(end);
+    if (!cut) {
+      try {
+        providers.reportProof(route, proof); // R-K1 (provider-tee): invalid → route review; missing → review above a rate
+      } catch {
+        /* provider-tee's bookkeeping must not keep the answer from settling */
+      }
+    }
+    if (end === S.Unverified) {
+      counters.inc('unverified');
+      counters.inc('alert', proof === 'invalid' ? 'proof_invalid' : 'proof_missing');
+    }
+    const s = await ledger.settle({
+      request_id: requestId,
+      usage,
+      estimate,
+      proof,
+      outcome: end === S.Unverified ? 'unverified' : 'settled',
+      provider_request_id: providerRequestId,
+    });
+    ctx.ledgerEnded = true;
+    const cutCode = !cut ? null : cutReason === ERR.TOTAL_TIMEOUT ? ERR.TOTAL_TIMEOUT : providerError || !cutReason ? ERR.PROVIDER_ERROR : ERR.INTERNAL;
+    const evidence = buildEvidence(ctx, proof);
+    return answered(ctx, s, proof, evidence, cutCode);
+  }
+
+  /** R-K2: the signed evidence frame for an answer, or null if it cannot be built. */
+  function buildEvidence(ctx, proof) {
+    ctx.out.flush(); // buffered data goes out first, so the signed answer hash covers everything the client gets
+    try {
+      const fullEvidence = providerEvidenceB64(ctx.enclave.evidence);
+      // Provider evidence is sent whole up to what fits in one frame beside the bundle. Above that the frame carries
+      // null (the hash is signed) and the client fetches it in parts with op evidence.get (protocol v0.2).
+      const providerEvidence = fullEvidence && fullEvidence.length <= PROVIDER_EVIDENCE_MAX_B64 ? fullEvidence : null;
+      ctx.largeEvidence = fullEvidence && !providerEvidence ? fullEvidence : null;
+      if (ctx.largeEvidence && Math.ceil(Buffer.byteLength(ctx.largeEvidence, 'base64') / P.LIMITS.EVIDENCE_PART_BYTES) > P.LIMITS.EVIDENCE_PARTS_MAX) {
+        counters.inc('alert', 'provider_evidence_too_large'); // beyond v0.2's 16 parts: hash only, not served
+        ctx.largeEvidence = null;
+      }
+      return {
+        t: 'evidence',
+        final: true,
+        bundle: signEvidence(keys, {
+          request_id: ctx.requestId,
+          request_hash: ctx.requestHash,
+          answer_hash: ctx.out.answerHash(), // over the data frames as the client received them (idyl-protocol: answerHasher)
+          route: ctx.route.id,
+          enclave_key: String(ctx.enclave.enclave_key),
+          provider_attestation_hash: sha256hex(Buffer.from(fullEvidence ?? '', 'base64')),
+          checked_at: ctx.enclave.checked_at,
+          accepted_list_version: ctx.enclave.accepted_list_version ?? providers.acceptedListVersion(), // the list G4 used
+          proof,
+          tcb_policy_version: ctx.enclave.tcb_policy_version ?? providers.tcbPolicyVersion(), // G4 (provider-tee): the policy the enclave check ran under
+          ...(ctx.toolCoverage ? { tool_coverage: ctx.toolCoverage } : {}), // v0.4: dropped for older clients (idyl-protocol)
+        }, P.requestProto(ctx.request)),
+        provider_evidence: providerEvidence,
+      };
+    } catch {
+      return null; // see answered()
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------------
+  // Ends. Frame sequences follow idyl-protocol frames.js (createSequenceChecker); tests check every answer.
+
+  /** Before admission: one final error frame, nothing reserved. */
+  function refuseEarly(ctx, code0, replay = false) {
+    // Compatibility rule 5 (idyl-protocol): a code added after the client's version is sent as the fallback that version knows
+    const code = ctx.request ? P.errorCodeFor(code0, P.requestProto(ctx.request)) : code0;
+    ctx.errorCode0 = code0; // opOnce records this one, so a replay is shaped for the resend's version
+    ctx.fsm.to(S.Refused);
+    counters.inc('refused', code);
+    if (replay) counters.inc('replays_refused', code);
+    counters.inc('ended', S.Refused);
+    log('request_end', { state: S.Refused, reason: code });
+    return ctx.out.end([{ t: 'error', code, final: true }]);
+  }
+
+  /** Admitted → Refused before anything was reserved (no funds, agent cap, own rate limit): charge 0 (R-B7). */
+  async function refuseUnreserved(ctx, account, code) {
+    // R-A2: the settlement reports the task as it stands; a task_id that is not this account's is unknown_task
+    // (refused before admission: there is no task to report).
+    const taskId = ctx.request.payload?.task_id;
+    let task;
+    if (taskId) {
+      try {
+        task = await ledger.task.get({ account_id: account.id, task_id: taskId });
+      } catch {
+        task = null;
+      }
+      if (!task) return refuseEarly(ctx, ERR.UNKNOWN_TASK); // The ledger returns null for an unknown or foreign task
+    }
+    ctx.fsm.to(S.Admitted);
+    ctx.fsm.to(S.Refused);
+    let balance = 0;
+    try {
+      balance = (await ledger.account(account.id))?.balance_usd_micro ?? 0;
+    } catch {
+      /* the frame still goes out */
+    }
+    const s = { request_id: ctx.requestId, charge: 0, quota_after: 0, balance_after: balance, proof: null, usage: { tokens_in: 0, tokens_out: 0, source: null } };
+    if (task) s.task = { task_id: task.task_id, budget_cap: task.budget_cap, spent: task.spent, held: task.held };
+    // Not in the ledger: kept with its settlement and owner (memory and the replay store), so a resend or the result
+    // op replays it instead of a second admission (R-G8 "no second forward", R-B7), also after a restart.
+    keepOwnRefusal(ctx.requestId, account.id, code, s, ctx.request.issued_at);
+    return refusedAfterAdmission(ctx, code, s, false);
+  }
+
+  /** Admitted → Refused at reserve (no funds, agent cap): the ledger recorded it; its settlement is the frame (R-B7). */
+  function refusedAtReserve(ctx, code, settlement) {
+    ctx.fsm.to(S.Admitted);
+    ctx.fsm.to(S.Refused);
+    return refusedAfterAdmission(ctx, code, settlement);
+  }
+
+  /** RouteCheck → Refused: release the whole reservation through the ledger (charge 0, I4a). */
+  async function refuseReserved(ctx, code) {
+    ctx.fsm.to(S.Refused);
+    const s = await ledger.refuse({ request_id: ctx.requestId, reason: code });
+    ctx.ledgerEnded = true;
+    return refusedAfterAdmission(ctx, code, s);
+  }
+
+  /** error (non-final) + settlement (final, proof null). Recorded for replays when the ledger holds it. */
+  function refusedAfterAdmission(ctx, code, s, record = true) {
+    if (record) remember(ctx.requestId, { code });
+    counters.inc('refused', code);
+    counters.inc('ended', ctx.fsm.state);
+    log('request_end', { state: ctx.fsm.state, reason: code });
+    return ctx.out.end([
+      { t: 'error', code, request_id: ctx.requestId },
+      { t: 'settlement', final: true, ...settlementFields({ ...s, proof: null }) },
+    ]);
+  }
+
+  /** [error(cut)] + settlement + evidence(final) (R-B7, R-K2). */
+  function answered(ctx, s, proof, evidence, cutCode) {
+    const frames = [];
+    if (cutCode) frames.push({ t: 'error', code: cutCode, request_id: ctx.requestId });
+    counters.inc('ended', ctx.fsm.state);
+    if (!evidence) {
+      // Evidence could not be signed (keys are in memory, so this should not happen). The grammar has no valid end
+      // for an answer without evidence: the stream ends without a final frame and the client reports a cut. The
+      // ledger already holds the settlement (R-B7); the result op answers with an internal error.
+      counters.inc('refused', ERR.INTERNAL);
+      log('request_end', { state: ctx.fsm.state, reason: ERR.INTERNAL });
+      return ctx.out.end([...frames, { t: 'settlement', ...settlementFields({ ...s, proof }) }]);
+    }
+    remember(ctx.requestId, { evidence }, ctx.largeEvidence);
+    counters.inc('proof', proof);
+    log('request_end', { state: ctx.fsm.state, reason: 'ok', proof });
+    frames.push({ t: 'settlement', ...settlementFields({ ...s, proof }) }, evidence);
+    return ctx.out.end(frames);
+  }
+
+  /**
+   * An unexpected exception inside the pipeline. Every reservation still reaches an end (section 4) and every
+   * request still gets a final frame (R-B7): not forwarded → refused, charge 0 (I4a); forwarded and not streamed
+   * → refused, charged the provider's report, else our count if tokens were generated, else {0,0} (R-B0);
+   * streamed → settled none_partial. Logged by state
+   * and code only (G5).
+   */
+  async function internalEnd(ctx) {
+    const { fsm, out, requestId } = ctx;
+    log('internal_error', { state: fsm.state, reason: ERR.INTERNAL });
+    if (!fsm.ended) out.flush(); // a batch still buffered goes out now, so state and frames agree from here on
+    const streamed = fsm.path.includes(S.Streaming);
+    let s = null;
+    try {
+      if (ctx.reserved && !ctx.ledgerEnded) {
+        s =
+          ctx.forwarded && streamed
+            ? await ledger.settle({ request_id: requestId, usage: ctx.billed ?? null, estimate: { ...ctx.counted }, proof: 'none_partial', outcome: 'settled' })
+            : await ledger.refuse({
+                request_id: requestId,
+                reason: ERR.INTERNAL,
+                // R-B0: the provider's report; else, if it generated tokens, our count; else nothing billed.
+                usage: !ctx.forwarded ? null : ctx.billed ?? (ctx.counted.output_tokens > 0 ? null : NOTHING_BILLED),
+                estimate: ctx.forwarded && !ctx.billed && ctx.counted.output_tokens > 0 ? { ...ctx.counted } : null,
+              });
+        ctx.ledgerEnded = true;
+      }
+    } catch {
+      // The ledger could not record the end: the reservation stays held and R-B4 resolves it at the next boot.
+    }
+    if (!fsm.ended) fsm.state = streamed ? S.Settled : S.Refused; // the failed edge is not retried
+    counters.inc('refused', ERR.INTERNAL);
+    if (!s) {
+      counters.inc('ended', fsm.state);
+      // No settlement to send. Before any data: one final error frame. After data the grammar has no end without a
+      // settlement, so the stream ends without a final frame (the client reports a cut and asks the result op later).
+      return out.end(streamed ? [] : [{ t: 'error', code: ERR.INTERNAL, final: true }]);
+    }
+    if (!streamed) return refusedAfterAdmission(ctx, ERR.INTERNAL, s);
+    // Streamed: a cut answer (grammar: error(internal) settlement(none_partial) evidence).
+    return answered(ctx, s, 'none_partial', buildEvidence(ctx, 'none_partial'), ERR.INTERNAL);
+  }
+
+  /** The account as kept with own refusals (memory and disk): a hash, never the account id itself. */
+  const ownKey = (accountId) => createHash('sha256').update('idyl-gw-own-refusal\0').update(String(accountId)).digest('hex').slice(0, 32);
+
+  /** Own refusals older than twice the replay window are dropped (monotonic clock, like opsSeen). Time-ordered: stops at
+   *  the first one still young, so the common call costs O(1). */
+  function pruneOwn() {
+    const t1 = (opsClock = Math.max(opsClock, now()));
+    for (const [k, v] of ownRefusals) {
+      if (v.at >= t1 - 2 * REPLAY_WINDOW_MS) break;
+      ownRefusals.delete(k);
+      const n = (ownPerAccount.get(v.account) || 1) - 1;
+      if (n <= 0) ownPerAccount.delete(v.account);
+      else ownPerAccount.set(v.account, n);
+    }
+    return t1;
+  }
+
+  /**
+   * R-G8 fail closed. An own refusal that cannot be kept (share or overall cap full) could be admitted by a later
+   * replay of its envelope, so its issued_at becomes the account's watermark: an envelope issued at or before it is
+   * refused the same way (rate_limited, not kept). A replay carries the envelope's issued_at, so it is refused while the
+   * watermark lasts, and G7 refuses it as expired after that. Newer chats are served (an honest user is not locked out
+   * by a full share: each refusal that cannot be kept raises the watermark again). A client never resends a
+   * rate_limited request_id (idyl-protocol's errors.js: retry with a new id), so only replays meet the watermark.
+   */
+  function ownBlocked(accountId, issuedAt) {
+    return issuedAt <= (ownWatermark.get(ownKey(accountId)) ?? -Infinity);
+  }
+
+  /** Raise an account's watermark (memory only: see ownWatermark). */
+  function raiseWatermark(a, w) {
+    if (w > (ownWatermark.get(a) ?? -Infinity)) ownWatermark.set(a, w);
+  }
+
+  /**
+   * Keep an own refusal for twice the replay window, in memory and in ownStore. Bounded per account (R-P7: one
+   * account's flood cannot push out others' entries) and overall. When either is full the refusal is not kept and its
+   * issued_at raises the account's watermark (ownBlocked), so the refused request can never be admitted later.
+   */
+  function keepOwnRefusal(requestId, accountId, code, settlement, issuedAt) {
+    const t1 = pruneOwn();
+    const a = ownKey(accountId);
+    if ((ownPerAccount.get(a) || 0) >= OWN_REFUSALS_PER_ACCOUNT || ownRefusals.size >= t.ownRefusalsMax) return raiseWatermark(a, issuedAt);
+    ownRefusals.set(requestId, { account: a, at: t1, code, settlement });
+    ownPerAccount.set(a, (ownPerAccount.get(a) || 0) + 1);
+    if (ownStore) durably('own', () => ownStore.append(requestId, { own: { a, at: t1, code, s: settlement } }));
+  }
+
+  /**
+   * An own refusal of an earlier boot (ownStore record), back into the table, so the client's resend (re-sealed to this
+   * boot) or `result` gets it; malformed, aged-out or past-the-cap lines are skipped (no watermark needed: an earlier
+   * boot's envelope cannot be opened here).
+   */
+  function loadOwnRefusal(requestId, o) {
+    if (!o || typeof o.a !== 'string' || !Number.isFinite(o.at) || !ERR_VALUES.has(o.code) || !o.s || typeof o.s !== 'object') return;
+    if (ownRefusals.has(requestId) || o.at < now() - 2 * REPLAY_WINDOW_MS) return; // aged out: never takes a slot
+    if (ownRefusals.size >= t.ownRefusalsMax) return;
+    ownRefusals.set(requestId, { account: o.a, at: o.at, code: o.code, settlement: o.s });
+    ownPerAccount.set(o.a, (ownPerAccount.get(o.a) || 0) + 1);
+  }
+
+  /** A refusal the gateway ended itself before any reservation (own R-P7 limit), memory or an earlier boot: known | 'other' | null. */
+  function ownRefusal(requestId, accountId) {
+    const m = ownRefusals.get(requestId);
+    if (!m) return null;
+    if (m.account !== ownKey(accountId)) return 'other';
+    return { status: 'done', settlement: m.settlement, reason: m.code };
+  }
+
+  /** Sealed → [*] (R-G8): recorded outcome, nothing reserved or forwarded. Frames as the original ended. */
+  function replayed(ctx, known) {
+    if (known.status === 'in_progress') return refuseEarly(ctx, ERR.IN_PROGRESS, true);
+    if (!fitsClient(ctx.requestId, ctx.request)) return refuseEarly(ctx, ERR.UNKNOWN_REQUEST, true);
+    ctx.fsm.to(S.Replayed);
+    counters.inc('replays_answered');
+    counters.inc('ended', S.Replayed);
+    log('request_end', { state: S.Replayed, reason: 'ok' });
+    return ctx.out.end(recordedFrames(ctx.requestId, known.settlement, known.reason));
+  }
+
+  /** Replay of an ended request: refusal = error + settlement(final); answer = settlement + evidence(final). */
+  function recordedFrames(requestId, settlement, reason = null) {
+    const rec = recorded.get(requestId);
+    const s = settlementFields(settlement);
+    if (s.proof === null) return [{ t: 'error', code: rec?.code ?? replayCode(reason) ?? ERR.INTERNAL, request_id: requestId }, { t: 'settlement', final: true, ...s }];
+    if (rec?.evidence) {
+      let ev = rec.evidence;
+      if (rec.evidenceRef && !rec.evidenceParted) {
+        const b64 = evidenceOf(rec.evidenceRef);
+        if (b64 === undefined) counters.inc('alert', 'provider_evidence_evicted');
+        else {
+          evidenceStore.delete(rec.evidenceRef);
+          evidenceStore.set(rec.evidenceRef, b64); // refreshed on use
+        }
+        ev = { ...rec.evidence, provider_evidence: b64 ?? null };
+      }
+      return [{ t: 'settlement', ...s }, ev]; // possibly an earlier boot's bundle: the client checks it against that boot
+    }
+    // No evidence exists or is kept: a reservation R-B4 settled at boot (no answer was ever completed), an answer whose
+    // record was lost or evicted. R-B7: the client still learns the recorded charge. The v0 grammar allows a
+    // settlement without evidence only as error + settlement(final, proof null), so the proof is reported null.
+    return [{ t: 'error', code: ERR.INTERNAL, request_id: requestId }, { t: 'settlement', final: true, ...s, proof: null }];
+  }
+
+  /**
+   * A recorded bundle is served as it was signed (never re-signed): one signed for a newer client than the one
+   * asking (an app downgraded on the device) cannot be served to it (idyl-protocol: evidenceFitsProto; unknown_request).
+   */
+  function fitsClient(target, request) {
+    const body = recorded.get(target)?.evidence?.bundle?.body;
+    return !body || P.evidenceFitsProto(body, P.requestProto(request));
+  }
+
+  /** R-B7: a client that missed the settlement frame asks by request_id (owner only). */
+  async function opResult(ctx, account) {
+    const target = ctx.request.payload.request_id;
+    // read before the await: a chat that ends during the lookup still answers in_progress (the retry finds its record)
+    const flying = chatInFlight.get(target) === account.id;
+    const k0 = await ledger.lookup(target, account.id);
+    const own = ownRefusal(target, account.id);
+    const k = k0 ?? (own === 'other' ? null : own);
+    if (!k && flying) return refuseEarly(ctx, ERR.IN_PROGRESS); // R-G8, before its reservation
+    if (!k) return refuseEarly(ctx, ERR.UNKNOWN_REQUEST);
+    if (k.status === 'in_progress') return refuseEarly(ctx, ERR.IN_PROGRESS);
+    if (!fitsClient(target, ctx.request)) return refuseEarly(ctx, ERR.UNKNOWN_REQUEST);
+    ctx.fsm.to(S.Replayed);
+    counters.inc('ended', S.Replayed);
+    return ctx.out.end(recordedFrames(target, k.settlement, k.reason));
+  }
+
+  /**
+   * v0.2 op evidence.get (R-K2): part `part` of the provider evidence of one of this account's answers, as long as it
+   * is kept (evidenceStore, most recently used). The parts join to the signed provider_attestation_hash
+   * (idyl-protocol's splitProviderEvidence). Not charged; another account's request or evidence no longer kept →
+   * unknown_request.
+   */
+  async function opEvidencePart(ctx, account) {
+    const { request_id: target, part } = ctx.request.payload;
+    const k = await ledger.lookup(target, account.id); // owner only (null for another account's request)
+    const rec = recorded.get(target);
+    const h = rec?.evidence?.bundle?.body?.provider_attestation_hash;
+    if (!evidenceLimiter.take(account.id).ok) return refuseEarly(ctx, ERR.RATE_LIMITED); // R-P7
+    const b64 = k && h && rec.evidenceRef === h ? evidenceOf(h) : undefined;
+    if (b64 === undefined) {
+      if (k && h && rec?.evidenceRef === h) counters.inc('alert', 'provider_evidence_evicted');
+      return refuseEarly(ctx, ERR.UNKNOWN_REQUEST);
+    }
+    evidenceStore.delete(h);
+    evidenceStore.set(h, b64); // refreshed on use
+    // one decode per evidence, not per part: a few decoded buffers kept, most recently used
+    let raw = decodedEvidence.get(h);
+    if (raw) decodedEvidence.delete(h);
+    else raw = Buffer.from(b64, 'base64');
+    decodedEvidence.set(h, raw);
+    while (decodedEvidence.size > DECODED_EVIDENCE_KEPT) decodedEvidence.delete(decodedEvidence.keys().next().value);
+    const size = P.LIMITS.EVIDENCE_PART_BYTES;
+    const parts = Math.ceil(raw.length / size);
+    if (part >= parts) return refuseEarly(ctx, ERR.BAD_REQUEST);
+    // the same payload as idyl-protocol's splitProviderEvidence(target, b64)[part], built for the one part asked
+    return opResultFrame(ctx, { request_id: target, provider_attestation_hash: h, part, parts, data: raw.subarray(part * size, (part + 1) * size).toString('base64') });
+  }
+
+  /** Not a model request: answered from state, nothing reserved or forwarded (the diagram's Sealed → [*]). */
+  function opResultFrame(ctx, d0) {
+    ctx.keepResult?.(d0);
+    // Compatibility rule (idyl-protocol): the result in the client's version's shape, checked as that client will check it (one
+    // inconsistent field makes a client refuse the whole result)
+    const proto = P.requestProto(ctx.request);
+    let d;
+    try {
+      d = P.resultFor(ctx.request.op, d0, proto);
+      P.checkResult(ctx.request.op, d, { proto });
+    } catch {
+      counters.inc('alert', 'result_shape_refused');
+      log('alert', { alert: 'result_shape_refused', offering: ctx.request.op === 'catalog' ? failingOffering(d0, proto) : undefined });
+      return refuseEarly(ctx, ERR.INTERNAL);
+    }
+    ctx.fsm.to(S.Replayed);
+    return ctx.out.end([{ t: 'result', final: true, d }]);
+  }
+
+  /** The first catalog offering idyl-protocol's check refuses on its own (its id: measured config, content-free), or undefined. */
+  function failingOffering(d0, proto) {
+    for (const o of d0?.offerings ?? []) {
+      try {
+        P.checkResult('catalog', P.resultFor('catalog', { offerings: [o] }, proto), { proto });
+      } catch {
+        return o?.id;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Ops other than chat. G7 "request_id not known (known → recorded result, R-G8)": the ledger records chat only, so
+   * these ids are kept in memory for the replay window (older envelopes fail G7's issued_at check anyway).
+   */
+  async function opOnce(ctx, account) {
+    const id = ctx.requestId;
+    // Read-only ops (result, account) change nothing: a replay re-reads, and they are not kept.
+    if (ctx.request.op === 'result') return opResult(ctx, account);
+    if (ctx.request.op === 'account') return opResultFrame(ctx, accountResult(await ledger.account(account.id)));
+    if (ctx.request.op === 'evidence.get') return opEvidencePart(ctx, account);
+    if (ctx.request.op === 'task.get') return opTaskGet(ctx, account);
+    if (!ctx.request.op.startsWith('task.')) return refuseEarly(ctx, ERR.UNKNOWN_OP);
+    // One clock reading for G7's window and for pruning: an envelope that passed G7 before the awaits above may
+    // have expired since; checked again here with the same time the memory is pruned with.
+    const t1 = (opsClock = Math.max(opsClock, now())); // never runs backward (a clock step back cannot reopen ids)
+    if (Math.abs(t1 - ctx.request.issued_at) > REPLAY_WINDOW_MS) return refuseEarly(ctx, ERR.EXPIRED, true);
+    const cutoff = t1 - 2 * REPLAY_WINDOW_MS;
+    for (const [k, v] of opsSeen) {
+      if (v.at >= cutoff) break;
+      opsSeen.delete(k);
+      const n = (opsPerAccount.get(v.account) || 1) - 1;
+      if (n <= 0) opsPerAccount.delete(v.account);
+      else opsPerAccount.set(v.account, n);
+    }
+    for (const [acct, w] of opsWatermark) if (w < t1 - REPLAY_WINDOW_MS) opsWatermark.delete(acct);
+    const seen = opsSeen.get(id);
+    if (seen) {
+      if (seen.account !== account.id) return refuseEarly(ctx, ERR.BAD_REQUEST, true);
+      if (!seen.frames) return refuseEarly(ctx, ERR.IN_PROGRESS, true);
+      counters.inc('replays_answered');
+      counters.inc('ended', S.Replayed);
+      // a result is shaped again for the resend's protocol version (Compatibility rule: a client resent after an
+      // update or a downgrade gets the fields its version knows), from the result as first built
+      if (seen.d0 !== undefined) return opResultFrame(ctx, seen.d0);
+      ctx.fsm.to(S.Replayed);
+      // an error code shaped again for the resend's version too (Compatibility rule 5)
+      const proto = P.requestProto(ctx.request);
+      return ctx.out.end(seen.frames.map((f) => (f.t === 'error' ? { ...f, code: P.errorCodeFor(f.code, proto) } : { ...f })));
+    }
+    // Bounded memory without reopening replays. Every id that is answered, also by a rate refusal, is recorded
+    // (its answer is its recorded result). When the account's share or the whole table is full, the op is refused
+    // WITHOUT being recorded, and its issued_at becomes a watermark: no op of that account issued at or before it
+    // is accepted later, so the refused envelope can never run.
+    const issued = ctx.request.issued_at;
+    if (issued <= (opsWatermark.get(account.id) ?? -Infinity)) return refuseEarly(ctx, ERR.RATE_LIMITED);
+    if ((opsPerAccount.get(account.id) || 0) >= OPS_SEEN_PER_ACCOUNT) {
+      opsWatermark.set(account.id, Math.max(issued, opsWatermark.get(account.id) ?? -Infinity));
+      return refuseEarly(ctx, ERR.RATE_LIMITED);
+    }
+    if (opsSeen.size >= t.opsSeenMax) {
+      // The refused envelope is bound to its account, so that account's watermark is enough (R-P7: per account).
+      opsWatermark.set(account.id, Math.max(issued, opsWatermark.get(account.id) ?? -Infinity));
+      return refuseEarly(ctx, ERR.RATE_LIMITED);
+    }
+    const entry = { account: account.id, at: t1, frames: null, d0: undefined };
+    opsSeen.set(id, entry);
+    opsPerAccount.set(account.id, (opsPerAccount.get(account.id) || 0) + 1);
+    ctx.keepResult = (d0) => (entry.d0 = d0); // opResultFrame: the version-free result, for replays
+    const end = ctx.out.end;
+    ctx.out.end = (frames) => {
+      if (frames.at(-1)?.t !== 'result') entry.d0 = undefined; // ended with an error: replayed as recorded
+      entry.frames = frames.map((f) => (f.t === 'error' && ctx.errorCode0 ? { ...f, code: ctx.errorCode0 } : { ...f }));
+      return end(frames);
+    };
+    if (!opsLimiter.take(account.id).ok) return refuseEarly(ctx, ERR.RATE_LIMITED); // recorded as its result
+    return opTask(ctx, account);
+  }
+
+  /**
+   * login.* ops, once per request_id (G7, R-G8). They carry no credential, so there is no account to scope the memory
+   * to. A recorded answer is replayed only to the same request (same request hash: the same proof, which only its
+   * sender has); the same id with another request is bad_request, so a leaked request_id never hands over a session.
+   * The key leaves out issued_at, so it binds the request (its proof) rather than one envelope: after the entry is
+   * pruned (2 × window) the same request with a fresh issued_at runs again, which only its sender can do and which
+   * fails on the spent nonce or code (a start sends one more email, within the limits).
+   * The gateway's limits (login.js) run BEFORE an id is recorded, so a flood refused by them takes no table slot;
+   * only ops that passed the overall limit are recorded, which bounds the table (LOGIN_SEEN_MAX).
+   */
+  async function loginOnce(ctx) {
+    const id = ctx.requestId;
+    const t1 = (opsClock = Math.max(opsClock, now()));
+    // same clock for the window and the pruning, as in opOnce: a clock step back cannot reopen an id
+    if (Math.abs(t1 - ctx.request.issued_at) > REPLAY_WINDOW_MS) return refuseEarly(ctx, ERR.EXPIRED, true);
+    // the request without issued_at: a client's blind resend with a new issued_at is the same request (its proof is in
+    // the payload, which only the sender has)
+    const sameAs = P.requestHash({ ...ctx.request, issued_at: 0 });
+    const cutoff = t1 - 2 * REPLAY_WINDOW_MS;
+    for (const [k, v] of loginSeen) {
+      if (v.at >= cutoff) break;
+      loginSeen.delete(k);
+    }
+    const seen = loginSeen.get(id);
+    if (seen) {
+      if (seen.requestHash !== sameAs) return refuseEarly(ctx, ERR.BAD_REQUEST, true);
+      if (!seen.frames) return refuseEarly(ctx, ERR.IN_PROGRESS, true);
+      ctx.fsm.to(S.Replayed);
+      counters.inc('replays_answered');
+      counters.inc('ended', S.Replayed);
+      return ctx.out.end(seen.frames.map((f) => ({ ...f })));
+    }
+    const limited = login.limit(ctx.request.op, ctx.request.payload, ctx.sink.peer ?? null);
+    if (limited) return refuseEarly(ctx, limited); // not recorded: a resend is limited again or runs once
+    if (loginSeen.size >= t.loginSeenMax) return refuseEarly(ctx, ERR.RATE_LIMITED);
+    const entry = { at: t1, requestHash: sameAs, frames: null };
+    loginSeen.set(id, entry);
+    const end = ctx.out.end;
+    ctx.out.end = (frames) => {
+      entry.frames = frames.map((f) => ({ ...f }));
+      return end(frames);
+    };
+    const r = await login.run(ctx.request.op, ctx.request.payload, ctx.sink.peer ?? null);
+    if (r.code) return refuseEarly(ctx, r.code);
+    return opResultFrame(ctx, r.d);
+  }
+
+  async function opTask(ctx, account) {
+    const p = ctx.request.payload;
+    // a task with no limit (budget_cap null) is a v0.6 feature: a client that declares an older protocol cannot read
+    // the null cap back, so it is refused before the ledger
+    if (p.budget_cap === null && P.requestProto(ctx.request) < 6) return refuseEarly(ctx, ERR.BAD_REQUEST);
+    let r;
+    try {
+      if (ctx.request.op === 'task.open') r = await ledger.task.open({ account_id: account.id, cap: p.budget_cap });
+      else if (ctx.request.op === 'task.update') r = await ledger.task.update({ account_id: account.id, task_id: p.task_id, cap: p.budget_cap });
+      else r = await ledger.task.close({ account_id: account.id, task_id: p.task_id });
+    } catch (e) {
+      return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.BAD_REQUEST);
+    }
+    return opResultFrame(ctx, { task_id: r.task_id, budget_cap: r.budget_cap, spent: r.spent, held: r.held, closed: r.open === false || r.closed === true });
+  }
+
+  /**
+   * task.get (v0.5, the desktop client's request): the caller's own task as it stands, from the ledger's committed
+   * state. Read only, like account and result: not recorded (a replay re-reads), not charged; rate-limited per account
+   * like evidence.get (R-P7). Unknown or another account's task → unknown_task (the ledger returns null for both: no
+   * existence oracle). Integer USD micro-units; no task_id, request ids or content in the answer.
+   */
+  async function opTaskGet(ctx, account) {
+    if (!taskGetLimiter.take(account.id).ok) return refuseEarly(ctx, ERR.RATE_LIMITED);
+    let r;
+    try {
+      r = await ledger.task.get({ account_id: account.id, task_id: ctx.request.payload.task_id });
+    } catch (e) {
+      return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.INTERNAL);
+    }
+    if (!r) return refuseEarly(ctx, ERR.UNKNOWN_TASK);
+    const closed = r.open === false || r.closed === true;
+    return opResultFrame(ctx, { cap: r.budget_cap, spent: r.spent, held: r.held, status: closed ? 'closed' : 'open' });
+  }
+
+  /** provider-tee's routes (E5: provider-tee already shows a slow route down). */
+  async function routesMap() {
+    const list = await providers.routes();
+    return list instanceof Map ? list : new Map(list.map((r) => [r.id, r]));
+  }
+
+  /** E5: report a first-token timeout to provider-tee; never throws (a report must not change the refusal). */
+  function reportSlow(route, signal) {
+    try {
+      providers.reportFirstTokenTimeout?.(route, { signal });
+    } catch {
+      /* provider-tee's state only */
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------------
+  // Draining (section 4: planned restart)
+
+  /**
+   * Admit nothing new (plain "draining"), let in-flight requests finish within their own bound, then the
+   * ledger's drain: it waits until no reservation is held and the last checkpoint is anchored. Resolves
+   * { orphaned } = requests still running when drainMax passed (0 normally). The ledger's drain runs either
+   * way, so the process never exits with a reservation held while the ledger can still end it.
+   */
+  async function drain() {
+    draining = true;
+    gwProbe.stop(); // E5: no gateway probe runs during or after the drain
+    log('draining', { inflight: inflight.size });
+    // Policy (2026-12-15): a release pauses service for at most 10 min. Requests still running when that bound
+    // nears (less the bounded read to close and a settle margin) are cut as on the 10 min total (R-B3).
+    const cutAt = setTimeout(() => {
+      for (const abort of cutters) abort(ERR.TOTAL_TIMEOUT);
+    }, Math.max(0, t.drainPause - t.abortRead - 60_000));
+    let timer;
+    const timedOut = await Promise.race([
+      (async () => {
+        while (inflight.size) await Promise.allSettled([...inflight]);
+        return false;
+      })(),
+      new Promise((r) => (timer = setTimeout(() => r(true), t.drainMax))),
+    ]);
+    clearTimeout(timer);
+    clearTimeout(cutAt);
+    const orphaned = timedOut ? inflight.size : 0;
+    await ledger.drain();
+    log('drained', { inflight: inflight.size });
+    return { orphaned };
+  }
+
+  function slowRoutes() {
+    try {
+      const d = providers.describe?.()?.slow_routes;
+      return Array.isArray(d) ? d : [];
+    } catch {
+      return [];
+    }
+  }
+
+  return {
+    handleSealed,
+    drain,
+    counters,
+    get draining() {
+      return draining;
+    },
+    get inflight() {
+      return inflight.size;
+    },
+    /** E5: start the gateway probes due now (main.js timer; tests await it). */
+    probeTick: () => gwProbe.tick(),
+    stopProbes: () => gwProbe.stop(),
+    /** Content-free state for health: E5 slow routes, R-G6 grace use, R-C1 catalog check. */
+    healthState() {
+      return {
+        slow_routes: slowRoutes(),
+        tcb_grace_at: tcbGraceAt,
+        tcb_grace_until: tcbGraceUntil,
+        offerings_below_cost: catalog.belowCost?.length ?? 0,
+        offerings_cost_unknown: catalog.costUnknown?.length ?? 0,
+      };
+    },
+    /** Sizes of the in-memory tables (counts and bytes only; health and the soak test check they stay bounded). */
+    memory() {
+      return { recorded: recorded.size, recorded_bytes: recordedBytes, login_seen: loginSeen.size, evidence: evidenceStore.size, evidence_bytes: evidenceBytes, decoded_evidence: decodedEvidence.size, ops_seen: opsSeen.size, own_refusals: ownRefusals.size, concurrent: concurrent.size };
+    },
+  };
+}
+
+/** idyl-protocol's account result shape from the ledger's account view. */
+function accountResult(a) {
+  return {
+    account_id: a.account_id ?? a.id,
+    balance_usd_micro: a.balance_usd_micro,
+    quota_tokens_left: a.quota_tokens_left ?? 0,
+    login_methods: a.login_methods ?? [],
+    blocked_providers: a.blocked_providers ?? [],
+  };
+}
+
+/** R-G10 + R-B1: only allow-listed fields go upstream (no user, metadata, name); max_tokens is always sent. */
+export function buildUpstream(payload, maxTokens) {
+  const up = {};
+  const params = payload.params ?? {};
+  for (const k of FORWARD_PARAMS) if (params[k] !== undefined) up[k] = params[k];
+  up.messages = (payload.messages ?? []).map((m) => {
+    const o = { role: m?.role, content: m?.content };
+    if (m?.tool_calls !== undefined) o.tool_calls = m.tool_calls;
+    if (m?.tool_call_id !== undefined) o.tool_call_id = m.tool_call_id;
+    return o;
+  });
+  up.max_tokens = maxTokens;
+  up.stream = true; // the gateway always streams upstream (section 4)
+  return up;
+}
+
+/**
+ * R-G10: answer deltas are batched by time into data frames; idyl-protocol's frame writer pads every frame to a size
+ * bucket and numbers it (R-G8). The answer hash (R-K2) is idyl-protocol's answerHasher over the data frames' d as sent.
+ * A frame never exceeds idyl-protocol's MAX_FRAME_BYTES: text is split into chunks that stay below it even fully
+ * escaped.
+ * A write that still fails (a single huge tool call) cuts the answer (onBroken('internal')), never the process.
+ */
+const TEXT_CHUNK = Math.floor(P.LIMITS.MAX_FRAME_BYTES / 16); // ≤ 6 bytes per char escaped, plus room for JSON
+function frameWriter(writer, sink, batchMs) {
+  let content = '';
+  let reasoning = '';
+  let tools = [];
+  let timer = null;
+  let ended = false;
+  const hasher = P.answerHasher();
+  /** Seal and send one frame. False when it cannot be sealed (too large) or the socket is gone. */
+  const write = (frame) => {
+    let bytes;
+    try {
+      bytes = writer.write(frame);
+    } catch {
+      // not sealed: the frame counter did not advance, so the closing frames stay consistent
+      self.onBroken?.('internal');
+      return false;
+    }
+    if (sink.closed) return true;
+    try {
+      sink.write(bytes);
+    } catch {
+      sink.closed = true;
+      self.onBroken?.('client_disconnected');
+    }
+    return true;
+  };
+  const emit = (d) => {
+    if (!write({ t: 'data', d })) return;
+    hasher.add(d); // the answer hash covers exactly the data frames sent
+    if (!sentData) {
+      sentData = true;
+      self.onFirstData?.();
+    }
+  };
+  let sentData = false;
+  /** Cut text at about n UTF-16 units, never inside a surrogate pair. */
+  const cutAt = (str, n) => (n > 0 && /[\uD800-\uDBFF]/.test(str[n - 1]) ? n - 1 : n);
+  const flushNow = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    while (reasoning.length > TEXT_CHUNK) {
+      const n = cutAt(reasoning, TEXT_CHUNK);
+      emit({ reasoning: reasoning.slice(0, n) });
+      reasoning = reasoning.slice(n);
+    }
+    while (content.length > TEXT_CHUNK) {
+      const n = cutAt(content, TEXT_CHUNK);
+      emit({ content: content.slice(0, n) });
+      content = content.slice(n);
+    }
+    if (!content && !reasoning && tools.length === 0) return;
+    const d = {};
+    if (content) d.content = content;
+    if (reasoning) d.reasoning = reasoning;
+    if (tools.length) d.tool_calls = tools;
+    content = '';
+    reasoning = '';
+    tools = [];
+    emit(d);
+  };
+  const self = {
+    onBroken: null,
+    onFirstData: null,
+    /** Buffer one provider delta. True when it carries something that becomes data (a token). */
+    delta(ev) {
+      let added = false;
+      if (typeof ev.text === 'string' && ev.text) (content += ev.text), (added = true);
+      if (typeof ev.reasoning === 'string' && ev.reasoning) (reasoning += ev.reasoning), (added = true);
+      if (Array.isArray(ev.tool_calls) && ev.tool_calls.length) tools.push(...ev.tool_calls), (added = true);
+      if (added && !timer) timer = setTimeout(flushNow, batchMs);
+      return added;
+    },
+    flush: flushNow,
+    answerHash: () => hasher.digest(),
+    /** Write the closing frames (the last one final) and end the response. */
+    end(frames) {
+      if (ended) return;
+      ended = true;
+      flushNow();
+      for (const f of frames) if (!write(f)) break;
+      try {
+        sink.end();
+      } catch {
+        /* already gone */
+      }
+      return frames.at(-1);
+    },
+  };
+  return self;
+}

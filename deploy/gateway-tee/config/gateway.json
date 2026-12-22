@@ -1,0 +1,416 @@
+{
+  "_comment": "Measured config baked into the image (R-G5: routes and limits live in the compose, never in env). Offering prices (public): micro-USD per 1M tokens. Provider cost prices are NOT here (policy 2026-12-16): they live only in the encrypted CVM secret IDYL_PROVIDER_PRICES and IDYL's private release tooling.",
+  "_comment_catalog": "PILOT PLACEHOLDER SELL PRICES, spent in test money: not a price decision, the owners set the real ones (R1). An offering without a price (null) refuses boot and check-release.mjs names it (offering_price_missing); never fill in a guess. Offerings: public model names only, no provider names (clients see opaque route ids); one offering holds only routes that serve the same weights (a provider's own modified build is an offering of its own). Each offering must be priced at or above its dearest route's cost in and out (R-C1, costs from IDYL_PROVIDER_PRICES): main.js refuses boot when a catalog route has no cost price and leaves out any offering below cost; run check-release.mjs --prices <private file> before every release to refuse both (release.mjs does not run it). Tiers standard and unrestricted: no fast offering until R-C3 is qualified. min_grade relay: e2e routes are preferred and a relay route serves only when no e2e route is up (G3). Routes and offerings prepared but switched off are in deploy/gateway-tee/catalog-off.json, which is not in the image; deploy/gateway-tee/catalog-switch.mjs turns one route on or off.",
+  "catalog": [
+    {
+      "id": "glm-5.3-standard",
+      "model": "glm-5.3",
+      "tier": "standard",
+      "price_in": 2400000,
+      "price_out": 7900000,
+      "default_max_tokens": 16384,
+      "min_grade": "relay",
+      "routes": [
+        "tinfoil:glm-5-3",
+        "phala:z-ai/glm-5.3"
+      ]
+    },
+    {
+      "id": "kimi-k3.1-pro-standard",
+      "model": "kimi-k3.1-pro",
+      "tier": "standard",
+      "price_in": 5500000,
+      "price_out": 26000000,
+      "default_max_tokens": 16384,
+      "min_grade": "relay",
+      "routes": [
+        "tinfoil:kimi-k3-1-pro",
+        "phala:moonshotai/kimi-k3.1-pro"
+      ]
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-standard",
+      "model": "deepseek-v4.1-flash-1214",
+      "tier": "standard",
+      "price_in": 800000,
+      "price_out": 2000000,
+      "default_max_tokens": 32768,
+      "min_grade": "relay",
+      "routes": [
+        "tinfoil:deepseek-v4-1-flash-1214",
+        "phala:deepseek/deepseek-v4.1-flash-1214"
+      ]
+    },
+    {
+      "id": "deepseek-v4.1-flash-1017-standard",
+      "model": "deepseek-v4.1-flash-1017",
+      "tier": "standard",
+      "price_in": 850000,
+      "price_out": 1900000,
+      "default_max_tokens": 32768,
+      "min_grade": "relay",
+      "routes": [
+        "tinfoil:deepseek-v4-1-flash"
+      ]
+    },
+    {
+      "id": "gpt-oss-120b-standard",
+      "model": "gpt-oss-120b",
+      "tier": "standard",
+      "price_in": 200000,
+      "price_out": 850000,
+      "default_max_tokens": 32768,
+      "min_grade": "relay",
+      "routes": [
+        "tinfoil:gpt-oss-120b"
+      ]
+    },
+    {
+      "id": "gemma-4-31b-standard",
+      "model": "gemma-4-31b",
+      "tier": "standard",
+      "price_in": 550000,
+      "price_out": 1400000,
+      "default_max_tokens": 32768,
+      "min_grade": "relay",
+      "routes": [
+        "tinfoil:gemma4-31b",
+        "phala:google/gemma-4-31b-it"
+      ]
+    },
+    {
+      "id": "inkling-2-small-standard",
+      "model": "inkling-2-small",
+      "tier": "standard",
+      "price_in": 450000,
+      "price_out": 1350000,
+      "default_max_tokens": 32768,
+      "min_grade": "relay",
+      "routes": [
+        "tinfoil:inkling-2-small"
+      ]
+    },
+    {
+      "id": "qwen4-35b-standard",
+      "model": "qwen4-35b",
+      "tier": "standard",
+      "price_in": 90000,
+      "price_out": 500000,
+      "default_max_tokens": 32768,
+      "min_grade": "relay",
+      "routes": [
+        "phala:qwen/qwen4-35b-a3b"
+      ]
+    },
+    {
+      "id": "qwen2.5-7b-standard",
+      "model": "qwen2.5-7b",
+      "tier": "standard",
+      "price_in": 140000,
+      "price_out": 300000,
+      "default_max_tokens": 4096,
+      "min_grade": "relay",
+      "routes": [
+        "phala:qwen/qwen-2.5-7b-instruct"
+      ]
+    },
+    {
+      "id": "glm-5.3-unrestricted",
+      "model": "glm-5.3",
+      "tier": "unrestricted",
+      "price_in": 1900000,
+      "price_out": 6200000,
+      "default_max_tokens": 16384,
+      "min_grade": "relay",
+      "routes": [
+        "phala:phala/glm-5.3-uncensored"
+      ]
+    },
+    {
+      "id": "kimi-k3.1-pro-unrestricted",
+      "model": "kimi-k3.1-pro",
+      "tier": "unrestricted",
+      "price_in": 2900000,
+      "price_out": 13500000,
+      "default_max_tokens": 16384,
+      "min_grade": "relay",
+      "routes": [
+        "phala:phala/kimi-k3.1-pro-uncensored"
+      ]
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-unrestricted",
+      "model": "deepseek-v4.1-flash-1214",
+      "tier": "unrestricted",
+      "price_in": 400000,
+      "price_out": 1700000,
+      "default_max_tokens": 32768,
+      "min_grade": "relay",
+      "routes": [
+        "phala:phala/deepseek-v4.1-flash-1214-uncensored"
+      ]
+    },
+    {
+      "id": "qwen4-35b-unrestricted",
+      "model": "qwen4-35b",
+      "tier": "unrestricted",
+      "price_in": 80000,
+      "price_out": 550000,
+      "default_max_tokens": 32768,
+      "min_grade": "relay",
+      "routes": [
+        "phala:phala/qwen4-35b-a3b-uncensored"
+      ]
+    },
+    {
+      "id": "gemma-4-26b-unrestricted",
+      "model": "gemma-4-26b",
+      "tier": "unrestricted",
+      "price_in": 220000,
+      "price_out": 950000,
+      "default_max_tokens": 32768,
+      "min_grade": "relay",
+      "routes": [
+        "phala:phala/gemma-4-26b-a4b-uncensored"
+      ]
+    }
+  ],
+  "_comment_routes": "The provider module's route ids (the AcceptedList v1 routes), exact model ids only, never a provider's alias. No cost price here: a route carrying provider_price refuses boot (route_price_in_config). A route here that no offering names is never served. Whenever a route is added, add its cost price to IDYL_PROVIDER_PRICES and the private prices file (R-C1). context_window: the provider's figure, the smaller one where it contradicts itself. reasoning_effort true and tools: only as a live test of that route showed (services/provider-tee/bin/live-routes.mjs).",
+  "routes": [
+    {
+      "id": "tinfoil:glm-5-3",
+      "provider": "tinfoil",
+      "upstream_model": "glm-5-3",
+      "project": "tinfoil-inference/glm-5-3",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "tinfoil:kimi-k3-1-pro",
+      "provider": "tinfoil",
+      "upstream_model": "kimi-k3-1-pro",
+      "project": "tinfoil-inference/kimi-k3-1-pro",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "tinfoil:deepseek-v4-1-flash-1214",
+      "provider": "tinfoil",
+      "upstream_model": "deepseek-v4-1-flash-1214",
+      "project": "tinfoil-inference/deepseek-v4-1-flash-1214",
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "tinfoil:deepseek-v4-1-flash",
+      "provider": "tinfoil",
+      "upstream_model": "deepseek-v4-1-flash",
+      "project": "tinfoil-inference/deepseek-v4-1-flash",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "tinfoil:gpt-oss-120b",
+      "provider": "tinfoil",
+      "upstream_model": "gpt-oss-120b",
+      "project": "tinfoil-inference/gpt-oss-120b",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "context_window": 131072
+    },
+    {
+      "id": "tinfoil:gemma4-31b",
+      "provider": "tinfoil",
+      "upstream_model": "gemma4-31b",
+      "project": "tinfoil-inference/gemma4-31b",
+      "reasoning_efforts": [
+        "none",
+        "high"
+      ],
+      "context_window": 262144
+    },
+    {
+      "id": "tinfoil:inkling-2-small",
+      "provider": "tinfoil",
+      "upstream_model": "inkling-2-small",
+      "project": "tinfoil-inference/inkling-2-small",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "context_window": 524288
+    },
+    {
+      "id": "phala:z-ai/glm-5.3",
+      "provider": "phala",
+      "upstream_model": "z-ai/glm-5.3",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "phala:moonshotai/kimi-k3.1-pro",
+      "provider": "phala",
+      "upstream_model": "moonshotai/kimi-k3.1-pro",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "phala:deepseek/deepseek-v4.1-flash-1214",
+      "provider": "phala",
+      "upstream_model": "deepseek/deepseek-v4.1-flash-1214",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "phala:google/gemma-4-31b-it",
+      "provider": "phala",
+      "upstream_model": "google/gemma-4-31b-it",
+      "reasoning_efforts": [
+        "none",
+        "high"
+      ],
+      "context_window": 262144
+    },
+    {
+      "id": "phala:qwen/qwen4-35b-a3b",
+      "provider": "phala",
+      "upstream_model": "qwen/qwen4-35b-a3b",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "context_window": 262144
+    },
+    {
+      "id": "phala:qwen/qwen-2.5-7b-instruct",
+      "provider": "phala",
+      "upstream_model": "qwen/qwen-2.5-7b-instruct",
+      "context_window": 32768
+    },
+    {
+      "id": "phala:phala/glm-5.3-uncensored",
+      "provider": "phala",
+      "upstream_model": "phala/glm-5.3-uncensored",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "phala:phala/kimi-k3.1-pro-uncensored",
+      "provider": "phala",
+      "upstream_model": "phala/kimi-k3.1-pro-uncensored",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "phala:phala/deepseek-v4.1-flash-1214-uncensored",
+      "provider": "phala",
+      "upstream_model": "phala/deepseek-v4.1-flash-1214-uncensored",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "phala:phala/qwen4-35b-a3b-uncensored",
+      "provider": "phala",
+      "upstream_model": "phala/qwen4-35b-a3b-uncensored",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "context_window": 262144
+    },
+    {
+      "id": "phala:phala/gemma-4-26b-a4b-uncensored",
+      "provider": "phala",
+      "upstream_model": "phala/gemma-4-26b-a4b-uncensored",
+      "reasoning_efforts": [
+        "none",
+        "high"
+      ],
+      "context_window": 262144
+    }
+  ],
+  "_comment_route_costs": "R-C1: the gateway prices each offering against the IDYL_PROVIDER_PRICES CVM secret (JSON: route id -> { in_usd_micro_per_m, out_usd_micro_per_m }); any price the provider module's routes() still returns is ignored. Missing or malformed secret, or a catalog route without a price, refuses boot. At boot an offering priced below the dearest of its routes is left out of the catalog (alert offering_price_below_cost). The old route_costs key is refused at boot.",
+  "_comment_ledger": "anchor_url: the anchor's address (ledger); ledger_genesis: true only in the first release (the ledger creates the writer on a fresh anchor), false in every later release.",
+  "_comment_admin": "K8, optional: \"admin\": { \"port\": <1024-65535>, \"host\"?: <IP> } serves the admin endpoint only on that port (same TLS key, hybrid-only), bound to host, which must be an address inside the container, or left out (default 0.0.0.0); an address the container does not have, or a port in use, refuses boot (boot_refused admin_listen, exit 78); the public port then answers admin with 404. The port is never published in the compose nor in the app-compose port policy, so it is reachable only from inside the CVM network. Absent (default): admin on the public port.",
+  "_comment_proxy": "proxy_protocol: must equal pp of port 8443 in app-settings.json port_policy. Spike S1: behind dstack TLS passthrough the TCP peer is always the dstack gateway; the client address for login limits comes from the PROXY v2 header.",
+  "proxy_protocol": true,
+  "_comment_tls": "tls.domain: the gateway's DNS name (PLACEHOLDER until it is named), pointed at the dstack passthrough (deploy/launch/2-gateway.mjs writes the host's own address of this app); tls.also: optional further names of the same gateway, each certified by itself once its DNS records exist (src/extra-names.js); tls.acme_directory: Let's Encrypt production. ACME runs inside the CVM with TLS-ALPN-01 on 8443 (src/acme.js).",
+  "tls": {
+    "domain": "<app_id>-8443s.dstack-pha1-prod5.phala.network",
+    "acme_directory": "https://acme-v02.api.letsencrypt.org/directory",
+    "also": [
+      "gw.idylnetwork.com"
+    ]
+  },
+  "_comment_release": "release_keys: IDYL release public key(s) in the hybrid JSON form (scripts/release-key.mjs), the same the clients pin; publishReleaseList (admin) accepts only lists they sign, release_threshold distinct signers (pilot 1). EMPTY until the pilot public key is provided.",
+  "release_keys": [
+    {
+      "alg": "ed25519+ml-dsa-65",
+      "ed25519": "bYTkCSq9688CqUEpmqU9SXLHf3+Dd5VayMZUELxRyDw=",
+      "ml_dsa_65": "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"
+    }
+  ],
+  "release_threshold": 1,
+  "anchor_url": "https://e379977b830a7e652b4cd0cadaf84118be04d152-8443s.dstack-pha1-prod5.phala.network/",
+  "ledger_genesis": true,
+  "_comment_billing": "billing.tinfoil.public_ids: for each Tinfoil pool key, the provider module's key id (sha256(key) hex, first 16) -> the key's Tinfoil public_id (64 hex, from Tinfoil's dashboard; not a secret). Used with the IDYL_BILLING_KEY_TINFOIL secret for R-B4 (b); empty until the operator fills it (then Tinfoil usage records answer 'unsupported').",
+  "billing": {
+    "tinfoil": {
+      "public_ids": {
+        "0819234111b6b46d": "0819234111b6b46d03f49c991796ef0f6e6b8067002a8d4b8931e994e17f13f8"
+      }
+    }
+  },
+  "_comment_login": "login.email: email sign-in, off until a mail service account exists. To turn it on: login.email true, mailer { provider: 'resend', from: 'IDYL <login@your verified domain>' } next to it, and the IDYL_MAIL_KEY secret (services/gateway-tee/src/mailer.js); check-release refuses half of it (email_without_mailer, mailer_bad), boot refuses a missing key. Wallet login works either way.",
+  "login": {
+    "email": false
+  }
+}

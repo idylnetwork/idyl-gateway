@@ -1,0 +1,13 @@
+{
+  "name": "@idyl/verify-quote-dcap",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Real Intel TDX quote verification for G0 via @phala/dcap-qvl (pure JS). The only runtime dependency of idyl-verify; isolated here so the rest stays zero-dependency.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "main": "dcap.js",
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "@phala/dcap-qvl": "0.7.5"
+  }
+}

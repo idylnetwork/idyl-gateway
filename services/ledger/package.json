@@ -1,0 +1,10 @@
+{
+  "name": "@idyl/ledger",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "IDYL accounts, reservations, settlement and rollback protection. No dependencies.",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test test/*.test.js" }
+}
