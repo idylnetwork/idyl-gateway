@@ -44,6 +44,22 @@ function copyButton(text) {
   return b;
 }
 
+/** The name the API takes for a model; a click copies it. */
+function apiId(id) {
+  const state = h('span', { class: 'ac-id-copy', role: 'status', text: 'Copy' });
+  const b = h('button', { type: 'button', class: 'ac-id', 'aria-label': 'Copy the API model ID ' + id }, h('code', { text: id }), state);
+  b.addEventListener('click', async () => {
+    try {
+      await globalThis.navigator.clipboard.writeText(id);
+      state.textContent = 'Copied';
+    } catch {
+      state.textContent = 'Select and copy by hand';
+    }
+    setTimeout(() => { state.textContent = 'Copy'; }, 2000);
+  });
+  return b;
+}
+
 // The decorative linework is independent of usage. Only chargeChart draws data.
 function graphic(viewBox, label) {
   const node = (tag, attrs) => {
@@ -96,9 +112,9 @@ function chargeChart(requests) {
 const EFFORT = { none: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
 /** ['low', 'high', 'max'] → "Low to Max", every level in its tooltip. */
 function effortRange(levels) {
-  if (!levels.length) return h('span', { class: 'muted', title: 'This model uses its own default.', text: 'Fixed' });
+  if (!levels.length) return h('span', { class: 'muted', dataset: { tip: 'This model uses its own default.' }, text: 'Fixed' });
   const names = levels.map((l) => (levels.length === 2 && levels[0] === 'none' && l !== 'none' ? 'On' : EFFORT[l] ?? l));
-  return h('span', { title: names.join(', '), text: names.length === 1 ? names[0] : names[0] + (names.length === 2 ? ' or ' : ' to ') + names.at(-1) });
+  return h('span', { dataset: { tip: names.join(', ') }, text: names.length === 1 ? names[0] : names[0] + (names.length === 2 ? ' or ' : ' to ') + names.at(-1) });
 }
 
 function catalogView(models, useModel) {
@@ -111,10 +127,10 @@ function catalogView(models, useModel) {
       [m.model, m.id, m.tier].some((value) => value?.toLowerCase().includes(q)));
     results.replaceChildren(...(list.length ? groupModels(list).map((g) => h('section', { class: 'ac-results', dataset: { group: g.key } },
       h('div', { class: 'ac-group' }, h('h2', { text: g.title }), note(g.note)),
-      table(g.title + ' models', ['Model', 'Input', 'Output', 'Context', 'Reasoning effort', 'Status', 'Use'], g.items.map((m) => [
-        h('span', { class: 'ac-model' }, m.model, scoreBadge(m)),
-        fmtMicro(m.price_in_micro), fmtMicro(m.price_out_micro),
-        m.context_window ? h('span', { title: num(m.context_window) + ' tokens, input and output together', text: contextText(m.context_window) }) : '—',
+      table(g.title + ' models', ['Model', 'Input', 'Cached', 'Output', 'Context', 'Reasoning effort', 'Status', 'Use'], g.items.map((m) => [
+        h('span', { class: 'ac-model' }, h('span', {}, m.model, h('span', { class: 'wc-tier', text: modelName(m).slice(m.model.length) })), scoreBadge(m), apiId(m.id)),
+        fmtMicro(m.price_in_micro), fmtMicro(m.price_in_micro), fmtMicro(m.price_out_micro), // cached input is charged as input
+        m.context_window ? h('span', { dataset: { tip: num(m.context_window) + ' tokens, input and output together' }, text: contextText(m.context_window) }) : '—',
         effortRange(m.efforts),
         h('span', { class: m.available ? 'ac-ok' : 'muted', text: m.available ? 'Available' : 'Unavailable' }),
         m.available ? h('button', { type: 'button', class: 'btn-ghost btn-sm', 'aria-label': 'Chat with ' + modelName(m), onclick: () => useModel(m.id), text: 'Chat' }) : '—',
@@ -124,7 +140,7 @@ function catalogView(models, useModel) {
   available.addEventListener('change', refresh);
   refresh();
   return [
-    note('Prices are per 1 million tokens; cached input costs the same as other input. The number beside a model is its intelligence score (' + INDEX_NAME + '): higher is better.'),
+    note('Prices are per 1 million tokens. Cached input is charged at the input price. The number beside a model is its intelligence score (' + INDEX_NAME + '): higher is better. The line under a name is the model ID for the API; a click copies it.'),
     h('div', { class: 'ac-filters' }, search, h('label', {}, available, 'Available only')),
     results,
   ];

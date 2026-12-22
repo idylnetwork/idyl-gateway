@@ -277,7 +277,7 @@ body { overflow: hidden; }
   color: var(--bone-2);
 }
 #effort { padding-left: 32px; }
-#effort:disabled { padding-right: 6px; opacity: 1; color: var(--mute); background: none; cursor: help; }
+#effort:disabled { padding-right: 6px; opacity: 1; color: var(--mute); background: none; cursor: default; }
 #effort-wrap:has(:disabled)::after { display: none; }
 
 /* Native listbox behavior on touch and keyboard, with a themed picker where supported. */
@@ -295,22 +295,24 @@ body { overflow: hidden; }
     display: flex; align-items: center; gap: 12px; padding: 10px 12px; min-height: 38px;
     font: 480 13px/1.4 var(--font-ui); border-radius: 8px; background: transparent; cursor: pointer;
   }
-  #model::picker(select) { width: 290px; max-height: min(660px, 75dvh); }
+  #model::picker(select) { width: 372px; max-height: min(660px, 75dvh); }
   #model option { padding-block: 7px; min-height: 34px; }
-  #model option .wc-tier { display: none; } /* the group says it; the closed list shows it */
   #model optgroup + optgroup { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--line); }
   #model legend { display: grid; gap: 3px; padding: 8px 12px 6px; font: 550 12px/1.4 var(--font-ui); color: var(--bone-2); }
   #model legend small { font: 400 11.5px/1.45 var(--font-ui); color: var(--mute); white-space: normal; }
   :is(#model, #effort) option:checked { color: var(--gold-2); }
   :is(#model, #effort) option::checkmark { order: 1; margin-left: auto; color: var(--gold); }
-  #model option .wc-score { margin-left: auto; width: 40px; }
+  #model option .wc-score { margin-left: auto; }
   #model option::checkmark { margin-left: 0; width: 14px; }
   @media (max-width: 760px) { #model::picker(select) { margin-inline: 10px; } }
   :is(#model, #effort) option:is(:hover, :focus-visible) { background: var(--line); outline-offset: -2px; }
 }
-.wc-score { display: inline-flex; align-items: center; gap: 4px; color: var(--mute); font: 500 12px/1 var(--font-ui); font-variant-numeric: tabular-nums; cursor: help; }
+.wc-score { display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 4px; min-width: 47px; height: 22px; padding: 0 8px 0 6px; border-radius: 11px; background: #6db7ff1f; color: #8ec8ff; font: 600 12px/1 var(--font-ui); font-variant-numeric: tabular-nums; cursor: default; }
 .wc-score::after { content: attr(data-n); }
-.wc-score svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.wc-score svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.wc-score:hover { background: #6db7ff33; }
+.wc-tier { color: var(--gold-2); }
+.wc-tip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: min(280px, calc(100vw - 16px)); padding: 8px 11px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--ink-800); color: var(--bone); font: 450 12.5px/1.45 var(--font-ui); box-shadow: var(--shadow-lift); pointer-events: none; z-index: 50; }
 .wc-sel:has(#cap) { flex: none; order: -2; }
 #cap { padding-left: 28px; }
 .wc-sel:has(#cap)::before { content: ''; width: 15px; height: 15px; border: 2px solid #8995a7; border-radius: 50%; position: absolute; left: 6px; top: 9px; pointer-events: none; }

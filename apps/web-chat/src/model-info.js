@@ -31,21 +31,29 @@ export function scoreText(o) {
   return `Intelligence ${n}: ${INDEX_NAME}. Higher is better.${o.tier === 'unrestricted' ? ' Measured on the original model, not on this version.' : ''}`;
 }
 
-/** The brain beside the score: paths of a 24 x 24 outline icon. */
+/**
+ * The brain beside the score: paths of a 24 x 24 outline icon, stroke 2. "brain" of Lucide 1.95.0,
+ * Copyright (c) 2026 Lucide Icons and Contributors, ISC License: permission to use, copy, modify, and/or distribute this
+ * software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this
+ * permission notice appear in all copies. THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES.
+ */
 export const BRAIN_PATHS = Object.freeze([
-  'M11.2 5.4A2.7 2.7 0 0 0 6.1 6 3 3 0 0 0 3.4 10.7 3 3 0 0 0 4 16.2 3.1 3.1 0 0 0 8.3 19.3 1.9 1.9 0 0 0 11.2 17.6z',
-  'M12.8 5.4A2.7 2.7 0 0 1 17.9 6 3 3 0 0 1 20.6 10.7 3 3 0 0 1 20 16.2 3.1 3.1 0 0 1 15.7 19.3 1.9 1.9 0 0 1 12.8 17.6z',
-  'M6.1 6c0 1.2.6 2 1.6 2.4M4 16.2c1.4.2 2.6-.4 3.2-1.6M17.9 6c0 1.2-.6 2-1.6 2.4M20 16.2c-1.4.2-2.6-.4-3.2-1.6',
+  'M12 18V5',
+  'M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4',
+  'M17.707 6.294A3 3 0 1 0 12 5a3 3 0 1 0-5.707 1.294',
+  'M17.996 5.125a4 4 0 0 1 2.526 5.77',
+  'M18 18a4 4 0 0 0 2-7.465',
+  'M19.967 17.482a4 4 0 1 1-7.967.517 4 4 0 1 1-7.967-.517',
+  'M6 18a4 4 0 0 1-2-7.465',
+  'M6.004 5.125a4 4 0 0 0-2.526 5.77',
 ]);
 
-const TIERS = Object.freeze({ fast: 'Fast', unrestricted: 'Unrestricted' });
-
-/** The model's name. The standard tier is not named. */
-export const modelName = (o) => `${o?.model || o?.id || ''}${o?.tier && o.tier !== 'standard' ? ` · ${TIERS[o.tier] ?? o.tier}` : ''}`;
+/** The model's name: "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214-unrestricted". The standard tier is not named. */
+export const modelName = (o) => `${o?.model || o?.id || ''}${o?.tier && o.tier !== 'standard' ? `-${o.tier}` : ''}`;
 
 export const GROUPS = Object.freeze([
+  Object.freeze({ key: 'unrestricted', title: 'Unrestricted', note: 'Models with built-in refusals removed, for research and expert work where a standard model declines to answer.' }),
   Object.freeze({ key: 'standard', title: 'Standard', note: 'The models as their makers released them.' }),
-  Object.freeze({ key: 'unrestricted', title: 'Unrestricted', note: 'The same kind of models with built-in refusals removed, for research and expert work where a standard model declines to answer.' }),
 ]);
 
 /** [{ key, title, note, items }]: the groups that have models, each with the highest score first, models without a score last. */

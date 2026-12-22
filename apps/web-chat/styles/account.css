@@ -74,6 +74,10 @@
 .ac-group h2 { font: 550 16px/1.4 var(--font-ui); letter-spacing: -.015em; margin: 0; }
 .ac-group .muted { font-size: 13px; margin: 0; }
 .ac-model { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-weight: 550; }
+.ac-id { display: inline-flex; flex: 1 0 100%; align-items: baseline; gap: 8px; min-width: 0; padding: 0; border: 0; background: none; color: var(--mute); font: 450 12px/1.4 var(--font-ui); text-align: left; cursor: pointer; }
+.ac-id code { min-width: 0; padding: 0; border: 0; background: none; font: 450 12px/1.4 var(--font-mono); color: inherit; overflow-wrap: anywhere; user-select: text; }
+.ac-id-copy { flex: none; color: var(--gold); }
+.ac-id:hover code { color: var(--bone-2); }
 #usage { width: 100%; align-items: flex-start; }
 .ac-table { --row-inset: 14px; width: calc(100% + 2 * var(--row-inset)); max-width: none; margin-inline: calc(-1 * var(--row-inset)); border-collapse: separate; border-spacing: 0; font-size: 13.5px; font-variant-numeric: tabular-nums; }
 .ac-table th, .ac-table td { padding: 15px 10px; text-align: left; background: linear-gradient(var(--line) 0 0) bottom / 100% 1px no-repeat; }
@@ -90,8 +94,8 @@
 @container (min-width: 861px) {
   .ac-results .ac-table { table-layout: fixed; }
   .ac-results .ac-table th:first-child { width: 32%; }
-  .ac-results .ac-table th:nth-child(5) { width: 15%; }
-  .ac-results .ac-table th:nth-child(4) { width: 9%; }
+  .ac-results .ac-table th:nth-child(6) { width: 14%; }
+  .ac-results .ac-table th:nth-child(5) { width: 8%; }
 }
 @container (max-width: 710px) {
   .ac-overview { grid-template-columns: minmax(0, 1fr); gap: 14px; }

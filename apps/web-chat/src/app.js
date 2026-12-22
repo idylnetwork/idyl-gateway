@@ -7,8 +7,8 @@ import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf } from './cha
 import { openHistory, memoryHistory, titleOf } from './history.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
-import { h, mark, $, fmtMicro, scoreBadge } from './dom.js';
-import { groupModels, modelName, scoreOf, scoreText } from './model-info.js';
+import { h, mark, $, fmtMicro, scoreBadge, installTips } from './dom.js';
+import { groupModels, modelName, scoreOf } from './model-info.js';
 import { createAccountApi } from './account-api.js';
 import { createAccountView, SECTIONS, sectionOf } from './account-view.js';
 import * as T from './text.js';
@@ -47,6 +47,7 @@ const credential = () => (state.session && state.session.expires_at > Date.now()
 
 // ---- boot -------------------------------------------------------------------------------------------------------
 export async function start({ config, root = document.body }) {
+  installTips();
   state.gateway = createWebGateway({ config });
   state.stored = await openHistory();
   state.history = keepHistory() ? state.stored : memoryHistory();
@@ -691,7 +692,7 @@ function renderComposer() {
       const score = scoreOf(o);
       const props = { value: o.id, selected: o.id === state.pref.offering };
       if (!themed) return h('option', props, modelName(o) + (score === null ? '' : ` (intelligence ${score})`));
-      return h('option', { ...props, title: scoreText(o) || null }, h('span', {}, o.model, h('span', { class: 'wc-tier', text: modelName(o).slice(o.model.length) })), scoreBadge(o));
+      return h('option', props, h('span', {}, o.model, h('span', { class: 'wc-tier', text: modelName(o).slice(o.model.length) })), scoreBadge(o));
     }))) : [h('option', { value: '', text: 'No models available' })]));
   const off = state.offerings.find((o) => o.id === state.pref.offering);
   const levels = effortsOf(off);
