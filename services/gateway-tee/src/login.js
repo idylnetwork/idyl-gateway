@@ -12,7 +12,7 @@ import { ERR } from './protocol.js';
 import { addressKey } from './address.js';
 import { normalizeEmail } from '../../ledger/src/accounts.js';
 import { RateLimiter } from './ratelimit.js';
-import { LOGIN_PER_PEER_PER_MINUTE, LOGIN_PER_WIDE_GROUP_PER_MINUTE, LOGIN_PER_ADDRESS_PER_MINUTE, LOGIN_PER_MINUTE, MAILER_CALL_MAX_MS } from './constants.js';
+import { LOGIN_PER_PEER_PER_MINUTE, LOGIN_PER_WIDE_GROUP_PER_MINUTE, LOGIN_PER_ADDRESS_PER_MINUTE, LOGIN_PER_MINUTE, MAILER_CALL_MAX_MS, MAIL_PER_ADDRESS_PER_NETWORK_PER_HOUR, MAIL_PER_ADDRESS_PER_HOUR, MAIL_PER_NETWORK_PER_HOUR, MAIL_PER_NETWORK_PER_DAY, MAIL_PER_DAY } from './constants.js';
 
 /** LedgerError codes from login calls → protocol error codes. Anything else: auth_failed. */
 const LOGIN_LEDGER = Object.freeze({
@@ -37,6 +37,10 @@ class Refusal {
 /** A login op's address (what the per-address limit counts): the email, lower-cased, or the wallet address. */
 function loginAddress(op, payload) {
   if (op.startsWith('login.email.')) return `e:${String(payload.email).trim().toLowerCase()}`;
+  // No address before the token is checked: one bucket per client group for each step, so challenges never use up
+  // the verifies' budget (or the other way round).
+  if (op === 'login.google.challenge') return 'g:challenge';
+  if (op.startsWith('login.google.')) return 'g:verify';
   return `w:${payload.chain}:${payload.address}`;
 }
 
@@ -46,7 +50,7 @@ const LOGIN_WINDOW_MS = 60_000;
 /** U3: the overall ceiling of second steps (verify), apart from the fair budget of first steps. */
 export const LOGIN_VERIFY_PER_MINUTE = 1200;
 /** U3: first login steps (they create a challenge or a code); the fair budget is charged only for these. */
-export const LOGIN_FIRST_STEPS = Object.freeze(['login.wallet.challenge', 'login.email.start']);
+export const LOGIN_FIRST_STEPS = Object.freeze(['login.wallet.challenge', 'login.email.start', 'login.google.challenge']);
 
 /**
  * U3 (user-side attack review, proposed): the overall login budget, LOGIN_PER_MINUTE first
@@ -106,15 +110,93 @@ export function createFairLoginBudget({ now = Date.now, limit = LOGIN_PER_MINUTE
   };
 }
 
+const HOUR_MS = 3600_000;
+const DAY_MS = 24 * HOUR_MS;
+
+/** The wide network of a client group (addressKey): an IPv4 /24 ("4:a.b.c") or an IPv6 /48 ("6:a:b:c"). */
+export function wideNetworkOf(group) {
+  if (typeof group !== 'string') return 'invalid';
+  if (group.startsWith('4:')) return group.split('.').slice(0, 3).join('.');
+  if (group.startsWith('6:')) return group.split(':').slice(0, 4).join(':');
+  return group;
+}
+
+/**
+ * Email send caps. Sliding windows of send times; keys are salted hashes (no address kept). check() before a code is
+ * made, take() when it is handed to the mail service.
+ *   - per address: one network's own sends ≤ perAddressNet an hour, all networks ≤ perAddress an hour. Another
+ *     network's sends never count against the owner's own 5, so locking the owner out (or blocking their resend) takes
+ *     filling the address's total, from at least perAddress / perAddressNet networks; and no address gets more than
+ *     perAddress mails an hour;
+ *   - per network (IPv4 /24, IPv6 /48): perNet an hour and perNetDay a day;
+ *   - all addresses: perDay in any 24 hours, a cost backstop that addresses with an account (`known`) pass.
+ * dayAlertDue() is true at most once per 24 hours, so the alert is one per window, not one per refusal.
+ * Memory: bounded by the day windows (at most perDay + known sends a day in times).
+ */
+export function createMailCaps({ now = Date.now, perAddressNet = MAIL_PER_ADDRESS_PER_NETWORK_PER_HOUR, perAddress = MAIL_PER_ADDRESS_PER_HOUR, perNet = MAIL_PER_NETWORK_PER_HOUR, perNetDay = MAIL_PER_NETWORK_PER_DAY, perDay = MAIL_PER_DAY } = {}) {
+  const byAddress = new Map(); // address key → [[time, network key]] in the last hour
+  const byNet = new Map(); // network key → [times] in the last day
+  const day = []; // times in the last 24 hours, all addresses
+  let lastDayAlert = -Infinity;
+  const within = (l, t, ms) => l.filter((x) => (Array.isArray(x) ? x[0] : x) > t - ms);
+  const get = (m, k, t, ms) => {
+    const l = within(m.get(k) ?? [], t, ms);
+    if (l.length) m.set(k, l);
+    else m.delete(k);
+    return l;
+  };
+  const prune = (t) => {
+    while (day.length && day[0] <= t - DAY_MS) day.shift();
+    if (byAddress.size > 4 * perDay) for (const k of [...byAddress.keys()]) get(byAddress, k, t, HOUR_MS);
+    if (byNet.size > 4 * perDay) for (const k of [...byNet.keys()]) get(byNet, k, t, DAY_MS);
+  };
+  return {
+    /** null when a code may be sent now, else which cap is full: 'address' | 'network' | 'day'. */
+    check(addressKey, netKey, { known = false } = {}) {
+      const t = now();
+      prune(t);
+      const a = get(byAddress, addressKey, t, HOUR_MS);
+      if (a.length >= perAddress || a.filter(([, n]) => n === netKey).length >= perAddressNet) return 'address';
+      const n = get(byNet, netKey, t, DAY_MS);
+      if (n.length >= perNetDay || within(n, t, HOUR_MS).length >= perNet) return 'network';
+      if (day.length >= perDay && !known) return 'day';
+      return null;
+    },
+    take(addressKey, netKey) {
+      const t = now();
+      day.push(t);
+      byAddress.set(addressKey, [...get(byAddress, addressKey, t, HOUR_MS), [t, netKey]]);
+      byNet.set(netKey, [...get(byNet, netKey, t, DAY_MS), t]);
+    },
+    dayAlertDue() {
+      const t = now();
+      if (t - lastDayAlert < DAY_MS) return false;
+      lastDayAlert = t;
+      return true;
+    },
+    get sentToday() {
+      prune(now());
+      return day.length;
+    },
+  };
+}
+
 /**
  * @param {object} o
  * @param {object} o.ledger   the ledger (ledger.login.*)
  * @param {object|null} o.mailer  { sendLoginCode({ to, code }) → Promise }: delivers an email code. None → email
  *                             login answers `internal` (no code is created).
+ * @param {object|null} [o.google] google.js verifier ({ clientId, verify(idToken) → { sub, nonce } }). None → Google
+ *                             sign-in is off: login.methods leaves it out and login.google.* answer unknown_op.
  * @param {Function} [o.now]
  * @param {object} [o.timing] { mailer } ms, tests only
+ * @param {object} [o.mailCaps] createMailCaps options, tests only
+ * @param {Function} [o.onMailCap] called with 'day' when the all-addresses day cap first refuses a send in a 24-hour
+ *                             window (one alert per window, never per refusal; no address)
  */
-export function createLogin({ ledger, mailer = null, now = Date.now, timing = {} }) {
+// webSigninDomain: the gateway's own public name (string, or a function giving it), named in the wallet message asked
+// with `surface: 'web'` (the web chat it serves); none → that field is refused (bad_request), nothing else changes.
+export function createLogin({ ledger, mailer = null, google = null, now = Date.now, timing = {}, mailCaps = {}, onMailCap = () => {}, webSigninDomain = null }) {
   const salt = randomBytes(32);
   const h = (...parts) => {
     const x = createHash('sha256').update(salt);
@@ -127,6 +209,7 @@ export function createLogin({ ledger, mailer = null, now = Date.now, timing = {}
   const overall = createFairLoginBudget({ now });
   const verifies = RateLimiter.perMinute(LOGIN_VERIFY_PER_MINUTE, LOGIN_VERIFY_PER_MINUTE, { now }); // U3: verify's own ceiling
   const mailerMs = timing.mailer ?? MAILER_CALL_MAX_MS;
+  const caps = createMailCaps({ now, ...mailCaps });
 
   /**
    * The gateway's limits, checked before the ledger sees the op. Returns an error code or null. Abuse bounds of
@@ -142,6 +225,7 @@ export function createLogin({ ledger, mailer = null, now = Date.now, timing = {}
     const group = addressKey(peer ?? 'invalid');
     const wide = group.startsWith('6:') ? group.split(':').slice(0, 4).join(':') : group; // "6:a:b:c" = /48
     if (!perPeer.take(h('p', group)).ok) return ERR.RATE_LIMITED;
+    if (op === 'login.methods') return null; // creates nothing: the per-peer limit only
     if (wide !== group && !perWide.take(h('w', wide)).ok) return ERR.RATE_LIMITED;
     if (!perAddress.take(h('a', loginAddress(op, payload), group)).ok) return ERR.RATE_LIMITED;
     const first = LOGIN_FIRST_STEPS.includes(op);
@@ -174,16 +258,51 @@ export function createLogin({ ledger, mailer = null, now = Date.now, timing = {}
     try {
       switch (op) {
         case 'login.wallet.challenge': {
-          const r = await call(() => ledger.login.walletChallenge(payload.address));
+          const web = payload.surface === 'web' ? (typeof webSigninDomain === 'function' ? webSigninDomain() : webSigninDomain) : null;
+          if (payload.surface === 'web' && !web) return { code: ERR.BAD_REQUEST };
+          const r = await call(() => ledger.login.walletChallenge(payload.address, web ? { domain: web } : undefined));
           return { d: { challenge: r.challenge, expires_at: r.expires_at } };
         }
         case 'login.wallet.verify': {
           const r = await call(() => ledger.login.wallet({ address: payload.address, challenge: payload.challenge, signature: payload.signature }));
           return { d: session(r) };
         }
+        case 'login.methods':
+          return { d: { methods: ['wallet', ...(mailer ? ['email'] : []), ...(google ? ['google'] : [])], google_client_id: google ? google.clientId : null } };
+        case 'login.google.challenge': {
+          if (!google) return { code: ERR.UNKNOWN_OP };
+          const r = await call(() => ledger.login.googleChallenge(payload.binding));
+          return { d: { nonce: r.nonce, expires_at: r.expires_at } };
+        }
+        case 'login.google.verify': {
+          if (!google) return { code: ERR.UNKNOWN_OP };
+          let claims;
+          try {
+            claims = await google.verify(payload.id_token);
+          } catch {
+            return { code: ERR.AUTH }; // which check failed is not told (G5)
+          }
+          const r = await call(() => ledger.login.google({ ...claims, k: payload.k }));
+          return { d: session(r) };
+        }
         case 'login.email.start': {
           if (!mailer) return { code: ERR.INTERNAL }; // no way to deliver a code: create none
+          // Send caps first: over one, no code is made and nothing is sent (the answer says only rate_limited).
+          const ak = h('m', normalizeEmail(payload.email) ?? String(payload.email).trim().toLowerCase());
+          const gk = h('mn', wideNetworkOf(group));
+          let known = false;
+          try {
+            known = ledger.login.emailHasAccount?.(payload.email) === true;
+          } catch {
+            known = false;
+          }
+          const full = caps.check(ak, gk, { known });
+          if (full) {
+            if (full === 'day' && caps.dayAlertDue()) onMailCap('day');
+            return { code: ERR.RATE_LIMITED };
+          }
           const { code } = await call(() => ledger.login.emailStart(payload.email, group));
+          caps.take(ak, gk); // counted once a code exists and is handed to the mail service, delivered or not
           // sent to the address the code signs in, never to the one typed: look-alike letters can lower-case into it
           try {
             await bounded(() => mailer.sendLoginCode({ to: normalizeEmail(payload.email), code }), mailerMs);

@@ -61,10 +61,12 @@ const COUNTERS = Object.freeze({
     // R-G3.6: the anchor did not take a release list the gateway accepted (anchor-wiring.js; offered again later)
     'anchor_release_list_offer_failed', 'release_list_checker_refused',
     'mail_send_failed', // email sign-in: the mail service did not take a code (mailer.js); a warning
+    'mail_day_cap', // email sign-in: MAIL_PER_DAY codes sent in 24 hours, sends to new addresses refused (login.js); a warning, once per 24 h
     'probe_key_missing', // a provider with pool keys and no probe key (boot)
     'alert_sink_failed', // O4: a page alert could not be pushed (hybrid-only TLS refused, timeout, non-2xx); a warning
     // provider-tee's usage_record_fetch_failed 3 times in a row (usage-streak.js); pages
     'usage_record_fetch_failing',
+    'web_chat_off', // web.js: the image's web chat files were refused at boot (main.js webOf); the API serves without it
     // provider-tee, stack outage drill: were counted as dropped_field
     ...D_ALERTS,
   ]),

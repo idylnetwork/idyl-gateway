@@ -1,5 +1,5 @@
 // Account helpers (R-U1–R-U3; state model: the system logic, 2.1 Account).
-// Pilot login methods: wallet and email (policy 2026-12-15); passkey later.
+// Pilot login methods: wallet and email (policy 2026-12-15); passkey later; Google (2026-12-21).
 // Secrets are stored only as SHA-256: API keys (R-U3), session tokens, email addresses (the address itself is
 // never needed after sign-in, so it is not kept).
 import crypto from 'node:crypto';
@@ -71,6 +71,9 @@ export function normalizeEmail(email) {
   return e;
 }
 export const emailHash = (email) => sha256hex(`idyl-email-v0\n${email}`);
+/** Google sign-in (2026-12-21): the account key is a hash of Google's subject id (`sub`); no email is kept. */
+export const GOOGLE_SUB_RE = /^[A-Za-z0-9_-]{1,255}$/;
+export const googleIdHash = (sub) => sha256hex(`idyl-google-v0\n${sub}`);
 
 /** Eight decimal digits, uniform. */
 export function emailCode() {
@@ -86,7 +89,7 @@ export function safeEqualHex(a, b) {
 export function emptyAccount(id, now) {
   return {
     id,
-    login_methods: [], // [{ type: 'wallet', id: <base58> } | { type: 'email', id: <emailHash> }]
+    login_methods: [], // [{ type: 'wallet', id: <base58> } | { type: 'email', id: <emailHash> } | { type: 'google', id: <googleIdHash> }]
     status: 'active',
     blocked_providers: [],
     balance_usd_micro: 0,

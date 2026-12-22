@@ -134,11 +134,12 @@ function bounded(promiseFn, ms, signal) {
  * @param {object} [o.timing]    overrides of the timeouts, tests only
  * @param {Function} [o.onEnd]   (request_id, state, path, sink) after each request ends; tests only, content-free
  * @param {object} [o.mailer]    delivers login.email.start codes (login.js); none → email login answers internal
+ * @param {object} [o.google]    google.js verifier (protocol v0.9 login.google.*); none → Google sign-in is off
  * @param {object} [o.replayStore] replay-store.js on the encrypted volume: recorded outcomes of chats (R-G8, R-B7)
  * @param {object} [o.ownStore]  a second replay-store.js (own dir and budget): the gateway's own refusals, so a
  *                               refusal flood never evicts chat records
  */
-export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null }) {
+export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
     total: TOTAL_TIMEOUT_MS,
@@ -175,7 +176,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   // account's later ops for at most that long (G7's window); pruned once it can no longer block anything.
   const opsWatermark = new Map();
   const cutters = new Set(); // abort(reason) of each running chat (Draining bound)
-  const login = createLogin({ ledger, mailer, now, timing: { mailer: timing.mailer } });
+  // alert is defined below; the all-addresses day cap is the one email cap worth a look
+  const login = createLogin({ ledger, mailer, google, now, webSigninDomain, timing: { mailer: timing.mailer }, onMailCap: () => alert('mail_day_cap') }); // once per 24 h at most (login.js)
   // G7 / R-G8 for login.* (anonymous): request_id → { at, frames | null (running) } for the replay window, so a
   // resend gets the recorded answer (sealed to the sender's answer key) instead of a second run.
   const loginSeen = new Map();
@@ -1108,7 +1110,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const id = ctx.requestId;
     // Read-only ops (result, account) change nothing: a replay re-reads, and they are not kept.
     if (ctx.request.op === 'result') return opResult(ctx, account);
-    if (ctx.request.op === 'account') return opResultFrame(ctx, accountResult(await ledger.account(account.id)));
+    if (ctx.request.op === 'account') return opResultFrame(ctx, accountResult(await ledger.account(account.id), P.requestProto(ctx.request)));
     if (ctx.request.op === 'evidence.get') return opEvidencePart(ctx, account);
     if (ctx.request.op === 'task.get') return opTaskGet(ctx, account);
     if (!ctx.request.op.startsWith('task.')) return refuseEarly(ctx, ERR.UNKNOWN_OP);
@@ -1338,13 +1340,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   };
 }
 
-/** idyl-protocol's account result shape from the ledger's account view. */
-function accountResult(a) {
+/** idyl-protocol's account result shape from the ledger's account view, for a client of version `proto` (v0.9: no
+ *  'google' for an older client, whose closed shape would refuse it). */
+function accountResult(a, proto) {
   return {
     account_id: a.account_id ?? a.id,
     balance_usd_micro: a.balance_usd_micro,
     quota_tokens_left: a.quota_tokens_left ?? 0,
-    login_methods: a.login_methods ?? [],
+    login_methods: P.loginMethodsFor(a.login_methods, proto),
     blocked_providers: a.blocked_providers ?? [],
   };
 }

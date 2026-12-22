@@ -32,13 +32,15 @@ import { ANCHOR_TLS_DIR, loadOrCreateAnchorIdentity, createAnchorClient, product
 import { loadCatalog, bootPriceCheck } from './routing.js';
 import { createGateway } from './gateway.js';
 import { mailerOf } from './mailer.js';
+import { googleVerifierOf } from './google.js';
 import { createLogger, createCounters } from './observe.js';
 import { loadOrCreateTlsKey, spkiOfCert, certMatchesKey, dstackQuoter, releaseOf } from './tee.js';
 import { bootCodeCheck, APP_ROOT } from './code-hash.js';
+import { loadWebFiles, createWebHandler } from './web.js';
 import { createHandler, createTlsServer, createMetricsServer, createAdminHandler, createAdminTlsServer } from './server.js';
 import { selfSignedCert, certNames } from './x509.js';
 import { createAcmeClient, createCertManager, loadOrCreateKey, writeDurable } from './acme.js';
-import { mainName, extraNames, createExtraCerts } from './extra-names.js';
+import { mainName, extraNames, webName, createExtraCerts } from './extra-names.js';
 
 const STARTED_AT = Date.now(); // health: alert counters restart from 0 with the process
 
@@ -99,6 +101,8 @@ async function boot() {
       log('alert', { alert: 'mail_send_failed' });
     },
   });
+  // Google sign-in (protocol v0.9): null (off) unless the measured config names the client ID; a bad one refuses boot
+  const google = googleVerifierOf(config);
   // R-C1 prices live only in IDYL_PROVIDER_PRICES: the old route_costs table or a route's provider_price in the
   // measured config is refused, never silently ignored (policy 2026-12-16: no cost price in the measured config)
   loadCatalog(config.catalog); // the catalog's shape, before anything else (fail closed); priced against routePrices below
@@ -139,6 +143,8 @@ async function boot() {
   const { createProviders } = await import('../../provider-tee/index.js');
   if (!config.anchor_url) throw new BootRefused('no anchor_url in the measured config (R-G3)');
   const counters = createCounters();
+  // Before the ledger opens: compressing the files blocks for seconds, which no anchor call may be waiting behind.
+  const web = webOf(APP_ROOT, counters); // the web chat's files, from the same /app the code hash covers
   // O4: the gateway pushes no alert itself (alert-sink.js): the operator's cron check reads these counters through
   // health and owns every message; IDYL_ALERT_WEBHOOK is still validated at boot (env.js)
   // provider-tee (G4, R-G7): the AcceptedList is signed by the same release key(s) as the release list; the latest one
@@ -280,7 +286,7 @@ async function boot() {
       log('route_speed_save_failed', {});
     }
   }, 10 * 60_000).unref();
-  const gateway = createGateway({ keys, release: releaseHash, catalog, ledger, providers, counters, mailer, replayStore, ownStore, routeSpeed, probeProviders });
+  const gateway = createGateway({ keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders });
   // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
   const probeTimer = setInterval(() => {
     try {
@@ -320,6 +326,7 @@ async function boot() {
       },
     },
   });
+  let acmeAccount = null; // { account_url, directory } once the ACME account is known (below)
   const handler = createHandler({
     gateway,
     keys,
@@ -330,6 +337,8 @@ async function boot() {
     acceptedVersion: (v) => acceptedLists.get(v),
     admin: adminListen ? null : admin, // K8: on its own port when configured; the public port then answers 404
     codeSha256, // GET /v1/attestation?code=1 (report_data v2)
+    web,
+    acmeAccount: () => acmeAccount, // GET /v1/acme-account: for the CAA accounturi record (web chat design)
   });
   // Measured config: true when the app-compose port policy sends PROXY v2 on the gateway port (spike S1).
   const challenges = new Map();
@@ -363,6 +372,11 @@ async function boot() {
     log,
   });
   certs.start();
+  // The ACME account URL (public; not otherwise observable outside the enclave): asked once at boot (an existing key
+  // gets its existing account back), retried hourly until known, so a CAA `accounturi` can name it.
+  const accountClient = acmeClient(); // once, here: reading its key must not throw inside the timer
+  const learnAccount = () => accountClient.account().then((url) => { acmeAccount = { account_url: url, directory: config.tls.acme_directory }; }, () => setTimeout(learnAccount, 3_600_000).unref());
+  learnAccount();
   extra.start((name, pem) => server.updateNamedCert(name, pem));
   const metrics = createMetricsServer(gateway);
   metrics.listen(METRICS_PORT, METRICS_HOST);
@@ -401,6 +415,22 @@ async function boot() {
       process.exit(75);
     }
   });
+}
+
+/**
+ * The web chat (web.js), read once from the image. Not fail closed at boot: the web chat is an extra client of the
+ * same API, and a web file the loader refuses (it is fixed by the image, so the build's tests would have caught it) must
+ * not take the API away from Desktop and the SDK. It refuses to serve instead, never serves part: alert web_chat_off
+ * (a page), and those paths answer 404. No web chat in the image at all → off, no alert.
+ */
+function webOf(root, counters) {
+  try {
+    return createWebHandler(loadWebFiles(root));
+  } catch {
+    counters.inc('alert', 'web_chat_off');
+    log('alert', { alert: 'web_chat_off' }); // G5: the name only; the cause is in the image, reproducible offline
+    return null;
+  }
 }
 
 /**

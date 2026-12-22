@@ -123,13 +123,19 @@ const abortableSleep = (ms, signal) => new Promise((ok, no) => {
   signal?.addEventListener?.('abort', onAbort, { once: true });
 });
 
-export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey, threshold = 1, store, credential = null, transport = createNodeTransport(), quoteVerifier, providerVerifiers = {}, providerVerify = null, createProviderVerifiers = null, routeProjects = null, jwks = null, now = Date.now, anchorRetryDelaysMs = ANCHOR_RETRY.DELAYS_MS, minListVersion = 0, allowStagingCompose = false, allowUnlabelledCompose = false } = {}) {
+export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey, threshold = 1, store, credential = null, transport = createNodeTransport(), quoteVerifier, providerVerifiers = {}, providerVerify = null, createProviderVerifiers = null, routeProjects = null, jwks = null, now = Date.now, anchorRetryDelaysMs = ANCHOR_RETRY.DELAYS_MS, minListVersion = 0, allowStagingCompose = false, allowUnlabelledCompose = false, tlsUnobservable = false } = {}) {
   // allowStagingCompose: TEST builds only (the app passes it from its TEST-only module); G0 then accepts the TEST
   // staging compose under the same code-hash check (g0.js composeCode). Anything but true is false.
   const stagingOk = allowStagingCompose === true;
   // allowUnlabelledCompose: test fixtures only (a compose without idyl.code_sha256, report_data v1). Never in an app
   // build, TEST or real: G0 refuses such a compose by default. Anything but true is false.
   const unlabelledOk = allowUnlabelledCompose === true;
+  // tlsUnobservable (the web chat in a browser only): the transport cannot report the TLS group or certificate key, so
+  // the client's TLS checks are skipped (R-G4: "a browser can read neither, so in web chat confidentiality rests on the
+  // HPKE envelope alone"). G0 steps 1-6, the sealing and every frame and evidence check are unchanged. Anything but
+  // true is false; Desktop and the SDK never set it.
+  const tlsBlind = tlsUnobservable === true;
+  const tlsCheck = tlsBlind ? () => {} : checkTls;
   if (!Number.isSafeInteger(minListVersion) || minListVersion < 0) throw new TypeError('createClient: minListVersion must be a non-negative integer');
   if (typeof quoteVerifier !== 'function') throw new Error('createClient: quoteVerifier is required (no default; spike S3)');
   if (typeof store?.transaction !== 'function') throw new Error('createClient: store must provide transaction() (store.js)');
@@ -138,7 +144,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
   const groups = [...HYBRID_TLS_GROUPS];
 
   async function getJson(path) {
-    const res = await transport.request({ method: 'GET', url: `${base}${path}`, headers: { accept: 'application/json' }, expectTls: { groups }, onTls(tls) { checkTls(tls, tls?.spki_sha256); } });
+    const res = await transport.request({ method: 'GET', url: `${base}${path}`, headers: { accept: 'application/json' }, expectTls: { groups }, onTls(tls) { tlsCheck(tls, tls?.spki_sha256); } });
     if (res.status !== 200) { await res.body?.return?.(); throw new ProtocolError('g0_unreachable', `GET ${path.split('?')[0]}: HTTP ${res.status}`); }
     return { json: parseJson(await readAll(res.body, MAX_DOC_BYTES), 'g0_unreachable'), tls: res.tls };
   }
@@ -185,7 +191,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
       } catch (e) {
         throw (e instanceof ProtocolError && e.code.startsWith('g0_')) ? e : new ProtocolError('g0_quote', 'quote verification failed');
       }
-      const record = verifyGatewayEvidence({ list: list.json, highestSeen, attestation: att.json, nonce, quoteReport, tls: att.tls, releaseKeys, threshold, now: now(), allowStagingCompose: stagingOk, allowUnlabelledCompose: unlabelledOk });
+      const record = verifyGatewayEvidence({ list: list.json, highestSeen, attestation: att.json, nonce, quoteReport, tls: att.tls, releaseKeys, threshold, now: now(), allowStagingCompose: stagingOk, allowUnlabelledCompose: unlabelledOk, tlsUnobservable: tlsBlind });
       // R-G1: under the store's lock (shared by every client on this store), re-read the highest version, refuse a
       // lower list, raise the version and write the record, so no interleaving can lower it.
       await locked(async (tx) => {
@@ -225,7 +231,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     let rec;
     try {
       const quoteReport = await quoteVerifier(attestation?.quote, { collateral: attestation?.collateral ?? null, at: stored.verified_at });
-      rec = verifyGatewayEvidence({ list, highestSeen: 0, attestation, nonce, quoteReport, tls, releaseKeys, threshold, now: stored.verified_at, allowStagingCompose: stagingOk, allowUnlabelledCompose: unlabelledOk });
+      rec = verifyGatewayEvidence({ list, highestSeen: 0, attestation, nonce, quoteReport, tls, releaseKeys, threshold, now: stored.verified_at, allowStagingCompose: stagingOk, allowUnlabelledCompose: unlabelledOk, tlsUnobservable: tlsBlind });
     } catch { return null; }
     // The stored time is chosen by whoever wrote the store: a boot is never proven under a list older than the
     // build's floor (a release withdrawn before this build cannot be revived).
@@ -249,9 +255,9 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
       expectTls: { groups, spki_sha256: record.tls_spki },
       // (b) the client's own check, called by the transport after the handshake: the sealed body is handed over
       // only as its return value, after the check passed (the transport never gets it otherwise).
-      onTls(tls) { checkTls(tls, record.tls_spki); checked = true; return body; },
+      onTls(tls) { tlsCheck(tls, record.tls_spki); checked = true; return body; },
     });
-    checkTls(res.tls, record.tls_spki);
+    tlsCheck(res.tls, record.tls_spki);
     if (!checked) { await res.body?.return?.(); throw new ProtocolError('g0_tls_group', 'transport did not report TLS before sending'); }
     return { res, answer };
   }

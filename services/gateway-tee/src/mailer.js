@@ -26,7 +26,7 @@ export function loginCodeMessage(code) {
     text: [
       `Your IDYL sign-in code is ${code}`,
       '',
-      'Type it into the IDYL app. It works once, for 10 minutes.',
+      'Type it into IDYL Desktop, or into IDYL’s sign-in page in your browser. It works once, for 10 minutes.',
       'IDYL never asks for this code by email, phone or chat. If you did not try to sign in, ignore this message.',
     ].join('\n'),
   };

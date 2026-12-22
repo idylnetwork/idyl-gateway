@@ -25,6 +25,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkCompose, composeDigest, composeCodeSha256, parseProviderPrices } from '../../services/gateway-tee/src/env.js';
 import { mailerConfigProblem } from '../../services/gateway-tee/src/mailer.js';
+import { googleConfigProblem } from '../../services/gateway-tee/src/google.js';
 import { mainName, extraNames } from '../../services/gateway-tee/src/extra-names.js';
 
 /** tls.domain as main.js resolves it at boot (a stand-in app id for the host's own address), or null when refused. */
@@ -195,6 +196,8 @@ export async function checkGatewayConfig(config, { rehearsal = false, prices = n
   (rehearsal ? skipped : problems).push(...placeholder);
   const mail = mailerConfigProblem(config); // email_without_mailer, mailer_bad
   if (mail) problems.push(mail);
+  const google = googleConfigProblem(config); // google_bad
+  if (google) problems.push(google);
   const unsold = missingSellPrices(config);
   problems.push(...unsold);
   const noPrices = pricesProblem ?? (prices ? null : readPricesFile(undefined).problem);

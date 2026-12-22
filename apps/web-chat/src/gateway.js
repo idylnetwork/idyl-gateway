@@ -1,0 +1,138 @@
+// The web chat's connection to IDYL's gateway: idyl-verify's own client (the one Desktop uses), run in the page.
+//   - G0 before anything is sent (I2): release list signed by the release key in config.js, the TDX quote verified
+//     with the DCAP library (vendored browser build) and the collateral the gateway bundles, TCB policy, event log,
+//     release identity, code hash and keys in report_data. The TLS step is the one a browser cannot do (R-G4):
+//     createClient's tlsUnobservable.
+//   - Every op sealed with hybrid HPKE to the attested key, credential and request inside the envelope (R-G8).
+//   - Answer frames, counters and the signed evidence bundle checked by the client before they reach the UI (I17).
+// Transport: fetch to this page's own origin (the gateway serves the page). Store: verification state only, never a
+// prompt or an answer: the highest release-list and AcceptedList versions persist in localStorage (R-G1: a list never
+// goes back), the rest lives in this tab's memory.
+import { createClient } from '../../../packages/idyl-verify/src/client.js';
+import { dcapQuoteVerifier } from '../../../packages/idyl-verify/src/quote-verifier.js';
+import { KEYS } from '../../../packages/idyl-verify/src/store.js';
+import { parseFakeQuote } from '../../../packages/idyl-protocol/src/fake-quote.js';
+import { ProtocolError } from '../../../packages/idyl-protocol/src/errors.js';
+import { dcapQvl } from '../vendor/browser-deps.js';
+
+const PERSISTED = new Set([KEYS.HIGHEST_LIST_VERSION, KEYS.HIGHEST_ACCEPTED_VERSION]);
+const LS_PREFIX = 'idyl.verify.';
+
+/** Verification state: versions in localStorage (raise-only), everything else in memory. Cross-tab lock: Web Locks. */
+export function webStore({ storage = globalThis.localStorage, locks = globalThis.navigator?.locks } = {}) {
+  const mem = new Map();
+  const clone = (v) => (v == null ? null : JSON.parse(JSON.stringify(v)));
+  const ops = {
+    async get(key) {
+      if (PERSISTED.has(key)) {
+        let raw = null;
+        try { raw = storage?.getItem(LS_PREFIX + key) ?? null; } catch { raw = null; }
+        if (raw === null) return mem.has(key) ? mem.get(key) : null;
+        const n = Number(raw);
+        if (!Number.isSafeInteger(n) || n < 0) throw Object.assign(new Error('store: corrupt version'), { code: 'store_corrupt' });
+        return Math.max(n, mem.get(key) ?? 0);
+      }
+      return mem.has(key) ? clone(mem.get(key)) : null;
+    },
+    async set(key, value) {
+      if (PERSISTED.has(key)) {
+        if (value == null) return; // never lowered or removed (R-G1)
+        mem.set(key, Math.max(value, mem.get(key) ?? 0));
+        try { storage?.setItem(LS_PREFIX + key, String(mem.get(key))); } catch { /* private mode: this tab still holds it */ }
+        return;
+      }
+      if (value == null) mem.delete(key);
+      else mem.set(key, clone(value));
+    },
+  };
+  let tail = Promise.resolve();
+  const local = (fn) => { const run = tail.then(fn); tail = run.then(() => {}, () => {}); return run; };
+  const transaction = (fn) => local(() => (locks?.request ? locks.request('idyl-verify-store', () => fn(ops)) : fn(ops)));
+  const store = { ...ops, transaction };
+  store.raiseTo = (key, n) => transaction(async (tx) => { const cur = (await tx.get(key)) ?? 0; const max = Math.max(cur, n); if (max !== cur) await tx.set(key, max); return max; });
+  return store;
+}
+
+/** fetch as idyl-verify's transport. tls is always null: a page cannot see it (R-G4). The body is handed over only by
+ * onTls's return value, after the client's own check, as with every transport (transport.js). */
+export function fetchTransport({ fetchFn = globalThis.fetch.bind(globalThis), readIdleMs = 90_000 } = {}) {
+  return {
+    async request({ method, url, headers, signal, onTls }) {
+      const body = onTls ? onTls(null) : undefined;
+      let res;
+      try {
+        res = await fetchFn(url, { method, headers, body: method === 'POST' ? body : undefined, signal, cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' });
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        throw new ProtocolError('g0_unreachable', 'gateway unreachable');
+      }
+      const h = {};
+      res.headers.forEach((v, k) => { h[k.toLowerCase()] = v; });
+      return { status: res.status, headers: h, tls: null, body: chunks(res.body, readIdleMs, signal) };
+    },
+  };
+}
+
+async function* chunks(stream, idleMs, signal) {
+  if (!stream) return;
+  const reader = stream.getReader();
+  try {
+    for (;;) {
+      let timer;
+      const idle = new Promise((_, no) => { timer = setTimeout(() => no(new Error('read idle timeout')), idleMs); });
+      let r;
+      try { r = await Promise.race([reader.read(), idle]); } finally { clearTimeout(timer); }
+      if (r.done) return;
+      yield Buffer.from(r.value);
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* already closed */ }
+    if (signal?.aborted) { /* the fetch itself is aborted by the signal */ }
+  }
+}
+
+/**
+ * createWebGateway({ config, origin }) → { verify, record, op, chat }
+ *   op(name, payload, { credential, signal }) → the result frame's d (throws { code } on a gateway error)
+ *   chat(payload, { credential, signal, requestId }) → idyl-verify's frame iterator (.requestId)
+ */
+export function createWebGateway({ config, origin = globalThis.location?.origin, store = webStore(), transport = fetchTransport(), now = Date.now }) {
+  const simulated = config.SIMULATED === true;
+  const quoteVerifier = simulated
+    ? async (quoteHex) => parseFakeQuote(quoteHex)
+    : dcapQuoteVerifier({ now, qvl: dcapQvl });
+  const client = createClient({
+    gatewayUrl: origin,
+    releaseKeys: config.RELEASE_KEYS,
+    threshold: config.RELEASE_THRESHOLD,
+    minListVersion: config.MIN_LIST_VERSION,
+    store,
+    transport,
+    quoteVerifier,
+    now,
+    tlsUnobservable: true,
+  });
+  let record = null;
+  async function verify({ signal } = {}) {
+    record = await client.verifyGateway({ signal });
+    return record;
+  }
+  async function op(name, payload = {}, { credential = null, signal } = {}) {
+    let result = null;
+    let error = null;
+    for await (const f of client.call(name, payload, { credential, signal })) {
+      if (f.t === 'result') result = f.d;
+      if (f.t === 'error') error = f.code;
+    }
+    if (error) throw Object.assign(new Error(error), { code: error });
+    return result;
+  }
+  return {
+    simulated,
+    verify,
+    get record() { return record; },
+    op,
+    chat: (payload, { credential, signal, requestId } = {}) => client.call('chat', payload, { credential, signal, ...(requestId ? { requestId } : {}) }),
+    result: (requestId, { credential, signal, taskId } = {}) => client.call('result', { request_id: requestId }, { credential, signal, ...(taskId ? { taskId } : {}) }),
+  };
+}

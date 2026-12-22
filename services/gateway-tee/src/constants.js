@@ -77,6 +77,18 @@ export const LOGIN_PER_MINUTE = 600;
 export const LOGIN_SEEN_MAX = LOGIN_PER_MINUTE * 12;
 /** Time limit on the mailer's delivery of a login code (login.email.start). */
 export const MAILER_CALL_MAX_MS = 15_000;
+/**
+ * Email sign-in send caps (launch-runbook: one address took 300 codes a minute in a test). Counted when a code is
+ * handed to the mail service, in memory (a restart starts them again). "Network": the wide client group, an IPv4 /24
+ * or an IPv6 /48. Over a cap: rate_limited, and no code is made. [to set]: proposed 2026-12-21, review fixes.
+ */
+export const MAIL_PER_ADDRESS_PER_NETWORK_PER_HOUR = 5; // one network's own sends to one address
+export const MAIL_PER_ADDRESS_PER_HOUR = 10; // all networks to one address: also the most mail an address gets
+export const MAIL_PER_NETWORK_PER_HOUR = 20;
+export const MAIL_PER_NETWORK_PER_DAY = 100;
+/** All addresses together in any 24 hours: a backstop against cost only; addresses that already have an account still
+ *  get their code past it. */
+export const MAIL_PER_DAY = 2000;
 
 /** Admin endpoint (POST /v1/admin): failed authentications per minute per client address group (a right token is
  * never refused by it). */

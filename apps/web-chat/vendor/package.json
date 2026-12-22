@@ -1,0 +1,16 @@
+{
+  "name": "idyl-web-chat-vendor",
+  "private": true,
+  "version": "0.0.0",
+  "dependencies": {
+    "@noble/ciphers": "2.5.0",
+    "@noble/curves": "2.5.0",
+    "@noble/hashes": "2.5.0",
+    "@phala/dcap-qvl": "0.7.5",
+    "buffer": "6.0.3",
+    "esbuild": "0.25.10"
+  },
+  "description": "Build input only: the pinned packages bundled into browser-deps.js by build.mjs. Nothing here is installed at run time.",
+  "license": "Apache-2.0",
+  "type": "module"
+}

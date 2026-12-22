@@ -41,10 +41,20 @@ export const OPS = Object.freeze({
   // v0.5: the caller's own task as it stands (R-A2). Read only, not
   // charged. Unknown, or another account's (no existence oracle) → unknown_task. Result 'task.status'.
   'task.get': { payload: T.obj({ task_id: T.hex(16) }) },
-  'login.wallet.challenge': { anon: true, payload: T.obj({ chain: T.oneOf('solana'), address: T.nonEmpty(128) }) },
+  // v0.10 `surface: 'web'`: asked by the web chat the gateway serves; the message then names the gateway's own address
+  // (the page's), not the site's. Absent = the app (unchanged). A v0.9 gateway refuses the field (bad_request).
+  'login.wallet.challenge': { anon: true, payload: T.obj({ chain: T.oneOf('solana'), address: T.nonEmpty(128), surface: T.opt(T.oneOf('web')) }) },
   'login.wallet.verify': { anon: true, payload: T.obj({ chain: T.oneOf('solana'), address: T.nonEmpty(128), challenge: T.nonEmpty(4096), signature: T.nonEmpty(1024) }) },
   'login.email.start': { anon: true, payload: T.obj({ email: T.nonEmpty(320) }) },
   'login.email.verify': { anon: true, payload: T.obj({ email: T.nonEmpty(320), code: T.nonEmpty(64) }) },
+  // v0.9 (owner decision 2026-12-21: sign-in on the website with Google, a wallet or email): the methods this gateway offers,
+  // and Google sign-in. The gateway checks the Google ID token itself (signature against Google's keys, issuer,
+  // audience = the measured config's client ID, time, and nonce = an unused login.google.challenge of this gateway).
+  'login.methods': { anon: true, payload: T.obj({}) },
+  // binding = sha256 (hex) of k, 32 random bytes only the asking app holds; verify shows k, so a nonce (and a token
+  // made for it) is good only to the app that asked for it, never to the page that saw it.
+  'login.google.challenge': { anon: true, payload: T.obj({ binding: T.hex(32) }) },
+  'login.google.verify': { anon: true, payload: T.obj({ id_token: T.nonEmpty(4096), k: T.hex(32) }) },
 });
 
 export function checkOpPayload(op, payload) {
@@ -125,15 +135,26 @@ const Offering = (v, p) => {
 /** The tool mode of a catalog offering; an old gateway without tools_mode: 'native' when tools, else 'none'. */
 export const toolsModeOf = (offering) => offering?.tools_mode ?? (offering?.tools === true ? 'native' : 'none');
 
+/** An account's login method types. 'google' since v0.9: the gateway leaves it out for older clients (loginMethodsFor). */
+export const LOGIN_METHODS = Object.freeze(['email', 'passkey', 'wallet', 'google']);
+const LOGIN_METHODS_SINCE = Object.freeze({ google: 9 });
+/** The account's login_methods as a client of version `proto` knows them. */
+export const loginMethodsFor = (methods, proto) => (methods ?? []).filter((m) => (LOGIN_METHODS_SINCE[m] ?? 0) <= proto);
+
 /** Result shapes ('result' frame d). */
 export const RESULTS = Object.freeze({
   catalog: T.obj({ offerings: T.arr(Offering, 1024) }),
-  account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf('email', 'passkey', 'wallet'), 3), blocked_providers: T.arr(T.str(64), 16) }),
+  account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16) }),
   task: T.obj({ task_id: T.hex(16), budget_cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0), closed: T.bool() }),
   // v0.5: op task.get. Integer USD micro-units; no content, no request ids.
   'task.status': T.obj({ cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0), status: T.oneOf('open', 'closed') }),
   'login.wallet.challenge': T.obj({ challenge: T.nonEmpty(4096), expires_at: T.int(0) }),
   'login.email.start': T.obj({ sent: T.bool() }),
+  // v0.9: the sign-in methods this gateway offers now; google_client_id is the measured config's (public) client ID,
+  // null when Google sign-in is off.
+  'login.methods': T.obj({ methods: T.arr(T.oneOf('wallet', 'email', 'google'), 8), google_client_id: T.nullable(T.nonEmpty(256)) }),
+  // v0.9: a one-time nonce for the Google ID token (hex, 128 bits), unused and unexpired at login.google.verify.
+  'login.google.challenge': T.obj({ nonce: T.hex(16), expires_at: T.int(0) }),
   // created (v0.1, additive, 2026-12-15): true only when this login just created the account,
   // so Desktop shows the recovery notice at registration only. Absent = false.
   // v0.2: one part of a provider evidence (see op 'evidence.get' and evidence.js splitProviderEvidence).
@@ -147,6 +168,7 @@ export const RESULTS = Object.freeze({
 export const RESULT_OF = Object.freeze({
   catalog: 'catalog', account: 'account', 'task.open': 'task', 'task.update': 'task', 'task.close': 'task', 'task.get': 'task.status',
   'login.wallet.challenge': 'login.wallet.challenge', 'login.wallet.verify': 'session', 'login.email.start': 'login.email.start', 'login.email.verify': 'session',
+  'login.methods': 'login.methods', 'login.google.challenge': 'login.google.challenge', 'login.google.verify': 'session',
   'evidence.get': 'evidence.part',
 });
 /**
@@ -159,7 +181,7 @@ export const RESULT_FIELDS_SINCE = Object.freeze({
   catalog: [{ path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }],
 });
 /** Ops added after v0.3 (a gateway refuses them from an older client with unknown_op). */
-export const OPS_SINCE = Object.freeze({ 'task.get': 5 });
+export const OPS_SINCE = Object.freeze({ 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9 });
 /** Whether a client of protocol minor version `proto` may use op (gateway: otherwise answer unknown_op). */
 export const opAllowed = (op, proto) => Object.hasOwn(OPS, op) && (OPS_SINCE[op] ?? 0) <= proto;
 

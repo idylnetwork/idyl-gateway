@@ -173,6 +173,7 @@ export class Ledger {
     this.timers = new Set();
     this.checkpointing = false;
     this.nonces = new Map(); // wallet sign-in nonces, memory only
+    this.googleNonces = new Map(); // Google sign-in nonces (protocol v0.9), memory only: nonce → exp
     this.emailChallenges = new Map(); // memory only: emailHash → Map(client group key → { code_hash, exp, attempts })
     this.emailBudget = new Map(); // emailHash → { since, fails }: R-U2 address-wide guess ceiling across groups
     this.emailGroupBudget = new Map(); // `${emailHash}:${group key}` → { since, starts, fails }: U2, per client group
@@ -183,10 +184,17 @@ export class Ledger {
       get: (a) => this.#taskGet(a),
     };
     this.login = {
-      walletChallenge: (w) => this.#walletChallenge(w),
+      walletChallenge: (w, opts) => this.#walletChallenge(w, opts),
       wallet: (a) => this.#walletLogin(a),
       linkWallet: (account_id, a) => this.#walletLogin(a, account_id),
+      googleChallenge: (binding) => this.#googleChallenge(binding),
+      google: (a) => this.#googleLogin(a),
       emailStart: (e, group) => this.#emailStart(e, group),
+      /** Whether an email address already signs in to an account (the gateway's day cap lets these through). */
+      emailHasAccount: (e) => {
+        const n = A.normalizeEmail(e);
+        return n !== null && this.byMethod.has(`email:${A.emailHash(n)}`);
+      },
       emailFinish: (a, group) => this.#emailFinish(a, null, group),
       linkEmail: (account_id, a, group) => this.#emailFinish(a, account_id, group),
     };
@@ -711,7 +719,7 @@ export class Ledger {
       status: a.status,
       balance_usd_micro: a.balance_usd_micro,
       blocked_providers: [...a.blocked_providers],
-      login_methods: a.login_methods.map((m) => m.type),
+      login_methods: [...new Set(a.login_methods.map((m) => m.type))], // types, once each (several wallets are one 'wallet')
       api_keys: a.api_keys.map(({ id, label, created_at, revoked }) => ({ id, label, created_at, revoked })),
       prefs: { ...a.prefs },
     };
@@ -1570,12 +1578,18 @@ export class Ledger {
 
   // ---------------------------------------------------------------- login (R-U1, R-U2) and API keys (R-U3)
 
-  #walletChallenge(wallet) {
+  /**
+   * `domain`: the sign-in surface's host, named in the message (domain line and URI) so the wallet shows the address
+   * the person is on; default the site's (signinDomain). The gateway passes its own public name for the web chat it
+   * serves (v0.10 `surface: 'web'`). The signed message is stored with the nonce, so the check below is unchanged.
+   */
+  #walletChallenge(wallet, { domain = this.signinDomain } = {}) {
     if (!A.b58decode(wallet, 32)) throw new LedgerError('bad_request', 'wallet');
+    if (typeof domain !== 'string' || !/^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d{1,5})?$/.test(domain)) throw new LedgerError('bad_request', 'domain');
     if (this.nonces.size >= C.MAX_PENDING_NONCES) this.nonces.delete(this.nonces.keys().next().value);
     const nonce = A.randomId();
     const issuedAt = this.now();
-    const message = A.walletMessage({ domain: this.signinDomain, wallet, nonce, issuedAt });
+    const message = A.walletMessage({ domain, wallet, nonce, issuedAt });
     const exp = issuedAt + C.WALLET_NONCE_TTL_MS;
     this.nonces.set(nonce, { wallet, message, exp });
     return { nonce, message, challenge: message, expires_at: exp }; // protocol v0: { challenge, expires_at }
@@ -1592,6 +1606,36 @@ export class Ledger {
     if (!n || n.wallet !== wallet || n.exp <= this.now() || !pub || !sig || !A.verifyEd25519(pub, n.message, sig)) throw new LedgerError('unauthenticated');
     this.nonces.delete(nonce);
     return this.#signIn({ type: 'wallet', id: wallet }, linkTo);
+  }
+
+  /**
+   * Google sign-in, first step: a single-use nonce the ID token must carry (the gateway checks the token), bound to
+   * the app that asked: `binding` = sha256 hex of a random secret only that app holds, shown again at the last step.
+   */
+  #googleChallenge(binding) {
+    if (typeof binding !== 'string' || !/^[0-9a-f]{64}$/.test(binding)) throw new LedgerError('bad_request', 'binding');
+    const now = this.now();
+    if (this.googleNonces.size >= C.MAX_PENDING_GOOGLE_NONCES) {
+      for (const [k, v] of this.googleNonces) if (v.exp <= now) this.googleNonces.delete(k);
+      if (this.googleNonces.size >= C.MAX_PENDING_GOOGLE_NONCES) this.googleNonces.delete(this.googleNonces.keys().next().value);
+    }
+    const nonce = A.randomId();
+    const exp = now + C.GOOGLE_NONCE_TTL_MS;
+    this.googleNonces.set(nonce, { exp, binding });
+    return { nonce, expires_at: exp };
+  }
+
+  /**
+   * { sub, nonce, k }: called by the gateway only after it verified the Google ID token (signature, issuer, audience,
+   * time) and read these two claims from it; k is the app's secret behind the challenge's binding. A wrong k leaves
+   * the nonce in place (the app that asked can still finish); the right one uses it up, so one token signs in once.
+   */
+  async #googleLogin({ sub, nonce, k } = {}, linkTo = null) {
+    const n = typeof nonce === 'string' ? this.googleNonces.get(nonce) : undefined;
+    if (!n || n.exp <= this.now() || typeof sub !== 'string' || !A.GOOGLE_SUB_RE.test(sub)) throw new LedgerError('unauthenticated');
+    if (typeof k !== 'string' || !/^[0-9a-f]{64}$/.test(k) || !A.safeEqualHex(sha256hex(Buffer.from(k, 'hex')), n.binding)) throw new LedgerError('unauthenticated');
+    this.googleNonces.delete(nonce);
+    return this.#signIn({ type: 'google', id: A.googleIdHash(sub) }, linkTo);
   }
 
   /**

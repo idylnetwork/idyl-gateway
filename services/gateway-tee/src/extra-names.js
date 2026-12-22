@@ -40,6 +40,12 @@ export function extraNames(tls) {
 }
 
 /**
+ * The name people open the web chat at, which its wallet sign-in message must carry (the page signs only for its own
+ * location.host): the first own name when the measured config has one, else the main name.
+ */
+export const webName = (tls, appId) => extraNames(tls)[0] ?? mainName(tls, appId);
+
+/**
  * One certificate manager per extra name. clientFor(name) → ACME client (one per name: a client holds one order's
  * nonce). → { certs: Map name → PEM to start the server with, start(setCert(name, pem)), stop(), health() }.
  */

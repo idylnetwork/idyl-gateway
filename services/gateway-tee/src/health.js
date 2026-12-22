@@ -87,7 +87,7 @@ export const HEALTH_RULES = Object.freeze({ LIST_EXPIRY_WARN_MS: 48 * 3_600_000,
 // warns each time;
 // three in a row page as usage_record_fetch_failing (usage-streak.js).
 export const WARN_ALERTS = new Set([
-  'anchor_back', 'snapshot_store_back', 'tcb_grace', 'offering_price_below_cost', 'anchor_release_list_offer_failed', 'release_list_checker_refused', 'mail_send_failed', 'probe_key_missing', 'alert_sink_failed',
+  'anchor_back', 'snapshot_store_back', 'tcb_grace', 'offering_price_below_cost', 'anchor_release_list_offer_failed', 'release_list_checker_refused', 'mail_send_failed', 'mail_day_cap', 'probe_key_missing', 'alert_sink_failed',
   'provider_rate_limited', 'provider_quota_low', 'recheck_kept_cached', 'tcb_grace_in_use',
   'usage_record_ambiguous', 'usage_record_fetch_failed', 'usage_record_too_many_rows',
   'measurement_admitted_by_rule', // R-P3: a provider release nobody at IDYL signed for is in use; said in full below

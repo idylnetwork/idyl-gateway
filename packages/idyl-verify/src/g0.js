@@ -18,6 +18,8 @@
 //      report_data mismatch → g0_report_data                                              G0
 //   7. TLS of the connection that carried the attestation: group ∈ HYBRID_TLS_GROUPS (g0_tls_group) and
 //      sha256(DER SPKI) = attestation.tls_spki (g0_tls_spki)                              R-G4, I8
+//      tlsUnobservable: true (web chat only): skipped, because a browser can read neither the group nor the SPKI
+//      (R-G4: in web chat confidentiality rests on the HPKE envelope alone). Steps 1-6 are unchanged.
 import crypto from 'node:crypto';
 import {
   ProtocolError, verifyList, matchRelease, releaseHash, evalTcb, parseAttestation, reportDataFor, reportDataV2For, replayRtmr,
@@ -56,7 +58,7 @@ function checkQuoteReport(q) {
  *   (default 1, pilot); now: ms.
  * → { release_hash, hpke_pub, tls_spki, sig_pub, boot_id, key_id, verified_at, list_version, list_expires_at }
  */
-export function verifyGatewayEvidence({ list, highestSeen, attestation, nonce, quoteReport, tls, releaseKeys, threshold = 1, now, allowStagingCompose = false, allowUnlabelledCompose = false }) {
+export function verifyGatewayEvidence({ list, highestSeen, attestation, nonce, quoteReport, tls, releaseKeys, threshold = 1, now, allowStagingCompose = false, allowUnlabelledCompose = false, tlsUnobservable = false }) {
   if (!Number.isSafeInteger(now)) throw new Error('verifyGatewayEvidence: now is required');
   // 1. Release list (R-G1, R-G7).
   const vl = verifyList(list, releaseKeys, { type: 'idyl.release-list', highestSeen, threshold, now });
@@ -100,8 +102,8 @@ export function verifyGatewayEvidence({ list, highestSeen, attestation, nonce, q
   }
   if (quoteReport.report_data !== rd) fail('g0_report_data', 'report_data does not bind the attested keys');
 
-  // 7. TLS of this connection (R-G4, I8).
-  checkTls(tls, tls_spki);
+  // 7. TLS of this connection (R-G4, I8); a browser cannot see it (R-G4), so the web chat alone skips this step.
+  if (tlsUnobservable !== true) checkTls(tls, tls_spki);
 
   // R-G6 (TCB policy 2026-12-16): a gateway accepted inside the TCB grace carries its end; the app warns (client health)
   // and the record is not used past it (recordFresh), so G0 runs again and refuses the gateway once the grace is over.

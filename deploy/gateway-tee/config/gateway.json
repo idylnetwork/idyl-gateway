@@ -400,7 +400,7 @@
   ],
   "release_threshold": 1,
   "anchor_url": "https://e379977b830a7e652b4cd0cadaf84118be04d152-8443s.dstack-pha1-prod5.phala.network/",
-  "ledger_genesis": true,
+  "ledger_genesis": false,
   "_comment_billing": "billing.tinfoil.public_ids: for each Tinfoil pool key, the provider module's key id (sha256(key) hex, first 16) -> the key's Tinfoil public_id (64 hex, from Tinfoil's dashboard; not a secret). Used with the IDYL_BILLING_KEY_TINFOIL secret for R-B4 (b); empty until the operator fills it (then Tinfoil usage records answer 'unsupported').",
   "billing": {
     "tinfoil": {
@@ -409,7 +409,7 @@
       }
     }
   },
-  "_comment_login": "login.email: email sign-in, off until a mail service account exists. To turn it on: login.email true, mailer { provider: 'resend', from: 'IDYL <login@your verified domain>' } next to it, and the IDYL_MAIL_KEY secret (services/gateway-tee/src/mailer.js); check-release refuses half of it (email_without_mailer, mailer_bad), boot refuses a missing key. Wallet login works either way.",
+  "_comment_login": "Sign-in methods (owner decision 2026-12-21: Google, wallet and email on the website). Wallet is always on. Google: add \"google\": { \"client_id\": \"<number>-<id>.apps.googleusercontent.com\" } to login (public, no secret; boot and check-release refuse another form; services/gateway-tee/src/google.js). Email: off until a mail service account exists; to turn it on: login.email true, a top-level mailer { provider: 'resend', from: 'IDYL <login@your verified domain>' } and the IDYL_MAIL_KEY secret (services/gateway-tee/src/mailer.js); check-release refuses half of it (email_without_mailer, mailer_bad), boot refuses a missing key.",
   "login": {
     "email": false
   }

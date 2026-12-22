@@ -18,6 +18,9 @@ export const SESSION_TTL_MS = 30 * 24 * 3600 * 1000;
 /** Wallet sign-in nonce lifetime; same 5 minutes as the production gateway (services/gateway/lib/auth.js). */
 export const WALLET_NONCE_TTL_MS = 5 * 60 * 1000;
 export const MAX_PENDING_NONCES = 100_000;
+/** Google sign-in nonce (login.google.challenge, protocol v0.9): lifetime, as the app's browser sign-in. */
+export const GOOGLE_NONCE_TTL_MS = 10 * 60 * 1000;
+export const MAX_PENDING_GOOGLE_NONCES = 100_000;
 /** Email sign-in code: lifetime and attempts [to set]. */
 export const EMAIL_CODE_TTL_MS = 10 * 60 * 1000;
 export const EMAIL_CODE_ATTEMPTS = 5;

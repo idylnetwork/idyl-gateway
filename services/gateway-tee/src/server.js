@@ -5,6 +5,8 @@
 //   POST /v1/sealed (application/vnd.idyl.sealed) → 200 application/vnd.idyl.frames, or a plain JSON { code } only
 //        for reverify (421), bad_envelope (400), draining (503)
 //   POST /v1/admin → operator actions on the ledger (admin.js), bearer token from a CVM secret; 404 when none is set
+//   GET /v1/acme-account → { account_url, directory }: the in-enclave ACME account (for a CAA accounturi record), once known
+//   GET|HEAD /, /apps/web-chat/…, /packages/…, /v1/web-manifest → the web chat's files from the image (web.js), when on
 //   GET  /metrics → section 10 counters, served only on the internal listener (createMetricsServer), never here
 // Everything else is an op inside the envelope. No URL, header, address or body is ever logged (G5).
 //
@@ -102,11 +104,15 @@ function responseSink(res) {
  * @param {() => object|null} o.releaseList   the signed release list ({ body, sigs }) in force
  * @param {() => object|null} o.acceptedList  the signed accepted list in force (provider-tee keeps it, R-P3)
  * @param {object} [o.admin]       createAdmin() result (admin.js), or none: POST /v1/admin answers 404
+ * @param {Function} [o.web]     createWebHandler() result (web.js): the web chat's static files, checked after the API
+ *   routes and before the 404; none → those paths answer 404 as before
+ * @param {() => object|null} [o.acmeAccount] { account_url, directory } of the ACME account whose key the enclave made
+ *   (public values: what a CAA `accounturi` names, RFC 8657); null until known → 404
  * @param {string} [o.codeSha256]  the running code's hash (code-hash.js, main.js at boot; always set there): GET
  *   /v1/attestation?code=1. Without it code=1 is ignored and the answer is v1, which is what G0 expects from a compose
  *   without a code label; a labelled compose then fails G0 (g0_code) and the release check (code_sha256 missing).
  */
-export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acceptedList, acceptedVersion = () => null, admin = null, codeSha256: given = null }) {
+export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acceptedList, acceptedVersion = () => null, admin = null, codeSha256: given = null, web = null, acmeAccount = () => null }) {
   // A simulated quoter (tests, dev) without a given hash: the code hash its compose names. Never for a real quoter:
   // production (main.js) always passes the hash of its own /app.
   const codeSha256 = given ?? (quoter?.simulated === true ? quoter.simulatedCodeSha256 ?? null : null);
@@ -134,6 +140,10 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
         const old = acceptedVersion(v);
         return old ? json(res, 200, old) : json(res, 404, { code: 'not_found' });
       }
+      if (req.method === 'GET' && url.pathname === '/v1/acme-account') {
+        const a = acmeAccount();
+        return a ? json(res, 200, { account_url: a.account_url, directory: a.directory }) : json(res, 404, { code: 'not_found' });
+      }
       if (req.method === 'POST' && url.pathname === P.HTTP.SEALED) {
         const body = await readBody(req, MAX_ENVELOPE_BYTES);
         if (!body) {
@@ -149,6 +159,7 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
         const r = await admin.handle(req, body);
         return json(res, r.status, r.body);
       }
+      if (web?.(req, res, url)) return;
       return json(res, 404, { code: 'not_found' });
     } catch {
       if (!res.headersSent) json(res, 500, { code: ERR.INTERNAL });

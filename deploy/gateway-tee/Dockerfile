@@ -35,6 +35,16 @@ COPY packages/idyl-verify/src/quote/dcap.js /app/packages/idyl-verify/src/quote/
 COPY packages/idyl-verify/src/quote/package.json /app/packages/idyl-verify/src/quote/package.json
 COPY packages/idyl-verify/src/quote/package-lock.json /app/packages/idyl-verify/src/quote/package-lock.json
 RUN npm ci --omit=dev --ignore-scripts --no-bin-links --no-audit --no-fund --prefix /app/packages/idyl-verify/src/quote
+# The web chat (services/gateway-tee/src/web.js serves these, read at boot, at their source-tree paths): the page, and
+# the idyl-verify client modules it runs (G0 in the browser). idyl-protocol src and vendor are copied above.
+COPY apps/web-chat /app/apps/web-chat
+COPY packages/idyl-verify/src/client.js /app/packages/idyl-verify/src/client.js
+COPY packages/idyl-verify/src/g0.js /app/packages/idyl-verify/src/g0.js
+COPY packages/idyl-verify/src/protocol.js /app/packages/idyl-verify/src/protocol.js
+COPY packages/idyl-verify/src/store.js /app/packages/idyl-verify/src/store.js
+COPY packages/idyl-verify/src/transport.js /app/packages/idyl-verify/src/transport.js
+COPY packages/idyl-verify/src/quote-verifier.js /app/packages/idyl-verify/src/quote-verifier.js
+COPY packages/idyl-verify/src/index.js /app/packages/idyl-verify/src/index.js
 # /data: the compose's named volume (encrypted disk). Docker gives a NEW named volume the owner of the image's mount
 # point; without this it is root's and the app (USER node, uid 1000 in the node base image) cannot write it: every boot
 # refused (found by the local pilot rehearsal, 2026-12-15).
