@@ -1,6 +1,11 @@
 // Admin endpoint: POST /v1/admin on the gateway's TLS listener (TLS ends in the enclave, R-G4). Operator actions on
 // the ledger that no user op covers:
 //   grant          R-B8 pilot top-up: { event_id, account_id, amount } applied once per event_id
+//                  (`cps:` ids belong to crypto top-ups and are refused here)
+//   topupHolds     crypto top-ups (topup/topup.js): what waits (queue, recheck) and the incidents, with why
+//   topupPause     { paused } the one switch: true stops all automatic credits and take-backs, false starts them again
+//   topupDismiss   { event_id } closes one without crediting it (or the rest of it), for good; { reason, count } all open ones
+//                  with that reason, if there are exactly count of them
 //   setStatus      G1 account status: { account_id, status: active | suspended }
 //   blockProvider  R-P5 / E6 abuse report: { provider, provider_request_id } blocks that account for that provider only
 //   providerReport R-P5: { provider, provider_request_id, issued_at (ms), signature (ed25519, 128 hex) } a provider's
@@ -49,10 +54,11 @@ import { RateLimiter } from './ratelimit.js';
 import { addressKey } from './address.js';
 import { ADMIN_AUTH_FAILURES_PER_MINUTE, ADMIN_MAX_BODY } from './constants.js';
 import { planRecovery, RECOVERY_OPS, RECOVERY_CODES } from './recovery.js';
+import { HOLD_REASONS } from './topup/topup.js';
 import { PROVIDERS } from '../../provider-tee/src/constants.js';
 
 export const ADMIN_PATH = '/v1/admin';
-export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'clearReview', 'banKey', ...RECOVERY_OPS]);
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'clearReview', 'banKey', 'topupHolds', 'topupPause', 'topupDismiss', 'topupAddresses', ...RECOVERY_OPS]);
 /** Ledger refusal codes passed back to the operator (anything else is `internal`). */
 export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
 /** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
@@ -60,7 +66,9 @@ export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account
 export const ADMIN_LIST_CODES = Object.freeze(['list_signature', 'list_expired', 'list_malformed', 'list_version', 'no_release_keys']);
 /** provider-tee's refusals for provider ops: not_in_review (clearReview on a route not in review, or unknown to provider-tee). */
 export const ADMIN_PROVIDER_CODES = Object.freeze(['not_in_review']);
-export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES]);
+/** Crypto top-ups (topup/topup.js): off here, nothing open with that event id or reason, or another number of them than given. */
+export const ADMIN_TOPUP_CODES = Object.freeze(['topup_off', 'no_such_hold', 'amount_differs']);
+export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES]);
 
 const str = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/; // The ledger's account ids (randomId: 16 random bytes, hex)
@@ -94,14 +102,32 @@ export function loadAbuseReportKeys(keys) {
   return out;
 }
 
+const topupOf = (extra) => {
+  if (!extra.topup) throw Object.assign(new Error('top-ups are off'), { code: 'topup_off' });
+  return extra.topup;
+};
+
 /** Checks an admin payload; returns the ledger call or null when malformed. Extra fields are refused. */
 function plan(op, p) {
   if (!p || typeof p !== 'object' || Array.isArray(p)) return null;
   const only = (...k) => Object.keys(p).every((x) => k.includes(x));
   switch (op) {
     case 'grant':
-      if (!only('event_id', 'account_id', 'amount') || !keyId(p.event_id) || !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)) || !int(p.amount, 1)) return null;
+      if (!only('event_id', 'account_id', 'amount') || !keyId(p.event_id) || p.event_id.startsWith('cps:') || !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)) || !int(p.amount, 1)) return null;
       return (l) => l.grant({ event_id: p.event_id, account_id: p.account_id, amount: p.amount });
+    case 'topupHolds':
+      if (Object.keys(p).length) return null;
+      return (_l, x) => topupOf(x).topupHolds();
+    case 'topupAddresses':
+      if (!only('from') || (p.from !== undefined && !int(p.from, 0))) return null;
+      return (_l, x) => topupOf(x).topupAddresses({ from: p.from });
+    case 'topupPause':
+      if (!only('paused') || typeof p.paused !== 'boolean') return null;
+      return (_l, x) => topupOf(x).topupPause({ paused: p.paused });
+    case 'topupDismiss':
+      if (only('reason', 'count') && HOLD_REASONS.includes(p.reason) && int(p.count, 1)) return (_l, x) => topupOf(x).topupDismiss({ reason: p.reason, count: p.count });
+      if (!only('event_id') || !keyId(p.event_id)) return null;
+      return (_l, x) => topupOf(x).topupDismiss({ event_id: p.event_id });
     case 'setStatus':
       if (!only('account_id', 'status') || !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)) || (p.status !== 'active' && p.status !== 'suspended')) return null;
       return async (l) => {
@@ -197,7 +223,7 @@ export function createAdmin({ ledger, tokenSha256, log = () => {}, now = Date.no
       const result = await run(ledger, extra);
       return answer(op, 200, 'ok', result);
     } catch (e) {
-      const code = ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) ? e.code : 'internal';
+      const code = ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) || ADMIN_TOPUP_CODES.includes(e?.code) ? e.code : 'internal';
       return answer(op, code === 'internal' ? 500 : 409, code);
     }
   }

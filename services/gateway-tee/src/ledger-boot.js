@@ -11,6 +11,7 @@ export function ledgerOffering(o) {
     id: o.id,
     price_in: o.price_in,
     price_out: o.price_out,
+    ...(o.price_cached !== undefined ? { price_cached: o.price_cached } : {}), // cached input (R-B2); absent = price_in
     default_max_tokens: o.default_max_tokens,
     routes: o.routes, // policy (14): R-B4 (c) for restored reservations without a forward mark (fastest measured route)
     ...(o.input_margin_permille !== undefined ? { input_margin_permille: o.input_margin_permille } : {}),

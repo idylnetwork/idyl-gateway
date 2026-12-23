@@ -20,7 +20,7 @@ const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
  * @param {Array} requests rows of Tinfoil's export (pages' `requests`, concatenated)
  * @param {{ model: string, forwarded_at: number, api_key_name?: string }} req our request (api_key_name: the
  *   pool key's name, when the rows were not already fetched with key_id)
- * @returns {{ usage: { input_tokens, output_tokens } | null, record_id?: string, ambiguous?: number }}
+ * @returns {{ usage: { input_tokens, output_tokens, cached_input_tokens? } | null, record_id?: string, ambiguous?: number }}
  */
 export function matchTinfoilRecord(requests, { model, forwarded_at, api_key_name } = {}, { skewMs = TINFOIL_MATCH_SKEW_MS } = {}) {
   if (!Array.isArray(requests) || typeof model !== 'string' || !Number.isSafeInteger(forwarded_at)) return { usage: null };
@@ -38,8 +38,8 @@ export function matchTinfoilRecord(requests, { model, forwarded_at, api_key_name
   if (hits.length !== 1) return hits.length ? { usage: null, ambiguous: hits.length } : { usage: null };
   const r = hits[0];
   if (!isCount(r.input_tokens) || !isCount(r.output_tokens) || !isCount(r.cached_input_tokens ?? 0) || (r.cached_input_tokens ?? 0) > r.input_tokens) return { usage: null };
-  // input_tokens includes cached ones, output_tokens includes reasoning (S7): charged as is at the offering's price
-  return { usage: { input_tokens: r.input_tokens, output_tokens: r.output_tokens }, record_id: r.id };
+  // input_tokens includes cached ones (charged at the offering's cached price), output_tokens includes reasoning (S7)
+  return { usage: { input_tokens: r.input_tokens, output_tokens: r.output_tokens, ...(r.cached_input_tokens > 0 ? { cached_input_tokens: r.cached_input_tokens } : {}) }, record_id: r.id };
 }
 
 /**

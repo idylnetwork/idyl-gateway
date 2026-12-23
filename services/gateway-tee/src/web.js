@@ -43,7 +43,7 @@ export const CONTENT_TYPES = Object.freeze({
 // chat's tests, local dev harness and vendor build inputs (its build script is .mjs, not served either).
 const NEVER = /^(?:services|config|deploy|data)\//;
 const SKIP = /^apps\/web-chat\/vendor\/package(?:-lock)?\.json$/;
-const SKIP_DIRS = new Set(['apps/web-chat/test', 'apps/web-chat/dev']);
+const SKIP_DIRS = new Set(['apps/web-chat/test', 'apps/web-chat/dev', 'apps/web-chat/vendor/topup']);
 
 // Everything off but clipboard-write (the copy buttons). Only features current browsers know: ambient-light-sensor,
 // bluetooth, document-domain and interest-cohort are gone or never shipped (Chromium logs "Unrecognized feature");

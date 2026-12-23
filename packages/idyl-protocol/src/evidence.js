@@ -4,6 +4,7 @@
 //   request_hash = requestHash(request) (envelope.js); answer_hash = answerHasher() over the data frames' d in order;
 //   provider_attestation_hash = sha256 of the provider evidence bytes (sent as provider_evidence in the frame);
 //   checked_at = when the gateway checked the provider enclave (cached ≤ 1 h, G4);
+//   proof_grade = the privacy grade of the route that served it (v0.13, R-C2): e2e or relay (ops.js PROOF_GRADES);
 //   tcb_policy_version = version of the TCB policy the gateway applied (R-G6: one policy for G0 and G4).
 import crypto from 'node:crypto';
 import { canonicalBytes } from './canonical.js';
@@ -12,6 +13,7 @@ import { ProtocolError } from './errors.js';
 import { hybridSign, hybridVerify } from './hybrid-sig.js';
 import { T, check } from './schema.js';
 import { PROOF } from './frames.js';
+import { PROOF_GRADES } from './ops.js';
 import { hex, sha256, u32be } from './bytes.js';
 
 /**
@@ -29,6 +31,7 @@ export const EvidenceBody = T.obj({
   checked_at: T.int(0), accepted_list_version: T.int(1),
   proof: T.oneOf(...PROOF), boot_id: T.hex(16), tcb_policy_version: T.int(1),
   tool_coverage: T.opt(T.oneOf(...TOOL_COVERAGE)), // v0.4: present only for an answer that used tools
+  proof_grade: T.opt(T.oneOf(...PROOF_GRADES)), // v0.13: absent = not stated (an older gateway), never read as e2e
 });
 
 /**
@@ -36,7 +39,7 @@ export const EvidenceBody = T.obj({
  * so a gateway builds the body for the client's version BEFORE signing (evidenceBodyFor); a client of version p
  * refuses a body with a later field (verifyEvidence → 'malformed').
  */
-export const EVIDENCE_FIELDS_SINCE = Object.freeze([{ key: 'tool_coverage', since: 4 }]);
+export const EVIDENCE_FIELDS_SINCE = Object.freeze([{ key: 'tool_coverage', since: 4 }, { key: 'proof_grade', since: 13 }]);
 export function evidenceBodyFor(body, proto) {
   const out = { ...body };
   for (const f of EVIDENCE_FIELDS_SINCE) if (f.since > proto) delete out[f.key];

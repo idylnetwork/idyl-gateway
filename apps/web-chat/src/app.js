@@ -3,14 +3,15 @@
 // a string can never become HTML). Answers render with Desktop's Markdown renderer (markdown.js, a byte-identical
 // copy). Session: this tab's memory and sessionStorage only (gone when the tab closes); never a cookie.
 import { createWebGateway } from './gateway.js';
-import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf } from './chat.js';
+import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan } from './chat.js';
 import { openHistory, memoryHistory, titleOf } from './history.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
 import { h, mark, $, fmtMicro, scoreBadge, installTips } from './dom.js';
-import { groupModels, modelName, scoreOf } from './model-info.js';
+import { SPEED_NOTE, groupModels, modelName, scoreOf, speedOf, speedText } from './model-info.js';
 import { createAccountApi } from './account-api.js';
 import { createAccountView, SECTIONS, sectionOf } from './account-view.js';
+import { signInTerms } from './legal.js';
 import * as T from './text.js';
 
 const SESSION_KEY = 'idyl.web.session';
@@ -28,7 +29,7 @@ globalThis.idyl = Object.freeze({
 // ---- state ------------------------------------------------------------------------------------------------------
 const state = {
   gateway: null, gw: { state: 'checking', code: null, record: null },
-  session: null, account: null, offerings: [], methods: ['wallet'],
+  session: null, account: null, topup: false, offerings: [], methods: ['wallet'],
   history: null, kept: new Set(), convs: [], conv: null, pref: { offering: null, effort: null, cap: DEFAULT_CAP }, abort: null,
 };
 
@@ -45,7 +46,11 @@ function saveSession(s) {
 }
 const credential = () => (state.session && state.session.expires_at > Date.now() ? { kind: 'session', value: state.session.session } : null);
 
+const CATALOG_EVERY = 60_000; // prices follow the route in use
+
 // ---- boot -------------------------------------------------------------------------------------------------------
+const orbit = (root) => root.querySelector('.wc-connect .dot')?.getAnimations?.()[0] ?? null;
+
 export async function start({ config, root = document.body }) {
   installTips();
   state.gateway = createWebGateway({ config });
@@ -59,6 +64,7 @@ export async function start({ config, root = document.body }) {
     actions: {
       signOut, signedOut: (text = T.refusalText('auth_failed')) => leaveAccount(text), openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory,
       setAccount: (a) => { state.account = a; renderTop(); },
+      setTopup: (on) => { state.topup = on; }, // drawn with the account, which comes right after
       setOfferings: (list) => { takeOfferings(list); renderComposer(); },
       useModel: (id) => { state.pref.offering = id; globalThis.location.hash = 'chat'; openConv(null); },
     },
@@ -66,8 +72,14 @@ export async function start({ config, root = document.body }) {
   });
   globalThis.addEventListener('hashchange', () => { if (!$('#app')?.hidden) showSection(); });
   state.chat = createChat({ gateway: state.gateway, credential, balance: () => state.account?.balance_usd_micro ?? null });
+  // The page's own first screen gives way to the same one; the animation goes on where it was.
+  const began = orbit(root)?.startTime ?? null;
   root.replaceChildren(shell(config));
+  const now = orbit(root);
+  if (now && began !== null) now.startTime = began;
   if (await removeServiceWorkers()) return; // reloading without the worker
+  setInterval(() => { if (!document.hidden) refreshCatalog(); }, CATALOG_EVERY);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshCatalog(); });
   await verifyGateway();
 }
 
@@ -133,6 +145,25 @@ function takeOfferings(list) {
   if (!state.offerings.some((o) => o.id === state.pref.offering)) state.pref.offering = state.offerings[0]?.id ?? null;
 }
 
+/** The catalog; signed in, with the prices of the routes this account may use. */
+const readCatalog = () => state.gateway.op('catalog', {}, credential() ? { credential: credential() } : {});
+
+/** Reads the catalog again (prices follow the route in use) and shows it where it changed. Quiet: a failed read keeps the last one. */
+async function refreshCatalog() {
+  if (state.gw.state !== 'verified' || state.refreshing) return;
+  state.refreshing = true;
+  try {
+    const { session } = state;
+    const { offerings } = await readCatalog();
+    const text = JSON.stringify(offerings.map((o) => ({ ...o, routes: undefined }))); // not the measured speeds
+    if (state.session !== session || text === state.catalogText) return;
+    state.catalogText = text;
+    takeOfferings(offerings);
+    state.view.setCatalog(offerings);
+    renderComposer();
+  } catch { /* the next one */ } finally { state.refreshing = false; }
+}
+
 async function verifyGateway() {
   setGw({ state: 'checking' });
   try {
@@ -143,7 +174,7 @@ async function verifyGateway() {
     return;
   }
   try {
-    const [cat, methods] = await Promise.all([state.gateway.op('catalog', {}), state.gateway.op('login.methods', {}).catch(() => null)]);
+    const [cat, methods] = await Promise.all([readCatalog(), state.gateway.op('login.methods', {}).catch(() => null)]);
     takeOfferings(cat?.offerings || []);
     if (methods?.methods) state.methods = methods.methods;
   } catch { takeOfferings([]); }
@@ -164,6 +195,7 @@ async function afterSignIn(created = false) {
   $('#signin').hidden = true;
   $('#app').hidden = false;
   if (created) notice(T.RECOVERY_NOTICE);
+  refreshCatalog();
   renderTop();
   renderSide();
   openConv(state.convs.reduce((a, c) => (a && a.updatedAt >= c.updatedAt ? a : c), null)?.id ?? null); // the latest, not the first pinned
@@ -328,8 +360,9 @@ function gwChip() {
 }
 
 function setGw(g) {
+  const same = g.state === 'checking' && state.gw.state === 'checking'; // keep the running animation
   state.gw = { state: g.state, code: g.code ?? null, record: g.record ?? state.gw.record };
-  for (const el of document.querySelectorAll('[data-gw]')) el.replaceChildren(gwChip());
+  if (!same) for (const el of document.querySelectorAll('[data-gw]')) el.replaceChildren(gwChip());
   // A new check takes the old failure off the card at once.
   if (g.state === 'failed' || (g.state === 'checking' && document.querySelector('#signin .wc-err'))) renderSignIn();
   renderVerifyBody();
@@ -341,7 +374,8 @@ function renderTop() {
     h('div', { dataset: { gw: '' } }, gwChip()),
     h('div', { class: 'wc-top-right' },
       h('a', { class: 'wc-balance', href: '#billing', title: 'Billing' }, 'Balance ', h('strong', { class: 'tnum', text: a ? fmtMicro(a.balance_usd_micro) : '—' })),
-      a && a.balance_usd_micro === 0 ? h('a', { class: 'btn-gold btn-sm', href: T.betaMailUrl(a.account_id), text: 'Request beta access' }) : null));
+      a && a.balance_usd_micro === 0 && state.topup ? h('a', { class: 'btn-gold btn-sm wc-add', href: '#billing', text: 'Add funds' }) : null,
+      a && a.balance_usd_micro === 0 && !state.topup ? h('a', { class: 'btn-gold btn-sm', href: T.betaMailUrl(a.account_id), text: 'Request beta access' }) : null));
 }
 
 /** The Sign out button: forget the sign-in here at once, then have the gateway end it and say if that is not sure. */
@@ -416,6 +450,7 @@ function renderSignIn(status = null, isError = false) {
     h('div', { dataset: { gw: '' } }, gwChip()),
     left,
     h('p', { class: 'wc-si-lede', text: 'Same account and balance as IDYL Desktop. Your messages are encrypted in this browser to IDYL’s verified gateway.' }),
+    body.length ? signInTerms() : null,
     ...body,
     status ? h('p', { class: isError ? 'wc-err' : 'muted', role: isError ? 'alert' : 'status', text: status }) : null,
     h('p', { class: 'wc-si-label' }, T.WEB_LABEL, ' ', h('button', { type: 'button', class: 'wc-link', onclick: openVerify, text: 'What this page checks' }))));
@@ -639,7 +674,7 @@ function evidenceEl(m) {
   const b = m.evidence.bundle?.body || {};
   const g = m.evidence.gateway || {};
   const rows = [
-    ['Request', b.request_id], ['Answer hash', b.answer_hash], ['Request hash', b.request_hash],
+    [T.GRADE_LABEL, T.GRADE_TEXT[b.proof_grade]], ['Request', b.request_id], ['Answer hash', b.answer_hash], ['Request hash', b.request_hash],
     ['Enclave key', b.enclave_key], ['Provider attestation hash', b.provider_attestation_hash], ['Proof', b.proof],
     ['Checked by the gateway at', Number.isSafeInteger(b.checked_at) ? new Date(b.checked_at).toISOString() : null],
     ['Accepted list version', b.accepted_list_version], ['Gateway release', g.release_hash], ['Gateway boot', g.boot_id],
@@ -648,7 +683,7 @@ function evidenceEl(m) {
   return h('details', { class: 'wc-evidence' },
     h('summary', { text: 'Evidence' }),
     h('p', { class: 'wc-fine', text: 'Signed by the verified gateway’s evidence key for this request and this exact answer; this page checked the signature and both hashes before showing the label.' }),
-    h('dl', {}, rows.map(([k, v]) => [h('dt', { text: k }), h('dd', { class: 'mono', text: String(v) })])),
+    h('dl', {}, rows.map(([k, v]) => [h('dt', { text: k }), h('dd', { class: k === T.GRADE_LABEL ? '' : 'mono', text: String(v) })])),
     h('p', { class: 'wc-fine', text: m.evidence.providerEvidence ? 'The provider’s attestation is kept with this answer in this browser; this browser does not re-check its hardware chain (Desktop does).' : 'The provider’s attestation is identified by its hash above; this browser does not re-check its hardware chain (Desktop does).' }),
     h('button', { type: 'button', class: 'wc-link', onclick: () => download(`idyl-evidence-${b.request_id || 'answer'}.json`, m.evidence), text: 'Save evidence as a file' }));
 }
@@ -678,7 +713,8 @@ function composer() {
       h('label', { class: 'wc-sel', id: 'effort-wrap' }, h('span', { class: 'sr', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { state.pref.effort = ev.target.value || null; } })),
       h('label', { class: 'wc-sel' }, h('span', { class: 'sr', text: 'Spending cap for this conversation' }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value) })),
       h('span', { id: 'spent', class: 'wc-spent tnum' }),
-      h('button', { id: 'send', type: 'submit', class: 'btn-gold btn-sm', text: 'Send' })));
+      h('button', { id: 'send', type: 'submit', class: 'btn-gold btn-sm', text: 'Send' })),
+    h('p', { id: 'dearer', class: 'wc-dearer', role: 'status', hidden: true }));
 }
 
 function renderComposer() {
@@ -690,12 +726,19 @@ function renderComposer() {
     themed ? h('legend', {}, g.title, h('small', { text: g.note })) : null,
     g.items.map((o) => {
       const score = scoreOf(o);
+      const speed = speedText(speedOf(o));
+      const facts = [`${fmtMicro(o.price_in)} in`, `${fmtMicro(o.price_out)} out`, speed].filter(Boolean).join(' · '); // per 1M tokens
       const props = { value: o.id, selected: o.id === state.pref.offering };
-      if (!themed) return h('option', props, modelName(o) + (score === null ? '' : ` (intelligence ${score})`));
-      return h('option', props, h('span', {}, o.model, h('span', { class: 'wc-tier', text: modelName(o).slice(o.model.length) })), scoreBadge(o));
+      if (!themed) return h('option', props, modelName(o) + (score === null ? '' : ` (intelligence ${score})`) + `, ${facts}`);
+      return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { title: `Prices per 1M tokens.${speed ? ` ${SPEED_NOTE}` : ''}`, dataset: { facts } })), scoreBadge(o));
     }))) : [h('option', { value: '', text: 'No models available' })]));
   const off = state.offerings.find((o) => o.id === state.pref.offering);
   const levels = effortsOf(off);
+  const was = dearerThan(state.conv, off);
+  const prices = (p) => [p.price_in, p.price_cached, p.price_out].map(fmtMicro);
+  const dearer = $('#dearer');
+  dearer.hidden = !was;
+  dearer.textContent = was ? T.dearerText(modelName(off), prices(priceNow(off)), prices(was)) : '';
   $('#effort-wrap').hidden = levels.length === 0;
   $('#effort').replaceChildren(h('option', { value: '', text: 'Effort: auto' }), ...levels.map((l) => h('option', { value: l, selected: l === state.pref.effort, text: `Effort: ${l}` })));
   const cap = state.conv?.capMicro ?? state.pref.cap;
@@ -794,6 +837,7 @@ async function send() {
     await keep(conv);
     return leaveAccount(T.refusalText('auth_failed'));
   }
+  if (['price_changed', 'rate_limited'].includes(reply?.error)) await refreshCatalog(); // the price now (another route may take over), with the line that says so
   if (Number.isSafeInteger(reply?.balanceAfter) && state.account) state.account.balance_usd_micro = reply.balanceAfter;
   await save(conv);
   renderThread();

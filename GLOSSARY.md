@@ -44,7 +44,7 @@ specification; the specification itself is not published; this glossary gives th
 | G0 | Client: valid Intel quote within the TCB policy, event log replays to RTMR3, release identity is an entry of the signed release list, report_data binds the gateway's keys, record fresh, hybrid PQ TLS with the pinned SPKI |
 | G1 | Account active and API key not revoked |
 | G2 | Available quota plus balance covers the request's maximum cost |
-| G3 | The chosen route is up, its provider is not blocked for the account, its grade meets the offering's; relay only when no e2e route is up and the user allows relay |
+| G3 | The chosen route is up, its provider is not blocked for the account, its grade meets the offering's; relay only when the user allows relay |
 | G4 | The provider enclave key the request is encrypted to was verified by the gateway (fresh nonce, GPU, CPU TCB, key binding, measurement in the AcceptedList, hybrid PQ TLS), result at most 1 h old |
 | G5 | Plaintext only in gateway enclave memory: never in logs, disk, metrics or errors |
 | G6 | Agent request: the task's spent + held + max cost stays within its budget cap, checked atomically with G2 |
@@ -54,8 +54,8 @@ specification; the specification itself is not published; this glossary gives th
 
 | ID | meaning |
 | --- | --- |
-| R-C1 | IDYL sells offerings (a model and a tier), each with a fixed price that covers its dearest route |
-| R-C2 | Routing inside an offering: prefer e2e, then availability, then lowest cost; never outside the offering |
+| R-C1 | IDYL sells offerings (a model and a tier), each with one price at a time: that of the route in use, fixed for a request when it is admitted |
+| R-C2 | Routing inside an offering: the cheapest route that is up, then e2e, then availability; never outside the offering |
 | R-C3 | A route counts as Fast only while its 7-day p50 output speed beats the standard routes of the model; otherwise Fast is shown unavailable |
 | R-C4 | No tier switch: an offering with no route up is refused at no charge; the user decides what to do |
 
@@ -121,7 +121,7 @@ specification; the specification itself is not published; this glossary gives th
 | --- | --- |
 | R-B0 | No loss: whatever a provider bills for a request, the user pays at the offering's price, on every outcome |
 | R-B1 | Reserve before forwarding: own input count times a margin plus max_tokens; max_tokens is always sent upstream |
-| R-B2 | Settle at price times usage read in the enclave; missing or implausible usage → own count, capped by the reservation |
+| R-B2 | Settle at price times usage read in the enclave, cached input at its own price; missing or implausible usage → own count, capped by the reservation |
 | R-B3 | Cut-off (client disconnect, 10 min total, no first token in 60 s): abort upstream at once, then settle what was billed |
 | R-B4 | Restart: held reservations are charged in full on boot, then refunded by the first rule that applies: (a) never forwarded, (b) provider record, (c) journal bound, (d) none |
 | R-B6 | Daily reconciliation per provider key: our charges against the provider's billed usage; a gap alerts |

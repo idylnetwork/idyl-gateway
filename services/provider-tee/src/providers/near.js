@@ -235,6 +235,7 @@ export function createModule({
     return { proof: PROOF.VALID, signer: handle.key };
   }
 
+  // Not used by any route of the release. Before it is: send `cacheSalt` (cache-salt.js), as the other two do; now it is dropped.
   function chat(handle, req, signal, { key, onResponse }) {
     return (async function* () {
       const plain = nearUpstreamBody(req, handle.upstream); // refuses unsupported fields before anything is sent

@@ -60,6 +60,8 @@ export const REPLAY_CACHE_MAX = 100_000;
 export const REPLAY_CACHE_MAX_BYTES = 256 * 1024 * 1024;
 /** v0.2 evidence.get parts per account per minute (16 parts per answer at most; a client re-checks each answer once). */
 export const EVIDENCE_GETS_PER_MINUTE = 120;
+/** R-P7: top-up ops (protocol v0.12) of one account per minute; some of them call the payment service. */
+export const TOPUP_OPS_PER_MINUTE = 30;
 /** v0.11 account reads (usage, credits, sessions, limits) per account per minute. [to set] */
 export const ACCOUNT_READS_PER_MINUTE = 60;
 /** Shared provider evidence (one copy per enclave check) for replays: its own byte budget. */

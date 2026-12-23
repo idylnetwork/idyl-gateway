@@ -9,14 +9,22 @@
 // Loading = the promise is still pending. `message` is plain English, ready to show.
 // Money is integer USD micro-units (1_000_000 = $1), times are ms since 1970, both as the gateway gives them.
 import { refusalText, betaMailUrl } from './text.js';
-import { modelName } from './model-info.js';
+import { modelName, speedOf } from './model-info.js';
 
 const DAY = 24 * 3600 * 1000;
 export const SUMMARY_DAYS = 7;
 export const USAGE_PAGE = 25;
-const NO_ANSWER = new Set(['draining', 'bad_envelope', 'bad_frame', 'cut', 'reverify', 'envelope_expired', 'internal', 'anchor_unavailable']);
+/** The networks' state is asked for again after this long. */
+const TOPUP_TTL = 30_000;
+const NO_ANSWER = new Set(['topup_unavailable', 'draining', 'bad_envelope', 'bad_frame', 'cut', 'reverify', 'envelope_expired', 'internal', 'anchor_unavailable']);
 
 export const SIGN_OUT_WAIT = 10_000;
+
+/** The catalog's offerings as the Models page shows them (listModels). */
+export const modelsOf = (offerings) => offerings.map((o) => ({
+  id: o.id, model: o.model, tier: o.tier, price_in_micro: o.price_in, price_cached_micro: o.price_cached ?? null, tps: speedOf(o), price_out_micro: o.price_out, context_window: o.context_window ?? null,
+  efforts: o.reasoning_efforts ?? [], default_max_tokens: o.default_max_tokens, available: o.available,
+}));
 /** The gateway takes one history read per account at a time: waits before asking again (another tab may be reading). */
 const USAGE_RETRY_MS = [250, 500, 1000, 2000, 4000];
 /** One read that gets no answer gives up after this long, so it never holds the reads after it. */
@@ -40,15 +48,34 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
 
   let models = null; // offering id → model name, for the history rows
   async function catalog() {
-    const { offerings } = await gateway.op('catalog', {});
+    const cred = credential(); // the prices of the routes this account may use
+    const { offerings } = await gateway.op('catalog', {}, cred ? { credential: cred } : {});
     models = new Map(offerings.map((o) => [o.id, modelName(o)]));
     return offerings;
   }
 
   const account = async () => {
     const a = await op('account');
-    return { account_id: a.account_id, balance_micro: a.balance_usd_micro, sign_in_methods: a.login_methods, request_balance_url: betaMailUrl(a.account_id) };
+    return { account_id: a.account_id, balance_micro: a.balance_usd_micro, owed_micro: a.owed_usd_micro ?? 0, sign_in_methods: a.login_methods, request_balance_url: betaMailUrl(a.account_id) };
   };
+
+  /**
+   * Crypto top-ups: { enabled, up, networks } as the gateway says now. A gateway that has none, or is older than this
+   * page, gives enabled false: the page then shows its "Request balance" flow. Never throws but when signed out.
+   */
+  let topup = null;
+  async function topupState() {
+    if (topup?.value.up && now() - topup.at < TOPUP_TTL) return topup.value; // away: asked again each time, so "Try again" does
+    try {
+      topup = { at: now(), value: await op('topup.networks') };
+      return topup.value;
+    } catch (e) {
+      if (e?.code === 'auth_failed') throw e;
+      if (e?.code === 'unknown_op') return { enabled: false, up: false, networks: [] };
+      // no answer: what was known stays on screen as unavailable; nothing known: as if off
+      return { enabled: topup?.value.enabled ?? false, up: false, networks: [] };
+    }
+  }
 
   /** fn's answer, or an error after usageWait; the request itself is stopped too. */
   const answered = async (fn) => {
@@ -93,7 +120,7 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     }
     return {
       requests: rows.map((e) => ({
-        id: e.request_id, at: e.finished_at, model: models?.get(e.offering) ?? e.offering ?? 'Unknown model', tokens_in: e.tokens_in, tokens_out: e.tokens_out,
+        id: e.request_id, at: e.finished_at, model: models?.get(e.offering) ?? e.offering ?? 'Unknown model', tokens_in: e.tokens_in, tokens_cached: e.tokens_cached ?? 0, tokens_out: e.tokens_out,
         charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending,
       })),
       cursor: next,
@@ -101,50 +128,51 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
   }
 
   return Object.freeze({
-    /** { account_id, balance_micro, sign_in_methods: ['wallet'|'email'|'google'|'passkey'], request_balance_url } */
+    /** { account_id, balance_micro, owed_micro (below zero by this much: a deposit was taken back), sign_in_methods: ['wallet'|'email'|'google'|'passkey'], request_balance_url } */
     getAccount: run(async () => ok(await account())),
 
     /**
-     * Home: { account, recent: [request] (at most 5), older (more may exist before what was read), summary: { days, requests, charge_micro, complete } }.
+     * Home: { account, topup (balance can be added with crypto now), recent: [request] (at most 5), older (more may exist before what was read), summary: { days, requests, charge_micro, complete } }.
      * complete false: more requests in these days than were read, so show the figures as "at least".
      */
     getHome: run(async () => {
-      const [a, u] = await Promise.all([account(), usage({ limit: 100 })]);
+      const [a, u, t] = await Promise.all([account(), usage({ limit: 100 }), topupState()]);
       const since = now() - SUMMARY_DAYS * DAY;
       const rows = u.requests.filter((r) => r.at >= since);
       return ok({
-        account: a, recent: u.requests.slice(0, 5), older: u.cursor !== null,
+        account: a, topup: t.enabled && t.up, recent: u.requests.slice(0, 5), older: u.cursor !== null,
         summary: { days: SUMMARY_DAYS, requests: rows.length, charge_micro: rows.reduce((n, r) => n + r.charge_micro, 0), complete: !u.cursor || u.cursor.finished_at <= since },
       });
     }),
 
     /**
-     * { models: [{ id, model, tier, price_in_micro, price_out_micro (per 1M tokens), context_window|null,
+     * { models: [{ id, model, tier, price_in_micro, price_cached_micro (null when the model has
+     *   none of its own), price_out_micro (per 1M tokens), tps|null (measured tokens per second), context_window|null,
      *   efforts: [level], default_max_tokens, available }], offerings } (offerings: the catalog as the chat uses it)
      */
     listModels: run(async () => {
       const offerings = await catalog();
-      return ok({
-        models: offerings.map((o) => ({
-          id: o.id, model: o.model, tier: o.tier, price_in_micro: o.price_in, price_out_micro: o.price_out, context_window: o.context_window ?? null,
-          efforts: o.reasoning_efforts ?? [], default_max_tokens: o.default_max_tokens, available: o.available,
-        })),
-        offerings,
-      }, offerings);
+      return ok({ models: modelsOf(offerings), offerings }, offerings);
     }),
 
     /**
-     * { requests: [{ id, at, model, tokens_in, tokens_out, charge_micro, outcome: 'settled'|'unverified'|'refused'|
+     * { requests: [{ id, at, model, tokens_in, tokens_cached (of tokens_in), tokens_out, charge_micro, outcome: 'settled'|'unverified'|'refused'|
      *   'restart', refund_pending }], cursor }: pass cursor back for older ones, null = no more.
      * 'empty' with a cursor: nothing in the days read so far, older ones may exist.
      */
     getUsage: run(async (o) => { const u = await usage(o); return ok(u, u.requests); }),
 
-    /** { account, credits: [{ amount_micro, at }], more } */
+    /** { account, credits: [{ amount_micro, at, taken_back_micro }], more, topup: { enabled, up, networks } } */
     getBilling: run(async () => {
-      const [a, c] = await Promise.all([account(), op('credits.list')]);
-      return ok({ account: a, credits: c.credits.map((x) => ({ amount_micro: x.amount, at: x.at })), more: c.more });
+      const [a, c, t] = await Promise.all([account(), op('credits.list'), topupState()]);
+      return ok({ account: a, credits: c.credits.map((x) => ({ amount_micro: x.amount, at: x.at, taken_back_micro: x.taken_back ?? 0 })), more: c.more, topup: t });
     }),
+    /** { network, family, address, credit_tiers }: this account's own address, checked by the gateway. */
+    getTopupAddress: run(async (network) => ok(await op('topup.address', { network }))),
+    /** { deposits: [topup.deposits row], next }, newest first; 'empty' when there is none. */
+    getDeposits: run(async ({ cursor = null } = {}) => { const d = await op('topup.deposits', cursor ? { cursor } : {}); return ok(d, d.deposits); }),
+    /** { blockhash, last_valid_block_height } for a wallet transfer; refused when the gateway has none to give. */
+    getTransferParams: run(async (network) => ok(await op('topup.transfer', { network }))),
 
     /**
      * What the gateway enforces for this account: { requests_per_minute, concurrent_requests, account_ops_per_minute,

@@ -18,6 +18,11 @@ export const D_ALERTS = Object.freeze([
   'route_probe_ok', 'recheck_kept_cached', 'tcb_grace_in_use', 'provider_state_write_failed',
   'usage_record_ambiguous', 'usage_record_fetch_failed', 'usage_record_too_many_rows', 'measurement_admitted_by_rule',
 ]);
+/** Crypto top-ups (topup/topup.js, main.js); health.js says which of them page. */
+export const TOPUP_ALERTS = Object.freeze([
+  'topup_held', 'topup_holds_full', 'topup_duplicate', 'topup_unknown_token', 'topup_taken_back', 'topup_correction_unmatched', 'topup_dismissals_dropped', 'topup_clock', 'topup_queue_long', 'topup_small_credits_full', 'topup_address_half', 'topup_paused', 'topup_resumed', 'topup_bad_answer', 'topup_service_down', 'topup_poll_failed', 'topup_events_gap', 'topup_events_changed', 'topup_ledger_unknown',
+  'topup_address_refused', 'topup_address_cap', 'topup_pool_empty', 'topup_assignments_paused', 'topup_state_lost', 'topup_state_write_failed', 'topup_state_refused', 'topup_key_missing',
+]);
 /** provider-tee's content-free log events (createProviders `log`); their fields pass only through the enums below. */
 export const D_LOG_EVENTS = Object.freeze([
   'accepted_list_loaded', 'key_refused_shared_with_failed_machine', 'review_for_unconfigured_route', 'route_entries_dropped',
@@ -55,9 +60,9 @@ const COUNTERS = Object.freeze({
     // provider-tee (onAlert): quarantines and review states (G4, R-K1)
     'machine_quarantined', 'route_quarantined', 'route_review_missing_rate', 'accepted_list_refused',
     'accepted_list_conflict', 'key_banned', 'key_pool_exhausted', 'reconcile_loss', 'replay_store_failed', 'billing_public_ids_missing', 'accepted_archive_failed', 'maintenance_mode', 'vm_boot_id_missing', 'result_shape_refused',
-    // Gateway: R-C1 offering left out (price below its dearest route), R-G6 answer from a machine in its TCB grace, E5
+    // Gateway: R-C1 route not used (sold below its cost) or cached price dropped, R-G6 answer from a machine in its TCB grace, E5
     // route down after first-token timeouts
-    'offering_price_below_cost', 'tcb_grace', 'own_refusal_store_failed',
+    'offering_price_below_cost', 'cached_price_below_cost', 'tcb_grace', 'own_refusal_store_failed',
     // R-G3.6: the anchor did not take a release list the gateway accepted (anchor-wiring.js; offered again later)
     'anchor_release_list_offer_failed', 'release_list_checker_refused',
     'mail_send_failed', // email sign-in: the mail service did not take a code (mailer.js); a warning
@@ -69,7 +74,9 @@ const COUNTERS = Object.freeze({
     'web_chat_off', // web.js: the image's web chat files were refused at boot (main.js webOf); the API serves without it
     // provider-tee, stack outage drill: were counted as dropped_field
     ...D_ALERTS,
+    ...TOPUP_ALERTS,
   ]),
+  fast_changes: new Set(['qualified', 'withdrawn']), // R-C3
   gateway_probe_failed: new Set(['rejected', 'rate_limited', 'error', 'check_failed']), // E5 gateway probe, no verdict
   dropped_field: null,
 });

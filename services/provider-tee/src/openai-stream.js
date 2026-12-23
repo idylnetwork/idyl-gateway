@@ -44,13 +44,19 @@ export function statusCode(status) {
   return 'error';
 }
 
-/** Usage from an OpenAI usage object → the ledger's shape, or null when absent or malformed. */
+/**
+ * Usage from an OpenAI usage object → the ledger's shape, or null when absent or malformed. cached_input_tokens: the
+ * part of input_tokens the provider read from its prompt cache (prompt_tokens_details.cached_tokens, the shape every
+ * provider here uses), only when it is a whole number from 1 to input_tokens. Anything else counts as none, so a bad
+ * detail never costs the usage itself and never lowers a charge.
+ */
 export function usageOf(u) {
   if (!u || typeof u !== 'object') return null;
   const i = u.prompt_tokens;
   const o = u.completion_tokens;
   if (!Number.isSafeInteger(i) || i < 0 || !Number.isSafeInteger(o) || o < 0) return null;
-  return { input_tokens: i, output_tokens: o };
+  const c = u.prompt_tokens_details?.cached_tokens;
+  return { input_tokens: i, output_tokens: o, ...(Number.isSafeInteger(c) && c > 0 && c <= i ? { cached_input_tokens: c } : {}) };
 }
 
 /**

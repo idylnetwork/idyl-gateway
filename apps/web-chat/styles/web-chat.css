@@ -3,12 +3,15 @@ html, body { height: 100%; }
 [hidden] { display: none !important; }
 body { overflow: hidden; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.wc-boot, .wc-fatal { margin: 20vh auto; text-align: center; color: var(--mute); }
+@media (scripting: none) { .wc-boot { display: none; } }
+.wc-fatal { margin: 20vh auto; text-align: center; color: var(--mute); }
 .wc { height: 100dvh; display: flex; flex-direction: column; }
 .wc-sim { flex: none; padding: 6px 16px; background: rgba(142,156,255,.12); border-bottom: 1px solid rgba(142,156,255,.35); color: var(--dusk); font: 500 12px/1.4 var(--font-mono); text-align: center; }
 .wc-link { background: none; border: 0; padding: 0; color: var(--gold); font: inherit; cursor: pointer; text-decoration: none; text-underline-offset: 2px; }
 .wc-err { color: var(--ember); font-size: 14px; margin: 8px 0 0; }
 .wc-fine { font-size: 12.5px; color: var(--mute); line-height: 1.55; }
+.wc-terms { font-size: 14px; color: var(--bone-2); line-height: 1.55; margin: 0; }
+.wc-terms a { color: var(--bone); text-decoration: underline; text-underline-offset: 3px; }
 
 /* Sign-in */
 .wc-signin { flex: 1; overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 32px 16px;
@@ -252,6 +255,7 @@ body { overflow: hidden; }
   display: flex; flex-direction: column; gap: 10px; transition: border-color .2s;
 }
 .wc-composer:focus-within { border-color: #768193; }
+.wc-dearer { margin: 0; padding: 0 5px; color: #e1ccac; font-size: 13px; }
 .wc-composer textarea { padding: 0 5px; resize: none; border: 0; outline: 0; background: none; color: var(--bone); font: 16px/1.55 var(--font-ui); min-height: 36px; max-height: 22dvh; field-sizing: content; }
 .wc-composer textarea::placeholder { color: var(--mute); }
 .wc-controls { display: flex; align-items: center; gap: 6px; }
@@ -302,16 +306,17 @@ body { overflow: hidden; }
   #model legend small { font: 400 11.5px/1.45 var(--font-ui); color: var(--mute); white-space: normal; }
   :is(#model, #effort) option:checked { color: var(--gold-2); }
   :is(#model, #effort) option::checkmark { order: 1; margin-left: auto; color: var(--gold); }
+  #model .wc-opt { display: grid; gap: 1px; min-width: 0; }
+  #model .wc-opt small { font: 400 11.5px/1.4 var(--font-ui); color: var(--mute); font-variant-numeric: tabular-nums; }
+  #model .wc-opt small::after { content: attr(data-facts); } /* not text: the closed list shows the name alone */
   #model option .wc-score { margin-left: auto; }
   #model option::checkmark { margin-left: 0; width: 14px; }
   @media (max-width: 760px) { #model::picker(select) { margin-inline: 10px; } }
   :is(#model, #effort) option:is(:hover, :focus-visible) { background: var(--line); outline-offset: -2px; }
 }
-.wc-score { display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 4px; min-width: 47px; height: 22px; padding: 0 8px 0 6px; border-radius: 11px; background: #6db7ff1f; color: #8ec8ff; font: 600 12px/1 var(--font-ui); font-variant-numeric: tabular-nums; cursor: default; }
+.wc-score { display: inline-flex; flex: none; align-items: center; gap: 4px; min-width: 32px; color: #6fb1ea; font: 500 11.5px/1 var(--font-ui); font-variant-numeric: tabular-nums; cursor: default; }
 .wc-score::after { content: attr(data-n); }
-.wc-score svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.wc-score:hover { background: #6db7ff33; }
-.wc-tier { color: var(--gold-2); }
+.wc-score svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .wc-tip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: min(280px, calc(100vw - 16px)); padding: 8px 11px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--ink-800); color: var(--bone); font: 450 12.5px/1.45 var(--font-ui); box-shadow: var(--shadow-lift); pointer-events: none; z-index: 50; }
 .wc-sel:has(#cap) { flex: none; order: -2; }
 #cap { padding-left: 28px; }

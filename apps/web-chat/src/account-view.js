@@ -1,9 +1,12 @@
 // The account console's screens: markup only. Data and refusals come from account-api.js, looks from
 // styles/account.css (classes ac-*). Each screen: "Loading…", then its content, or the message with "Try again".
 import { h, fmtMicro, scoreBadge } from './dom.js';
+import { createTopupView } from './topup-view.js';
+import { withdrawLink } from './legal.js';
 import { CAP_CHOICES, DEFAULT_CAP, NO_LIMIT } from './chat.js';
+import { modelsOf } from './account-api.js';
 import * as T from './text.js';
-import { INDEX_NAME, contextText, groupModels, modelName } from './model-info.js';
+import { INDEX_NAME, SPEED_NOTE, contextText, groupModels, modelName, speedText } from './model-info.js';
 
 export const SECTIONS = Object.freeze([
   { id: 'home', name: 'Home' }, { id: 'chat', name: 'Chat' }, { id: 'models', name: 'Models', detail: { id: 'keys', name: 'API keys' } },
@@ -74,6 +77,7 @@ function graphic(viewBox, label) {
 function horizon() {
   const { svg, node } = graphic('0 0 400 200');
   svg.setAttribute('class', 'ac-horizon');
+  svg.setAttribute('preserveAspectRatio', 'xMaxYMid meet'); // to the card's edge, however wide it is
   svg.append(node('circle', { cx: 282, cy: 61, r: 15, fill: 'currentColor' }));
   for (let i = 0; i < 36; i++) {
     const y = 3 * i;
@@ -117,7 +121,7 @@ function effortRange(levels) {
   return h('span', { dataset: { tip: names.join(', ') }, text: names.length === 1 ? names[0] : names[0] + (names.length === 2 ? ' or ' : ' to ') + names.at(-1) });
 }
 
-function catalogView(models, useModel) {
+function catalogView(models, useModel, onCatalog) {
   const search = h('input', { type: 'search', placeholder: 'Search models', 'aria-label': 'Search models' });
   const available = h('input', { type: 'checkbox' });
   const results = h('div', { class: 'ac-groups' });
@@ -127,9 +131,10 @@ function catalogView(models, useModel) {
       [m.model, m.id, m.tier].some((value) => value?.toLowerCase().includes(q)));
     results.replaceChildren(...(list.length ? groupModels(list).map((g) => h('section', { class: 'ac-results', dataset: { group: g.key } },
       h('div', { class: 'ac-group' }, h('h2', { text: g.title }), note(g.note)),
-      table(g.title + ' models', ['Model', 'Input', 'Cached', 'Output', 'Context', 'Reasoning effort', 'Status', 'Use'], g.items.map((m) => [
-        h('span', { class: 'ac-model' }, h('span', {}, m.model, h('span', { class: 'wc-tier', text: modelName(m).slice(m.model.length) })), scoreBadge(m), apiId(m.id)),
-        fmtMicro(m.price_in_micro), fmtMicro(m.price_in_micro), fmtMicro(m.price_out_micro), // cached input is charged as input
+      table(g.title + ' models', ['Model', 'Input', 'Cached', 'Output', 'Speed', 'Context', 'Reasoning effort', 'Status', 'Use'], g.items.map((m) => [
+        h('span', { class: 'ac-model' }, h('span', { text: modelName(m) }), scoreBadge(m), apiId(m.id)),
+        fmtMicro(m.price_in_micro), m.price_cached_micro === null ? h('span', { dataset: { tip: 'No cached price: all input costs the input price' }, text: '—' }) : fmtMicro(m.price_cached_micro), fmtMicro(m.price_out_micro),
+        m.tps ? h('span', { dataset: { tip: SPEED_NOTE }, text: speedText(m.tps) }) : '—',
         m.context_window ? h('span', { dataset: { tip: num(m.context_window) + ' tokens, input and output together' }, text: contextText(m.context_window) }) : '—',
         effortRange(m.efforts),
         h('span', { class: m.available ? 'ac-ok' : 'muted', text: m.available ? 'Available' : 'Unavailable' }),
@@ -139,8 +144,9 @@ function catalogView(models, useModel) {
   search.addEventListener('input', refresh);
   available.addEventListener('change', refresh);
   refresh();
+  onCatalog((list) => { models = list; refresh(); }); // new prices, the filters kept
   return [
-    note('Prices are per 1 million tokens. Cached input is charged at the input price. The number beside a model is its intelligence score (' + INDEX_NAME + '): higher is better. The line under a name is the model ID for the API; a click copies it.'),
+    note('Prices are per 1 million tokens. Cached is input that repeats the start of a recent request, such as the earlier part of a long chat. A price can change when a provider goes down, is too busy or comes back; a message already sent keeps its price. The number beside a model is its intelligence score (' + INDEX_NAME + '): higher is better. The line under a name is the model ID for the API; a click copies it.'),
     h('div', { class: 'ac-filters' }, search, h('label', {}, available, 'Available only')),
     results,
   ];
@@ -148,7 +154,7 @@ function catalogView(models, useModel) {
 
 /**
  * createAccountView({ api, actions, gatewayState }) → { show(section, box), leave() }
- *   actions: signOut (the button), signedOut(text) (the sign-in is over already), openVerify, setAccount(account op result), setOfferings(list), useModel(id), keepHistory(),
+ *   actions: signOut (the button), signedOut(text) (the sign-in is over already), openVerify, setAccount(account op result), setTopup(funds can be added with crypto now), setOfferings(list), useModel(id), keepHistory(),
  *            setKeepHistory(on, checkbox), deleteAllConversations
  */
 export function createAccountView({ api, actions, gatewayState }) {
@@ -194,14 +200,21 @@ export function createAccountView({ api, actions, gatewayState }) {
   }
 
   const usageTable = (rows) => table('Requests and charges', ['When', 'Model', 'Tokens in / out', 'Result', 'Charged'], rows.map((r) => [
-    when(r.at), r.model, `${num(r.tokens_in)} / ${num(r.tokens_out)}`,
+    when(r.at), r.model, h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
     h('span', { class: r.outcome === 'settled' ? 'ac-ok' : 'ac-warn', text: OUTCOME[r.outcome] ?? r.outcome }), `${fmtMicro(r.charge_micro)}${r.refund_pending ? ' (may be reduced)' : ''}`,
   ]));
-  const balanceCard = (a) => h('section', { class: 'ac-card ac-balance' }, horizon(),
+  /** `add`: how balance is added: null = by email request (no crypto top-ups here), 'link' = to Billing, 'here' = in the card below. */
+  const balanceCard = (a, add = null) => h('section', { class: 'ac-card ac-balance' }, horizon(),
     h('h2', { text: 'Available balance' }),
-    h('p', { class: 'ac-big tnum', text: fmtMicro(a.balance_micro) }),
-    h('a', { class: 'btn-gold btn-sm', href: a.request_balance_url, text: 'Request balance ↗' }),
-    note('Beta credit is available by email request.'));
+    h('p', { class: 'ac-big tnum', text: a.owed_micro ? `−${fmtMicro(a.owed_micro)}` : fmtMicro(a.balance_micro) }),
+    a.owed_micro ? h('p', { class: 'tu-note', role: 'status', text: `A payment that had been credited early did not arrive after all and was taken back. Paid requests work again once you add more than ${fmtMicro(a.owed_micro)}.` }) : null,
+    add === 'link' ? h('a', { class: 'btn-gold btn-sm', href: '#billing', text: 'Add funds →' })
+      : add === 'here' ? null
+        : [h('a', { class: 'btn-gold btn-sm', href: a.request_balance_url, text: 'Request balance ↗' }), note('Beta credit is available by email request.')]);
+  const addedCard = (credits, more, folded) => (folded
+    ? (...body) => h('details', { class: 'ac-card tu-folded' }, h('summary', { text: 'Everything added to your balance' }), note('The payments above and any beta credit, in dollars.'), ...body)
+    : (...body) => card('Balance added', ...body))(credits.length ? table('Balance added', ['When', 'Amount'], credits.map((c) => [when(c.at), fmtMicro(c.amount_micro) + (!c.taken_back_micro ? '' : c.taken_back_micro >= c.amount_micro ? ' (taken back)' : ` (${fmtMicro(c.taken_back_micro)} taken back)`)])) : note('Nothing added yet.'),
+    more ? note('Only the newest are shown.') : null);
 
   /** Billing's history: its own loading, empty, error and "Show older". */
   function usageList(firstPage) {
@@ -241,14 +254,16 @@ export function createAccountView({ api, actions, gatewayState }) {
     return [btn, out];
   }
 
+  let showCatalog = () => {}; // the open Models page's own update
   const screens = {
     home: {
       load: () => api.getHome(),
-      render: ({ account: a, recent, older, summary: s }) => {
+      render: ({ account: a, topup, recent, older, summary: s }) => {
+        actions.setTopup(topup);
         setAccount(a);
         const least = s.complete ? '' : 'at least ';
         return [
-          h('div', { class: 'ac-overview' }, balanceCard(a),
+          h('div', { class: 'ac-overview' }, balanceCard(a, topup ? 'link' : null),
             card(h('span', { class: 'ac-heading' }, 'Last ' + s.days + ' days', h('a', { href: '#billing/activity', text: 'Activity →' })),
               facts([['Requests', least + num(s.requests)], ['Charged', least + fmtMicro(s.charge_micro)]]))),
           card(h('span', { class: 'ac-heading' }, 'Recent requests', h('a', { href: '#billing/activity', text: 'View all →' })),
@@ -266,7 +281,7 @@ export function createAccountView({ api, actions, gatewayState }) {
       load: () => api.listModels(),
       render: ({ models, offerings }) => {
         actions.setOfferings(offerings);
-        return models.length ? catalogView(models, actions.useModel) : [note('No models are offered right now.')];
+        return models.length ? catalogView(models, actions.useModel, (fn) => { showCatalog = fn; }) : [note('No models are offered right now.')];
       },
     },
     activity: {
@@ -299,14 +314,33 @@ export function createAccountView({ api, actions, gatewayState }) {
     },
     billing: {
       load: () => api.getBilling(),
-      render: ({ account: a, credits, more }) => {
+      render: ({ account: a, credits, more, topup }, again) => {
+        actions.setTopup(topup.enabled && topup.up);
         setAccount(a);
+        const mine = turn;
+        const add = topup.enabled && topup.up ? 'here' : null;
+        let balance = balanceCard(a, add);
+        let added = addedCard(credits, more, add === 'here');
+        const crypto = createTopupView({
+          api, account: a.account_id, table, again, alive: () => mine === turn, signedOut: () => actions.signedOut(),
+          onCredited: async () => {
+            const r = await api.getBilling();
+            if (mine !== turn || !r.data) return;
+            setAccount(r.data.account);
+            const fresh = [balanceCard(r.data.account, add), addedCard(r.data.credits, r.data.more, add === 'here')];
+            fresh[1].open = added.open;
+            balance.replaceWith(fresh[0]);
+            added.replaceWith(fresh[1]);
+            [balance, added] = fresh;
+          },
+        });
         return [
-          balanceCard(a),
-          card('Balance added', credits.length ? table('Balance added', ['When', 'Amount'], credits.map((c) => [when(c.at), fmtMicro(c.amount_micro)])) : note('Nothing added yet.'),
-            more ? note('Only the newest are shown.') : null),
+          balance,
+          ...crypto.cards(topup),
+          added,
           card('Charges', note('Each row shows a request and its cost. IDYL keeps no prompt or answer.'), usageList()),
-        ];
+          withdrawLink(),
+        ].filter(Boolean);
       },
     },
     settings: {
@@ -329,5 +363,5 @@ export function createAccountView({ api, actions, gatewayState }) {
     },
   };
 
-  return { show, leave };
+  return { show, leave, setCatalog: (offerings) => showCatalog(modelsOf(offerings)) };
 }

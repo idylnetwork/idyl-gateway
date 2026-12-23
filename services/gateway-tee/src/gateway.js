@@ -12,7 +12,7 @@
 
 import { ERR, P, openEnvelope, plainError, signEvidence, settlementFields } from './protocol.js';
 import { RequestFsm, S } from './state.js';
-import { pickRoute, publicCatalog, usesNativeTools } from './routing.js';
+import { pickRoute, publicCatalog, usesNativeTools, shownPrice, priceOf, dearer, rateLimitedOnly } from './routing.js';
 import { createCounters, createLogger } from './observe.js';
 import {
   REPLAY_WINDOW_MS,
@@ -35,6 +35,7 @@ import {
   PROVIDER_EVIDENCE_MAX_B64,
   EVIDENCE_GETS_PER_MINUTE,
   ACCOUNT_READS_PER_MINUTE,
+  TOPUP_OPS_PER_MINUTE,
   LOGIN_SEEN_MAX,
   OWN_REFUSALS_MAX,
   OWN_REFUSALS_PER_ACCOUNT,
@@ -44,7 +45,9 @@ import { SESSION_TTL_MS } from '../../ledger/src/constants.js';
 import { RateLimiter } from './ratelimit.js';
 import { createHash } from 'node:crypto';
 import { createGatewayProbe } from './gateway-probe.js';
+import { createRouteChoice } from './route-choice.js';
 import { createRouteSpeed, sampleTokens } from './route-speed.js';
+import { createFastCheck } from './fast.js';
 
 const PROOFS = new Set(['valid', 'invalid', 'missing', 'channel_only']); // values a complete answer may carry (R-K1)
 const sha256hex = (b) => createHash('sha256').update(b).digest('hex');
@@ -85,6 +88,8 @@ const PRE_LEDGER = Object.freeze({
   draining: ERR.ANCHOR, // the ledger drains with the gateway; "retry later" (the plain 503 is sent before this)
   rate_limited: ERR.RATE_LIMITED,
   cap_below_used: ERR.CAP_BELOW_USED, // task.update below what is spent and held
+  topup_address_limit: ERR.TOPUP_ADDRESS_LIMIT, // no new deposit address today for this account or network
+  topup_unavailable: ERR.TOPUP_UNAVAILABLE, // crypto top-ups off, or the payment service cannot be used now
   task_closed: ERR.TASK_CLOSED, // 2026-12-15: pre-admission like an unknown task (no reservation, no record)
 });
 
@@ -93,10 +98,11 @@ const NOTHING_BILLED = Object.freeze({ input_tokens: 0, output_tokens: 0 });
 /**
  * U1 (threat model): a provider's usage is used only when both counts are safe non-negative
  * integers; anything else is treated as absent (our own count then applies, R-B2), so the ledger never refuses the end
- * and the reservation always reaches a settlement (R-B7, section 4). Only the two counts pass on.
+ * and the reservation always reaches a settlement (R-B7, section 4). Only the two counts pass on, and the cached part
+ * of the input when it is one (1 to input_tokens); a bad cached count is dropped, not the usage.
  */
 const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
-export const safeUsage = (u) => (u && typeof u === 'object' && isCount(u.input_tokens) && isCount(u.output_tokens) ? { input_tokens: u.input_tokens, output_tokens: u.output_tokens } : null);
+export const safeUsage = (u) => (u && typeof u === 'object' && isCount(u.input_tokens) && isCount(u.output_tokens) ? { input_tokens: u.input_tokens, output_tokens: u.output_tokens, ...(isCount(u.cached_input_tokens) && u.cached_input_tokens > 0 && u.cached_input_tokens <= u.input_tokens ? { cached_input_tokens: u.cached_input_tokens } : {}) } : null);
 /** LedgerError codes after admission (refused at reserve: error + settlement, charge 0). */
 const POST_LEDGER = Object.freeze({ no_funds: ERR.NO_FUNDS, cap_reached: ERR.AGENT_CAP });
 /** A recorded refusal's reason (the ledger's lookup) → the error code its replay shows: the ledger's codes mapped, the gateway's own as given. */
@@ -140,8 +146,9 @@ function bounded(promiseFn, ms, signal) {
  * @param {object} [o.replayStore] replay-store.js on the encrypted volume: recorded outcomes of chats (R-G8, R-B7)
  * @param {object} [o.ownStore]  a second replay-store.js (own dir and budget): the gateway's own refusals, so a
  *                               refusal flood never evicts chat records
+ * @param {object} [o.topup]     topup/topup.js: crypto top-ups (protocol v0.12); none → topup.networks says enabled false
  */
-export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null }) {
+export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, routePreference = 'grade_first', releasedSpeeds = new Map() }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
     total: TOTAL_TIMEOUT_MS,
@@ -223,11 +230,15 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
   })();
   const gwProbe = createGatewayProbe({ providers, counters, now, firstTokenMs: t.firstToken, providerCallMs: t.providerCall, abortReadMs: t.abortRead });
+  // R-C2: the preference of the measured config, and which routes are settled after an outage (route-choice.js)
+  const fast = createFastCheck({ catalog, measured: (id) => routeSpeed.p50(id), idleMs: (id) => routeSpeed.idleMs?.(id) ?? 0, forget: (id) => routeSpeed.forget?.(id), released: releasedSpeeds, now });
+  const choice = createRouteChoice({ catalog, providers, preference: routePreference, avoidProbe: probeKeyProviders, now, fast, bounded: (fn) => bounded(fn, t.providerCall) });
   // R-G6: when an answer last used a provider machine accepted in its TCB grace (OutOfDate after an Intel TCB recovery)
   let tcbGraceAt = null;
   let tcbGraceUntil = null; // the earliest grace end provider-tee reported for a machine an answer used (provider-tee: tcb_grace_until)
-  // R-C1: offerings left out of the catalog at load because their price is below their dearest route (routing.js)
+  // R-C1: offerings with a route sold below its cost, which is therefore never used (routing.js)
   for (let i = 0; i < (catalog.belowCost?.length ?? 0); i++) alert('offering_price_below_cost');
+  for (let i = 0; i < (catalog.cachedBelowCost?.length ?? 0); i++) alert('cached_price_below_cost');
 
   // One copy of each provider evidence (per enclave check), shared by the requests that cite it.
   const evidenceStore = new Map(); // provider_attestation_hash → base64, own byte budget
@@ -237,6 +248,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   const evidenceLimiter = RateLimiter.perMinute(EVIDENCE_GETS_PER_MINUTE, undefined, { now }); // per account
   const taskGetLimiter = RateLimiter.perMinute(ACCOUNT_OPS_PER_MINUTE, undefined, { now }); // per account (task.get)
   const accountReadLimiter = RateLimiter.perMinute(ACCOUNT_READS_PER_MINUTE, undefined, { now }); // per account (v0.11 reads)
+  const topupLimiter = RateLimiter.perMinute(TOPUP_OPS_PER_MINUTE, undefined, { now }); // per account (v0.12 topup.*)
   const durably = (what, fn) => {
     try {
       fn();
@@ -378,7 +390,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
 
     // Compatibility rule (idyl-protocol, v0.4): an op the client's version does not have is unknown to it
     if (!P.opAllowed(request.op, P.requestProto(request))) return refuseEarly(ctx, ERR.UNKNOWN_OP);
-    if (request.op === 'catalog') return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: (id) => routeSpeed.p50(id) }) });
+    if (request.op === 'catalog') return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...(await catalogAccount(request.cred)) }) });
     if (request.op.startsWith('login.')) return loginOnce(ctx);
 
     if (request.op === 'session.end') return opEndSession(ctx);
@@ -390,13 +402,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     } catch (e) {
       return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
     }
-    const account = {
-      id: auth.account_id,
-      api_key_id: auth.api_key_id ?? null,
-      via: request.cred?.kind,
-      blocked_providers: auth.blocked_providers ?? [],
-      prefs: { allow_relay: auth.allow_relay !== false },
-    };
+    const account = { id: auth.account_id, api_key_id: auth.api_key_id ?? null, via: request.cred?.kind, ...routingOf(auth) };
 
     if (request.op !== 'chat') return opOnce(ctx, account);
 
@@ -433,6 +439,25 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
   }
 
+  /** What routing needs to know of an account. */
+  function routingOf(auth) {
+    return { blocked_providers: auth.blocked_providers ?? [], prefs: { allow_relay: auth.allow_relay !== false } };
+  }
+
+  /**
+   * The catalog is open to anyone; a request that carries a credential sees the prices of the routes its account may use.
+   * One that no longer signs in gets the open catalog, never a refusal.
+   */
+  async function catalogAccount(cred) {
+    if (!cred) return {};
+    try {
+      const auth = await ledger.authenticate(cred);
+      return { account: { id: auth.account_id, ...routingOf(auth) } };
+    } catch {
+      return {};
+    }
+  }
+
   async function runChat(ctx, account, offering) {
     const { fsm, out, sink, request, requestId } = ctx;
     const payload = request.payload;
@@ -464,13 +489,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         return refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
       }
       let routes;
+      let probe;
       let inputTokens = 0;
       const askedMax = payload.max_tokens;
       try {
         routes = await bounded(() => routesMap(), t.providerCall, ac.signal);
         // R-B1 (ledger): our own input count (provider-tee's countInput; the route is picked after the reservation, so
         // the largest count over the offering's routes); the ledger applies the margin and max_tokens.
-        const probe = buildUpstream(payload, askedMax ?? offering.default_max_tokens);
+        probe = buildUpstream(payload, askedMax ?? offering.default_max_tokens);
         for (const id of offering.routes) {
           const r = routes.get(id);
           if (r) inputTokens = Math.max(inputTokens, await bounded(() => providers.countInput(r, probe), t.providerCall, ac.signal));
@@ -479,6 +505,24 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         return refuseEarly(ctx, ERR.INTERNAL);
       }
       ctx.counted.input_tokens = inputTokens;
+
+      // RouteCheck's G3 + R-C2, decided here so that the reservation holds the price of the route that will serve: one
+      // route (5.4), never dearer than the price the catalog shows this account at this moment, whatever the request asks
+      // for. native tool fields go only to a route that passes them natively (provider-tee's tools mode); none → no_route,
+      // never a forward that provider-tee would refuse after the reservation.
+      // E5: provider-tee shows a slow route down (and a half-open one down while its probe runs), so G3 skips it here.
+      // A half-open route (provider-tee: needs_probe) is picked only when no other route passes: provider-tee's chat
+      // refuses a barred account or a second request for the probe slot with rejected {0,0}, and the ledger allows one
+      // forward per request (already_forwarded), so that refusal cannot be re-picked after markForwarded; avoiding it
+      // here serves the request on the other route. The gateway's own probes (probeCandidates) still
+      // bring such a route back.
+      // G3 runs on the real statuses (relay clause intact); the half-open route is dropped only afterwards
+      const shown = shownPrice(offering, routes, account, choice);
+      const route = pickRoute(offering, routes, account, { nativeTools: usesNativeTools(probe), effort: probe.reasoning_effort !== undefined, avoidProbe: choice.avoidProbe, preference: choice.preference, settled: choice.settled, blocked: choice.blocked, failing: choice.failing, ceiling: shown });
+      const price = route ? priceOf(offering, route.id) : shown;
+      // v0.13 max_price: the highest price the client accepts, e.g. the one its page still shows. Above it: refused before
+      // anything is reserved, at no charge.
+      if (payload.max_price && dearer(price, payload.max_price)) return refuseEarly(ctx, ERR.PRICE_CHANGED);
 
       // Reserve. The ledger applies R-G8/I14 (known id), G1, G2 and G6 atomically, and resolves only after the anchor
       // recorded the reservation (R-G3.3). The state machine moves only once the answer is known, so a known id
@@ -505,6 +549,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
           input_tokens: inputTokens,
           max_tokens: askedMax,
           task_id: payload.task_id ?? null,
+          prices: price, // fixed now and kept with the reservation: a route change or a restart never changes the charge
         });
       } catch (e) {
         if (e?.code === 'anchor_unavailable') counters.inc('alert', 'anchor_unavailable');
@@ -521,20 +566,10 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       ctx.reserved = true;
       const upstream = buildUpstream(payload, res.max_tokens); // R-B1: max_tokens always sent upstream
 
-      // RouteCheck: G3 + R-C2 (one route, 5.4), then G4 by provider-tee, bounded and raced with a
-      // client disconnect.
+      // RouteCheck: the route picked above, then G4 by provider-tee, bounded and raced with a client disconnect.
       fsm.to(S.RouteCheck);
-      // native tool fields go only to a route that passes them natively (provider-tee's tools mode); none → no_route,
-      // never a forward that provider-tee would refuse after the reservation
-      // E5: provider-tee shows a slow route down (and a half-open one down while its probe runs), so G3 skips it here.
-      // A half-open route (provider-tee: needs_probe) is picked only when no other route passes: provider-tee's chat
-      // refuses a barred account or a second request for the probe slot with rejected {0,0}, and the ledger allows one
-      // forward per request (already_forwarded), so that refusal cannot be re-picked after markForwarded; avoiding it
-      // here serves the request on the other route. The gateway's own probes (probeCandidates) still
-      // bring such a route back.
-      // G3 runs on the real statuses (relay clause intact); the half-open route is dropped only afterwards
-      const route = pickRoute(offering, routes, account, { nativeTools: usesNativeTools(upstream), avoidProbe: probeKeyProviders, effort: upstream.reasoning_effort !== undefined });
-      if (!route) return refuseReserved(ctx, ERR.NO_ROUTE);
+      // R-P7: a route is up, but each waits after a provider's 429
+      if (!route) return refuseReserved(ctx, rateLimitedOnly(offering, routes, account, choice) ? ERR.RATE_LIMITED : ERR.NO_ROUTE);
       // a route that does not take a reasoning effort never receives one (provider-tee's route field; its modules
       // would forward it to a model that may reject it)
       if (route.reasoning_effort !== true) delete upstream.reasoning_effort;
@@ -622,7 +657,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         else ac.signal.addEventListener('abort', armDeadline, { once: true });
       });
       try {
-        iter = providers.chat(route, upstream, ac.signal, enclave, { account_id: ctx.accountId, key_id: ctx.providerKeyId ?? undefined })[Symbol.asyncIterator]();
+        iter = providers.chat(route, upstream, ac.signal, enclave, { account_id: ctx.accountId, key_id: ctx.providerKeyId ?? undefined, input_tokens: ctx.counted.input_tokens })[Symbol.asyncIterator]();
       } catch (e) {
         throw fromProvider(e);
       }
@@ -691,7 +726,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const usage = final?.usage ?? null;
     const estimate = { ...ctx.counted };
     // R-C3: a complete answer is one speed sample of its route (content-free: tokens and times)
-    if (completed && !cutReason && !providerError && ctx.firstTokenAt !== undefined) routeSpeed.record(ctx.route.id, sampleTokens(usage?.output_tokens, ctx.counted.output_tokens), ctx.firstTokenAt, now()); // route-speed.js sampleTokens
+    if (completed && !cutReason && !providerError && ctx.firstTokenAt !== undefined) routeSpeed.record(ctx.route.id, sampleTokens(usage?.output_tokens, ctx.counted.output_tokens), ctx.firstTokenAt, now(), ctx.accountId); // route-speed.js sampleTokens
     counters.inc('usage_total');
     if (!usage) counters.inc('usage_estimated');
 
@@ -778,6 +813,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
           accepted_list_version: ctx.enclave.accepted_list_version ?? providers.acceptedListVersion(), // the list G4 used
           proof,
           tcb_policy_version: ctx.enclave.tcb_policy_version ?? providers.tcbPolicyVersion(), // G4 (provider-tee): the policy the enclave check ran under
+          ...(P.PROOF_GRADES.includes(ctx.route.grade) ? { proof_grade: ctx.route.grade } : {}), // R-C2, v0.13: the grade of the route that served; dropped for older clients
           ...(ctx.toolCoverage ? { tool_coverage: ctx.toolCoverage } : {}), // v0.4: dropped for older clients (idyl-protocol)
         }, P.requestProto(ctx.request)),
         provider_evidence: providerEvidence,
@@ -821,7 +857,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     ctx.fsm.to(S.Refused);
     let balance = 0;
     try {
-      balance = (await ledger.account(account.id))?.balance_usd_micro ?? 0;
+      balance = Math.max(0, (await ledger.account(account.id))?.balance_usd_micro ?? 0);
     } catch {
       /* the frame still goes out */
     }
@@ -1250,11 +1286,19 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       session_ttl_ms: SESSION_TTL_MS,
     }),
   };
+  // v0.12: crypto top-ups. Session only (SESSION_OPS). Without them the page keeps its "Request balance" flow.
+  for (const op of P.TOPUP_OPS) {
+    ACCOUNT_READS[op] = async (account, p, _cred, peer) => {
+      if (topup) return topup.ops[op](account.id, p, { peer });
+      if (op === 'topup.networks') return { enabled: false, up: false, paused: false, at_once_usd_micro: null, min_usd_micro: null, dust_usd_micro: null, networks: [] };
+      throw Object.assign(new Error('off'), { code: 'topup_unavailable' });
+    };
+  }
   async function opAccountRead(ctx, account) {
-    if (!accountReadLimiter.take(account.id).ok) return refuseEarly(ctx, ERR.RATE_LIMITED);
+    if (!(P.TOPUP_OPS.includes(ctx.request.op) ? topupLimiter : accountReadLimiter).take(account.id).ok) return refuseEarly(ctx, ERR.RATE_LIMITED);
     let d;
     try {
-      d = await ACCOUNT_READS[ctx.request.op](account, ctx.request.payload, ctx.request.cred);
+      d = await ACCOUNT_READS[ctx.request.op](account, ctx.request.payload, ctx.request.cred, ctx.sink.peer ?? null);
     } catch (e) {
       return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.INTERNAL);
     }
@@ -1327,7 +1371,18 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   /** provider-tee's routes (E5: provider-tee already shows a slow route down). */
   async function routesMap() {
     const list = await providers.routes();
-    return list instanceof Map ? list : new Map(list.map((r) => [r.id, r]));
+    return choice.observe(list instanceof Map ? list : new Map(list.map((r) => [r.id, r])));
+  }
+
+  /** Section 10: counts each time a fast offering starts or stops counting as fast (R-C3). */
+  const fastWas = new Map();
+  function fastChanges() {
+    for (const o of catalog.values()) {
+      if (o.tier !== 'fast') continue;
+      const is = o.routes.some((id) => fast.qualifies(o, id));
+      if (fastWas.has(o.id) && fastWas.get(o.id) !== is) counters.inc('fast_changes', is ? 'qualified' : 'withdrawn');
+      fastWas.set(o.id, is);
+    }
   }
 
   /** E5: report a first-token timeout to provider-tee; never throws (a report must not change the refusal). */
@@ -1395,6 +1450,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     },
     /** E5: start the gateway probes due now (main.js timer; tests await it). */
     probeTick: () => gwProbe.tick(),
+    /** R-C2: watch the route statuses and re-check a route that was down (main.js timer; tests await it). */
+    routeTick: async () => {
+      fastChanges();
+      if (!draining && !fenced) await choice.tick(routesMap);
+    },
     stopProbes: () => gwProbe.stop(),
     /** Content-free state for health: E5 slow routes, R-G6 grace use, R-C1 catalog check. */
     healthState() {
@@ -1403,6 +1463,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         tcb_grace_at: tcbGraceAt,
         tcb_grace_until: tcbGraceUntil,
         offerings_below_cost: catalog.belowCost?.length ?? 0,
+        cached_below_cost: catalog.cachedBelowCost?.length ?? 0,
         offerings_cost_unknown: catalog.costUnknown?.length ?? 0,
       };
     },
@@ -1418,7 +1479,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
 function accountResult(a, proto) {
   return {
     account_id: a.account_id ?? a.id,
-    balance_usd_micro: a.balance_usd_micro,
+    balance_usd_micro: Math.max(0, a.balance_usd_micro),
+    ...(a.balance_usd_micro < 0 && proto >= 12 ? { owed_usd_micro: -a.balance_usd_micro } : {}), // below zero: a top-up was taken back
     quota_tokens_left: a.quota_tokens_left ?? 0,
     login_methods: P.loginMethodsFor(a.login_methods, proto),
     blocked_providers: a.blocked_providers ?? [],

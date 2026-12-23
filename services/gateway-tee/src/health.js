@@ -37,7 +37,7 @@ export function ruleAdmissionsOf(list) {
     .map((x) => ({ route: enumOr(x.route), kind: x.kind, project: name(x.project, /^(?:tinfoil-inference|tinfoilsh)\/[A-Za-z0-9][A-Za-z0-9._-]*$/), version: name(x.version, /^v?\d[A-Za-z0-9.+_-]*$/), measurement: x.measurement, at: x.at }));
 }
 
-export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, startedAt = null, now = Date.now }) {
+export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, startedAt = null, now = Date.now }) {
   const d = providers?.describe?.() ?? null;
   let tls = null;
   try {
@@ -71,8 +71,9 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     release_list: rl ? { version: rl.version, expires_at: rl.expires_at } : null,
     tls,
     // E5 routes down for slowness (provider-tee's describe().slow_routes), R-G6 last answer from a machine in TCB
-    // grace, R-C1 offerings left out (price below the dearest route) or with a route of unknown cost
+    // grace, R-C1 offerings with a route left out by the boot price check, or with a route of unknown cost
     ...(gateway.healthState?.() ?? {}),
+    ...(topup ? { topup } : {}), // crypto top-ups: { state, since, last_ok_at, full_since, credited_day, taken_back_day, day_limit, holds, queued, rechecks, paused } (topup.js health)
     memory: { heap_mb: Math.round(process.memoryUsage().heapUsed / 2 ** 20), tables: gateway.memory?.() ?? null },
     alerts,
     refused,
@@ -80,18 +81,23 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
 }
 
 // Lists live 7 days (policy 2026-12-15, weekly signing): warn two days before one runs out.
-export const HEALTH_RULES = Object.freeze({ LIST_EXPIRY_WARN_MS: 48 * 3_600_000, TLS_EXPIRY_WARN_MS: 14 * 86_400_000, REFUSAL_SPIKE: 10, TCB_GRACE_WARN_MS: 24 * 3_600_000 });
+export const HEALTH_RULES = Object.freeze({ LIST_EXPIRY_WARN_MS: 48 * 3_600_000, TLS_EXPIRY_WARN_MS: 14 * 86_400_000, REFUSAL_SPIKE: 10, TCB_GRACE_WARN_MS: 24 * 3_600_000, TOPUP_DOWN_PAGE_MS: 30 * 60_000, TOPUP_FULL_PAGE_MS: 6 * 3_600_000, TOPUP_DAY_WARN: 25, TOPUP_DAY_PAGE: 60 });
 /** Alert counters whose rise is a warning, not a page: state the policy accepts for now but someone must act on. */
 // Provider module (outage drill): an outage or lost state pages (provider_request_failed, key_unauthorized,
 // route_down_slow, provider_state_write_failed); limits and record-matching problems warn. usage_record_fetch_failed
 // warns each time;
 // three in a row page as usage_record_fetch_failing (usage-streak.js).
 export const WARN_ALERTS = new Set([
-  'anchor_back', 'snapshot_store_back', 'tcb_grace', 'offering_price_below_cost', 'anchor_release_list_offer_failed', 'release_list_checker_refused', 'mail_send_failed', 'mail_day_cap', 'probe_key_missing', 'alert_sink_failed',
+  'anchor_back', 'snapshot_store_back', 'tcb_grace', 'offering_price_below_cost', 'cached_price_below_cost', 'anchor_release_list_offer_failed', 'release_list_checker_refused', 'mail_send_failed', 'mail_day_cap', 'probe_key_missing', 'alert_sink_failed',
   'provider_rate_limited', 'provider_quota_low', 'recheck_kept_cached', 'tcb_grace_in_use',
   'usage_record_ambiguous', 'usage_record_fetch_failed', 'usage_record_too_many_rows',
+  // crypto top-ups: the service down or its stream read again changes no balance; a long outage pages below
+  'topup_service_down', 'topup_events_gap', 'topup_key_missing', 'topup_duplicate', 'topup_correction_unmatched', 'topup_paused', 'topup_resumed',
+  'topup_small_credits_full', 'topup_address_half',
   'measurement_admitted_by_rule', // R-P3: a provider release nobody at IDYL signed for is in use; said in full below
 ]);
+/** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
+export const NOTICE_ALERTS = new Set(['topup_address_half', 'topup_small_credits_full']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */
 export const COUNT_ONLY_ALERTS = new Set(['route_probe_ok']);
 /** Refusal reasons that point at a provider (section 10: "any provider check failure spike"). */
@@ -120,7 +126,8 @@ export function evaluateHealth(h, previous = null, now = h.at) {
   if ((h.routes ?? []).length && !(h.routes ?? []).some((r) => r.status === 'up')) page('no provider route up');
   for (const r of h.slow_routes ?? []) warn(`route ${r.id} ${r.state} after first-token timeouts (E5), cool-down ${Math.round(r.cooldown_ms / 60_000)} min`);
   if (h.tcb_grace_at != null && now - h.tcb_grace_at < HEALTH_RULES.TCB_GRACE_WARN_MS) warn(`a provider machine is accepted in its TCB grace period (R-G6): OutOfDate, refused when the grace ends${Number.isSafeInteger(h.tcb_grace_until) ? ` (${new Date(h.tcb_grace_until).toISOString().slice(0, 10)})` : ''}`);
-  if (h.offerings_below_cost > 0) warn(`${h.offerings_below_cost} offering(s) not published: price below the dearest route (R-C1)`);
+  if (h.offerings_below_cost > 0) warn(`${h.offerings_below_cost} offering(s) with a route priced below its cost: that route is not used (R-C1)`);
+  if (h.cached_below_cost > 0) warn(`${h.cached_below_cost} offering(s) with a cached price below cost: cached input is sold at the input price (R-C1)`);
   if (h.offerings_cost_unknown > 0) warn(`${h.offerings_cost_unknown} offering(s) with a route of unknown cost: not published: R-C1 cannot be checked (no price in IDYL_PROVIDER_PRICES)`);
   const exp = (name, l) => {
     if (!l || l.expires_at == null) return page(`${name}: none in force`);
@@ -138,6 +145,18 @@ export function evaluateHealth(h, previous = null, now = h.at) {
     if (h.tls.expires_at - now < HEALTH_RULES.TLS_EXPIRY_WARN_MS) page('TLS certificate expires within 14 days (ACME renewal failing?)');
     // an extra name without a certificate is normal until its DNS records exist; one that had one must be renewed
     for (const a of h.tls.also ?? []) if (a.ca_issued && a.expires_at - now < HEALTH_RULES.TLS_EXPIRY_WARN_MS) page(`TLS certificate of ${a.name} expires within 14 days (ACME renewal failing?)`);
+  }
+  if (h.topup) {
+    if (h.topup.holds > 0) warn(`${h.topup.holds} crypto top-up incident(s) open: topup-holds`);
+    if (h.topup.paused != null) warn('crypto top-ups are paused: nothing is credited or taken back until topup-resume (after a restore look at topup-holds first)');
+    if (h.topup.since != null && now - h.topup.since > HEALTH_RULES.TOPUP_DOWN_PAGE_MS) page(`crypto top-ups: no usable answer from the payment service for ${Math.round((now - h.topup.since) / 60_000)} min`);
+    else if (h.topup.last_ok_at != null && now - h.topup.last_ok_at > HEALTH_RULES.TOPUP_DOWN_PAGE_MS) page(`crypto top-ups: no reading finished for ${Math.round((now - h.topup.last_ok_at) / 60_000)} min`);
+    if (h.topup.full_since != null && now - h.topup.full_since > HEALTH_RULES.TOPUP_FULL_PAGE_MS) page('crypto top-ups: the full comparison with the payment service has not finished for hours');
+    // a hacked service that stays below the limits contradicts nothing: only the sum shows it
+    for (const [what, n] of [['credited', h.topup.credited_day], ['taken back', h.topup.taken_back_day]]) {
+      const percent = Math.floor((100 * (n ?? 0)) / (h.topup.day_limit || Infinity));
+      if (percent >= HEALTH_RULES.TOPUP_DAY_WARN) (percent >= HEALTH_RULES.TOPUP_DAY_PAGE ? page : warn)(`crypto top-ups: ${percent} % of the day's limit ${what} in 24 hours: compare with the chain, topup-pause if it is not real`);
+    }
   }
   const sameProcess = previous && previous.started_at === h.started_at;
   if (previous && !sameProcess) warn('gateway restarted since the last check (alert counters start again from 0)');

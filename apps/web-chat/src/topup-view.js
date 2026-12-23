@@ -1,0 +1,532 @@
+// Billing's "Add funds": pick a coin and a network, get this account's own address (text, QR code) or pay from a wallet
+// in this browser, and follow the payment until the balance has it. Markup only: data from account-api.js, wallets from
+// topup.js. Nothing is picked for the person where there is a choice, so nobody sends on a network they did not choose.
+// Only what the ledger added is ever called credited; amounts, addresses and networks are shown as the gateway gave them.
+import { h, fmtMicro } from './dom.js';
+import * as W from './topup.js';
+import { checkMark, markOf, noticeMark } from './topup-marks.js';
+import { BETA_MAIL } from './text.js';
+import { topupTerms } from './legal.js';
+
+const POLL_MS = 10_000;
+const LOOK_GAP_MS = 3_000; // coming back to the tab looks at once, but not again and again
+const SLOW_MS = 4_000;
+const LIVE_MAX = 3; // payments beside the address; all of them are in the list below
+const ADDRESS_WAIT_MS = 25_000;
+const SVG = 'http://www.w3.org/2000/svg';
+
+// ------------------------------------------------------------------------------------------------ words
+const mins = (s) => Math.max(1, Math.round(s / 60));
+const wait = (s) => (s < 60 ? 'under a minute' : s < 3600 ? `about ${mins(s)} minute${mins(s) === 1 ? '' : 's'}` : `about ${Math.round(s / 3600)} h`);
+const dollars = (micro) => fmtMicro(micro).replace(/\.00$/, '');
+/** A moment as short as it can be said: the time alone when it is today. */
+export function clock(ms, now = Date.now()) {
+  const day = (x) => new Date(x).toDateString();
+  return new Date(ms).toLocaleString('en-US', { ...(day(ms) === day(now) ? {} : { month: 'short', day: 'numeric' }), hour: 'numeric', minute: '2-digit' });
+}
+const dated = (ms) => { const at = new Date(ms); const today = new Date(); return at.toDateString() === today.toDateString() ? `Today, ${clock(ms)}` : clock(ms) + (at.getFullYear() === today.getFullYear() ? '' : `, ${at.getFullYear()}`); };
+/** status → [label, tone]: wait = still going on, ok = in the balance, bad = the person should look, off = over. */
+const STATUS = {
+  seen: ['Payment seen', 'wait'], confirming: ['Confirming', 'wait'], processing: ['Confirmed', 'wait'], queued: ['Queued', 'wait'], checking: ['Being checked', 'wait'],
+  credited: ['Credited', 'ok'], taken_back: ['Taken back', 'bad'], failed: ['Did not arrive', 'bad'], not_accepted: ['Not credited', 'bad'],
+};
+const WRITE = `write to ${BETA_MAIL} with the transaction ID.`;
+/** The gateway's reason codes in words: what happened, then what happens next or what to do. */
+const REASON = {
+  price: 'Waiting for a reliable exchange rate. It is credited automatically after that.',
+  maturing: 'Newly mined coins need more time. They are credited automatically after that.',
+  verification: 'It is being checked again and is credited automatically once everything agrees.',
+  person: `IDYL is looking at it. Not settled within a day? Please ${WRITE}`,
+  token_not_accepted: `This coin is not accepted on this network. For help, ${WRITE}`,
+  below_minimum: 'Too small to be credited.',
+  duplicate: 'The same payment is already counted. Nothing to do.',
+  not_assigned: 'It was sent before this address was yours, or by IDYL itself.',
+  nothing_received: 'The transaction did not bring the coins to your address. Check it in your wallet.',
+  refused: `IDYL checked it and could not credit it. For help, ${WRITE}`,
+  not_on_chain: 'The network dropped this payment. If the coins are still in your wallet, send them again.',
+};
+const DONE = new Set(['credited', 'taken_back', 'failed', 'not_accepted']);
+const RETAKEN = 'It was credited early, then the network dropped the payment, so it left your balance again. If the coins are still in your wallet, send them again.';
+/** What stands below a payment's status, or null. `smallest`: the least of its coin that is credited, in words. */
+export function statusNote(d, { smallest = null, now = Date.now() } = {}) {
+  if (d.reason === 'below_minimum' && smallest) return `Too small to be credited: the smallest amount is ${smallest}. Small payments are not added together.`;
+  if (d.status === 'seen' || d.status === 'confirming') {
+    if (d.expected_seconds === null || d.seen_at === null) return 'Credited automatically once the network confirms it.';
+    const end = d.seen_at + d.expected_seconds * 1000;
+    return now < end ? `Expected around ${clock(end, now)}, ${wait((end - now) / 1000)} from now.` : 'This one takes longer than usual. Nothing is lost: it is credited automatically.';
+  }
+  if (d.status === 'taken_back') return RETAKEN;
+  if (d.status === 'processing' && !d.reason) return 'The network confirmed it. Your balance is next.';
+  if (d.status !== 'queued') return REASON[d.reason] ?? null;
+  const rest = d.credited_usd_micro ? `${fmtMicro(d.credited_usd_micro)}${d.total_usd_micro ? ` of ${fmtMicro(d.total_usd_micro)}` : ''} is in your balance. The rest is` : 'It is';
+  if (d.reason === 'paused') return `Crediting is paused for the moment. ${rest} credited automatically when it resumes.`;
+  return d.expected_at === null ? `${rest} credited automatically as the daily limit frees up.` : `${rest} credited automatically by about ${clock(d.expected_at, now)}.`;
+}
+/** How far a payment on its way is, 0 to 1: by blocks where the network counts them, else by the usual time; null: not known. */
+export function progressOf(d, now = Date.now()) {
+  if (d.status === 'queued' && d.credited_usd_micro && d.total_usd_micro) return d.credited_usd_micro / d.total_usd_micro;
+  if (d.status !== 'seen' && d.status !== 'confirming') return 1;
+  if (d.confirmations_required) return Math.min(1, (d.confirmations ?? 0) / d.confirmations_required);
+  if (!d.expected_seconds || d.seen_at === null) return null;
+  return Math.min(0.95, Math.max(0, now - d.seen_at) / (d.expected_seconds * 1000));
+}
+/** Waiting times by size as [text, wait]; neighbours with the same wait are one. `micro`: only the one for this amount. */
+export function waits(tiers, micro = null) {
+  const groups = [];
+  for (const { up_to_usd_micro: to, expected_seconds } of tiers) {
+    const time = wait(expected_seconds);
+    if (micro !== null && (to === null || micro <= to)) return [[dollars(micro), time]];
+    const last = groups.at(-1);
+    if (last?.time === time) last.to = to;
+    else groups.push({ from: last?.to ?? 0, to, time });
+  }
+  return groups.map((g) => [g.to !== null ? `Up to ${dollars(g.to)}` : g.from ? `Above ${dollars(g.from)}` : 'Any amount', g.time]);
+}
+/** What an amount of a stablecoin is worth in micro-USD; a coin's worth is not known here. */
+const worth = (atomic, a) => (a.stable ? Number((atomic * 1_000_000n) / 10n ** BigInt(a.decimals)) : null);
+/** The least that is credited at all: the gateway's own, or the payment service's for this coin where that is more. */
+export function smallestOf(a, dust) {
+  const own = BigInt(a.minimum_atomic);
+  if (dust && a.stable && worth(own, a) <= dust) return dollars(dust);
+  const least = `${W.fromAtomic(a.minimum_atomic, a.decimals)} ${a.asset}`;
+  return dust && !a.stable ? `${dollars(dust)}, and at least ${least}` : least;
+}
+/** For our own tests with small payments: ?topup-test on the address lowers only what this page's wallet form asks for. */
+const testing = () => new URLSearchParams(globalThis.location?.search ?? '').has('topup-test');
+/** Why the form does not take this amount, or null. `min`: micro-USD. */
+export function refusal(atomic, a, min) {
+  if (atomic === null) return `Type an amount such as ${a.stable && min ? min / 1e6 : W.fromAtomic(a.minimum_atomic, a.decimals)}, with at most ${a.decimals} decimals.`;
+  if (min && a.stable && worth(atomic, a) < min) return `The minimum is ${dollars(min)}.`;
+  if (atomic < BigInt(a.minimum_atomic)) return `The smallest amount of ${a.asset} that can be credited is ${W.fromAtomic(a.minimum_atomic, a.decimals)}.`;
+  return null;
+}
+
+/** Coins people have most, first; one that is not listed comes after them. */
+const ORDER = ['USDT', 'USDC', 'BTC', 'ETH', 'SOL', 'BNB', 'TON', 'TRX', 'LTC'];
+const COIN = { USDT: 'Tether', USDC: 'USD Coin', BTC: 'Bitcoin', ETH: 'Ether', SOL: 'Solana', BNB: 'BNB', TON: 'Toncoin', TRX: 'TRON', LTC: 'Litecoin' };
+/** What wallets and exchanges call a token on these networks. */
+const ALIAS = { ethereum: 'ERC-20', bsc: 'BEP-20', tron: 'TRC-20' };
+const aliasOf = (network, asset) => (asset.contract ? ALIAS[network.network] ?? null : null);
+const rank = (s) => (ORDER.includes(s) ? ORDER.indexOf(s) : ORDER.length);
+const listed = (words) => (words.length > 1 ? `${words.slice(0, -1).join(', ')} and ${words.at(-1)}` : words[0]);
+
+/** A QR code as SVG nodes (dark on white, with its quiet zone), whatever the page's colours. */
+export function qrCode(deps, text) {
+  const rows = deps.encodeQR(text, 'raw', { border: 4 });
+  const svg = document.createElementNS(SVG, 'svg');
+  for (const [k, v] of Object.entries({ viewBox: `0 0 ${rows.length} ${rows.length}`, role: 'img', 'aria-label': 'QR code of the address', class: 'tu-qr', 'shape-rendering': 'crispEdges' })) svg.setAttribute(k, v);
+  const path = document.createElementNS(SVG, 'path');
+  path.setAttribute('d', rows.flatMap((row, y) => [...row].map((on, x) => (on ? `M${x} ${y}h1v1h-1z` : ''))).join(''));
+  svg.append(path);
+  return svg;
+}
+/** The address, its first and last characters brighter: those are the ones people compare. */
+const addressParts = (a) => [h('b', { text: a.slice(0, 6) }), a.slice(6, -6), h('b', { text: a.slice(-6) })];
+const cells = (rows) => h('dl', { class: 'tu-cells' }, rows.filter(Boolean).map(([k, v, sub]) => h('div', {}, h('dt', { text: k }), h('dd', {}, v, sub ? h('small', { text: sub }) : null))));
+const outside = (url, text, label) => h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', text, 'aria-label': label });
+const offline = () => globalThis.navigator?.onLine === false;
+
+/**
+ * createTopupView({ api, account, table, onCredited, signedOut, alive, again }) → { cards(topup) → nodes }
+ *   alive(): still on screen; onCredited(): the ledger added or took back something since the last look; again(): load
+ *   Billing once more.
+ */
+export function createTopupView({ api, account, table, onCredited, signedOut, alive, again, loadDeps = () => import('../vendor/topup-deps.js') }) {
+  let deps = null;
+  const vendored = () => (deps ??= loadDeps().catch((e) => { deps = null; throw e; }));
+  const ended = (r) => r.state === 'refused' && r.code === 'auth_failed' && (signedOut(), true);
+  const told = h('p', { class: 'sr', role: 'status' }); // what a screen reader hears; the same words stand on screen
+  const say = (text) => { told.textContent = text; };
+  const tryAgain = (fn) => h('button', { type: 'button', class: 'btn-ghost btn-sm', text: 'Try again', onclick: fn });
+
+  // ---------------------------------------------------------------------------------------------- this account's payments
+  /** Reads the newest payments again and again; `onChange` after every look: { rows, next, trouble, loaded }; `onMore`: something was credited. */
+  function feed(onChange, onMore) {
+    const s = { rows: [], older: [], next: null, trouble: null, loaded: false };
+    let known = null; // payment id → [status, what was credited] at the last look
+    let timer = null;
+    let failed = 0;
+    let at = 0;
+    let looking = false;
+    const all = () => [...s.rows, ...s.older.filter((d) => !s.rows.some((x) => x.id === d.id))];
+    const tell = () => onChange({ ...s, rows: all() });
+    async function look() {
+      if (looking) return;
+      clearTimeout(timer);
+      if (!alive()) return stop();
+      if (!document.hidden) {
+        looking = true;
+        at = Date.now();
+        const r = await api.getDeposits();
+        looking = false;
+        if (!alive()) return stop();
+        if (ended(r)) return;
+        if (r.data) read(r.data);
+        failed = r.data ? 0 : failed + 1;
+        // one look that failed is not worth a word while the last answer is on screen
+        s.trouble = r.data || (s.loaded && failed < 2) ? null : offline() ? 'You are offline.' : r.message;
+        tell();
+      }
+      timer = setTimeout(look, POLL_MS);
+    }
+    function read(d) {
+      s.rows = d.deposits;
+      if (!s.older.length) s.next = d.next;
+      s.loaded = true;
+      if (known) {
+        const more = s.rows.filter((x) => x.status !== 'taken_back').map((x) => (x.credited_usd_micro ?? 0) - (known.get(x.id)?.[1] ?? 0)).filter((n) => n > 0);
+        const back = s.rows.some((x) => x.status === 'taken_back' && known.has(x.id) && known.get(x.id)[0] !== 'taken_back');
+        const seen = s.rows.some((x) => !known.has(x.id) && !DONE.has(x.status));
+        const words = [more.length ? `${more.map(fmtMicro).join(', ')} added to your balance.` : '', back ? 'A payment was taken back from your balance.' : '', seen ? 'Your payment was seen.' : ''].filter(Boolean).join(' ');
+        if (words) say(words);
+        if (more.length) onMore(); // so crediting goes on
+        if (more.length || back) onCredited();
+      }
+      known = new Map(s.rows.map((x) => [x.id, [x.status, x.credited_usd_micro ?? 0]]));
+    }
+    async function more() {
+      const r = await api.getDeposits({ cursor: s.next });
+      if (!alive() || ended(r)) return;
+      if (r.data) {
+        s.older = s.older.concat(r.data.deposits);
+        s.next = r.data.next;
+      }
+      s.trouble = r.data ? null : r.message;
+      tell();
+    }
+    const back = () => { if (!document.hidden && Date.now() - at > LOOK_GAP_MS) look(); };
+    function stop() {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', back);
+      globalThis.removeEventListener('online', back);
+    }
+    document.addEventListener('visibilitychange', back);
+    globalThis.addEventListener('online', back);
+    return { look, more, now: () => ({ ...s, rows: all() }) };
+  }
+
+  /** Draws `nodes()` into `box` only when `key` changed, and leaves the focus where it was. */
+  function redraw(box, key, nodes) {
+    if (box.dataset.now === key) return;
+    box.dataset.now = key;
+    const at = box.contains(document.activeElement) ? [...box.querySelectorAll('a, button')].indexOf(document.activeElement) : -1;
+    box.replaceChildren(...nodes().filter(Boolean));
+    if (at >= 0) box.querySelectorAll('a, button')[at]?.focus();
+  }
+
+  function addFunds(topup) {
+    const { networks, at_once_usd_micro: atOnce, min_usd_micro: min, dust_usd_micro: dust, paused: stopped = false } = topup;
+    let paused = stopped;
+    const formMin = testing() ? dust : min;
+    const usable = networks.filter((n) => n.assets.length);
+    const away = networks.filter((n) => !n.assets.length).map((n) => n.name);
+    const symbols = [...new Set(usable.flatMap((n) => n.assets.map((a) => a.asset)))].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+    const nameOf = (id) => networks.find((n) => n.network === id);
+    const smallest = (d) => { const a = nameOf(d.network)?.assets.find((x) => x.asset === d.asset); return a ? smallestOf(a, dust) : null; };
+    const what = (d) => [h('strong', { text: d.amount ? `${d.amount} ${d.asset}` : 'Unknown coin' }), ` on ${nameOf(d.network)?.name ?? d.network}`];
+    const linkOf = (d) => { const url = W.explorerUrl(nameOf(d.network), d.txid); return url ? outside(url, 'Transaction ↗', 'View this transaction in a public explorer') : null; };
+
+    // -------------------------------------------------------------------------------------------- the history
+    const history = h('div', { class: 'tu-history' }, h('p', { class: 'muted', role: 'status', text: 'Loading…' }));
+    function historyRow(d) {
+      const [label, tone] = STATUS[d.status];
+      const part = d.credited_usd_micro && d.status !== 'taken_back' ? d.credited_usd_micro : null;
+      const note = statusNote(d, { smallest: smallest(d) });
+      return h('li', { class: 'tu-row', dataset: { status: d.status } }, markOf(d.asset ?? ''),
+        h('div', { class: 'tu-what' }, h('p', {}, what(d)), h('p', { class: 'tu-when' }, d.seen_at ? dated(d.seen_at) : null, d.seen_at && linkOf(d) ? ' · ' : null, linkOf(d))),
+        h('div', { class: 'tu-worth' }, part ? h('p', { class: 'tnum', text: `+${fmtMicro(part)}${d.status === 'queued' && d.total_usd_micro ? ` of ${fmtMicro(d.total_usd_micro)}` : ''}` }) : null,
+          h('p', { class: `tu-status is-${tone}`, text: d.status === 'queued' && part ? 'Partly credited' : label })),
+        note ? h('p', { class: 'tu-why', text: note }) : null);
+    }
+    const drawHistory = ({ rows, next, trouble, loaded }) => redraw(history, JSON.stringify([rows, next, trouble, loaded, rows.map((d) => statusNote(d))]), () => [
+      trouble ? h('div', { class: 'tu-note', role: 'alert' }, h('p', { text: `${trouble} A payment you already sent is not lost: it is credited all the same.` }), loaded ? null : tryAgain(() => list.look())) : null,
+      rows.length ? h('ul', { class: 'tu-rows' }, rows.map(historyRow)) : loaded ? h('p', { class: 'muted', text: 'No payments yet. Yours shows up here by itself soon after you send it.' }) : null,
+      next ? h('button', { type: 'button', class: 'btn-ghost btn-sm', text: 'Show older payments', onclick: (e) => { e.target.disabled = true; list.more(); } }) : null,
+    ]);
+
+    // -------------------------------------------------------------------------------------------- the payment being made
+    let live = null; // { box, before: ids known when the address was opened, sent: what the page's own wallet form sent, none: no address to send to }
+    const step = (text, state) => h('li', { class: `is-${state}`, 'aria-current': state === 'now' ? 'step' : null }, h('span', { text }), state === 'done' ? h('span', { class: 'sr', text: ' (done)' }) : null);
+    function follow(d) {
+      const note = statusNote(d, { smallest: smallest(d) });
+      if (d.status === 'credited') {
+        return h('div', { class: 'tu-live is-ok', dataset: { status: d.status } }, checkMark(),
+          h('div', {}, h('p', { class: 'tu-live-title', text: `${fmtMicro(d.credited_usd_micro)} added to your balance` }), h('p', { class: 'muted' }, what(d))),
+          h('a', { class: 'btn-ghost btn-sm', href: '#chat', text: 'Start a chat' }));
+      }
+      const [label, tone] = STATUS[d.status];
+      if (tone === 'bad') return h('div', { class: 'tu-live is-bad', dataset: { status: d.status } }, noticeMark(), h('div', {}, h('p', { class: 'tu-live-title', text: label }), h('p', { class: 'muted' }, what(d)), note ? h('p', { text: note }) : null));
+      const moving = d.status === 'seen' || d.status === 'confirming';
+      const part = progressOf(d);
+      const bar = h('progress', { class: 'tu-bar', max: 100, value: part === null ? null : Math.round(moving ? part * 90 : Math.min(95, part * 100)), 'aria-label': 'On its way to your balance' });
+      const blocks = d.status === 'confirming' && d.confirmations_required ? `${Math.min(d.confirmations ?? 0, d.confirmations_required)} of ${d.confirmations_required} confirmations. ` : '';
+      return h('div', { class: 'tu-live', dataset: { status: d.status } }, h('span', { class: 'tu-pulse' }),
+        h('div', {}, h('p', { class: 'tu-live-title' }, what(d)),
+          h('ol', { class: 'tu-steps' }, step('Seen', 'done'), step(moving ? 'Confirming' : d.credited_usd_micro ? 'Partly credited' : label, 'now'), step('In your balance', 'next')), bar, // full only once the ledger has it
+          h('p', { text: `${blocks}${note ?? ''}` })));
+    }
+    /** The payments that do not belong beside this address: over already, or on their way in another coin or network. */
+    const old = (rows, network, asset) => new Set(rows.filter((d) => !['seen', 'confirming', 'processing'].includes(d.status) || d.network !== network.network || d.asset !== asset.asset).map((d) => d.id));
+    function drawLive({ rows }) {
+      if (!live) return;
+      const { box, before, sent } = live;
+      if (before === null) live.before = old(rows, live.network, live.asset);
+      const mine = rows.filter((d) => !live.before.has(d.id));
+      const pending = sent.filter((x) => !x.id || !rows.some((d) => d.txid?.toLowerCase() === x.id.toLowerCase()));
+      redraw(box, JSON.stringify([live.none, mine, pending, mine.map((d) => [statusNote(d), progressOf(d)])]), () => [
+        ...pending.map((x) => h('div', { class: 'tu-live' }, h('span', { class: 'tu-pulse' }), h('div', {}, h('p', { class: 'tu-live-title', text: `${x.text} sent from your wallet` }), h('p', { text: 'Waiting for the network to show it.' })))),
+        ...mine.slice(0, LIVE_MAX).map(follow),
+        pending.length || mine.some((d) => !DONE.has(d.status)) ? h('p', { class: 'muted tu-close', text: 'You can close this page: it is credited all the same.' }) : null,
+        mine.length || pending.length || live.none ? null : h('div', { class: 'tu-live' }, h('span', { class: 'tu-pulse' }), h('div', {}, h('p', { class: 'tu-live-title', text: 'Waiting for your payment' }), h('p', { class: 'muted', text: 'It shows up here by itself. You can close this page: your payment is credited all the same.' }))),
+      ]);
+    }
+    const list = feed((s) => { drawHistory(s); drawLive(s); }, () => { paused = false; panel.querySelector('.is-paused')?.remove(); });
+
+    // -------------------------------------------------------------------------------------------- pay from a wallet
+    /** The wallets that can pay on this network: [{ name, pay }]. None, and no form, when anything it needs is missing. */
+    async function walletsFor(network) {
+      if (network.family === 'evm') return (await W.evmWallets()).map((x) => ({ name: x.name, pay: (p) => W.payEvm({ provider: x.provider, ...p }) }));
+      if (network.family !== 'solana') return [];
+      const d = await vendored();
+      const found = W.solanaWallets(d);
+      if (!found.length || !(await api.getTransferParams('solana')).data) return [];
+      const params = async () => {
+        const r = await api.getTransferParams('solana');
+        if (!r.data) throw Object.assign(new Error('IDYL could not prepare the payment just now. Nothing was sent. Try again in a moment.'), { said: true });
+        return r.data;
+      };
+      return found.map((x) => ({ name: x.name, pay: (p) => W.paySolana({ deps: d, wallet: x.wallet, params, asset: p.asset, to: p.to, atomic: p.atomic }) }));
+    }
+
+    /** Amount → review (network, coin, amount, whole address) → the wallet. Nothing opens before the last step. */
+    function payForm({ network, asset, address, wallets, tiers }) {
+      const box = h('section', { class: 'tu-pay', 'aria-label': 'Pay from your wallet' });
+      const amount = h('input', { id: 'tu-amount', type: 'text', inputmode: 'decimal', autocomplete: 'off', placeholder: asset.stable && formMin ? String(formMin / 1e6) : '0.0', 'aria-describedby': 'tu-amount-note' });
+      const wallet = h('select', { id: 'tu-wallet' }, wallets.map((x, i) => h('option', { value: i, text: x.name })));
+      const why = h('p', { class: 'tu-note', role: 'alert', id: 'tu-amount-note' });
+      const edit = () => {
+        box.replaceChildren(h('h4', { text: 'Or pay from your wallet' }),
+          h('div', { class: 'tu-fields' }, h('label', { for: 'tu-amount' }, `Amount in ${asset.asset}`, amount), h('label', { for: 'tu-wallet' }, 'Wallet', wallet),
+            h('button', { type: 'button', class: 'btn-ghost', id: 'tu-review', text: 'Review payment', onclick: review })), why);
+      };
+      amount.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); review(); } });
+      amount.addEventListener('input', () => { why.textContent = ''; amount.removeAttribute('aria-invalid'); });
+      function review() {
+        const atomic = W.toAtomic(amount.value, asset.decimals);
+        why.textContent = refusal(atomic, asset, formMin) ?? '';
+        if (why.textContent) { amount.setAttribute('aria-invalid', 'true'); return amount.focus(); }
+        const chosen = wallets[Number(wallet.value)];
+        const text = `${W.fromAtomic(atomic, asset.decimals)} ${asset.asset}`;
+        const usd = worth(atomic, asset);
+        const out = h('p', { class: 'tu-note', role: 'status' });
+        const back = h('button', { type: 'button', class: 'btn-ghost', text: 'Back', onclick: () => { edit(); amount.focus(); } });
+        const go = h('button', { type: 'button', class: 'btn-gold', id: 'tu-send', text: `Open ${chosen.name}` });
+        go.addEventListener('click', async () => {
+          go.disabled = back.disabled = true;
+          out.textContent = `Confirm the payment in ${chosen.name}…`;
+          try {
+            const id = await chosen.pay({ network, asset, to: address, atomic });
+            if (!alive() || !box.isConnected) return;
+            live?.sent.push({ id, text });
+            const url = W.explorerUrl(network, id);
+            box.replaceChildren(h('h4', { text: 'Payment sent', tabindex: '-1' }),
+              h('p', {}, `${text} on ${network.name} is on its way. It is added to your balance automatically. `, url ? outside(url, 'Transaction ↗', 'View the transaction in a public explorer') : null),
+              h('button', { type: 'button', class: 'btn-ghost btn-sm', text: 'Pay again', onclick: () => { amount.value = ''; edit(); amount.focus(); } }));
+            box.querySelector('h4').focus();
+            drawLive(list.now());
+            list.look();
+          } catch (e) {
+            if (!alive()) return;
+            out.textContent = W.walletProblem(e);
+            go.disabled = back.disabled = false;
+            go.focus();
+          }
+        });
+        box.replaceChildren(h('h4', { text: 'Check before you pay', tabindex: '-1' }),
+          h('dl', { class: 'ac-facts' }, [
+            ['You send', text], ['Network', network.name], ['To your IDYL address', h('code', { class: 'tu-code', text: address })],
+            asset.contract ? ['Token contract', h('code', { class: 'tu-code', text: asset.contract })] : null,
+            ['Added to your balance', [usd === null ? 'Its dollar value when confirmed' : `About ${fmtMicro(usd)}`, tiers.length ? `, usually ${usd === null && waits(tiers).length > 1 ? 'within the times above' : waits(tiers, usd ?? 0)[0][1]} after you send` : '']],
+            atOnce && usd > atOnce ? ['Large payment', `${dollars(atOnce)} at once, then up to ${dollars(atOnce)} a day, automatically`] : null,
+          ].filter(Boolean).map(([k, v]) => h('div', {}, h('dt', { text: k }), h('dd', {}, v)))),
+          h('p', { class: 'muted' }, `Your wallet adds the network’s fee${network.family === 'solana' && asset.contract ? ' and, the first time, about 0.002 SOL to open the token account' : ''}. Check that it shows this same address: a payment cannot be undone.`),
+          out, h('div', { class: 'tu-actions' }, go, back));
+        box.querySelector('h4').focus();
+      }
+      edit();
+      return box;
+    }
+
+    // -------------------------------------------------------------------------------------------- choose, then pay
+    const panel = h('div', { class: 'tu-panel' });
+    const pausedNote = () => (paused ? h('p', { class: 'tu-note is-paused', role: 'status', text: 'Crediting is paused for the moment. Payments are safe: they wait and are credited automatically when it resumes.' }) : null);
+    let turn = 0;
+    let shown = null; // the coin whose address is open
+    /** Scrolls the account page itself and nothing around it: down to an element's end, or (start) to its beginning. */
+    function reveal(el, start = false) {
+      const view = panel.closest('.ac-view');
+      if (!view) return;
+      const [v, e] = [view.getBoundingClientRect(), el.getBoundingClientRect()];
+      if (start ? e.top < v.top || e.top > v.top + v.height / 3 : e.bottom > v.bottom) view.scrollTop += start || e.height > v.height ? e.top - v.top - 16 : e.bottom - v.bottom + 16;
+    }
+    // the browser's Back leads from the address to the coins, like Change
+    const onBack = (e) => {
+      if (!alive()) globalThis.removeEventListener('popstate', onBack);
+      else if (shown && !e.state?.funds) choose(shown, true);
+    };
+    globalThis.addEventListener('popstate', onBack);
+    const change = () => (globalThis.history.state?.funds ? globalThis.history.back() : choose(shown, true));
+
+    function choose(symbol = null, focus = false) {
+      turn++;
+      live = null;
+      shown = null;
+      const second = h('div', { class: 'tu-second' });
+      const coins = symbols.map((s) => h('button', { type: 'button', class: 'tu-tile', dataset: { token: s }, 'aria-pressed': 'false', onclick: () => pick(s) }, markOf(s), h('span', {}, s, COIN[s] && COIN[s] !== s ? h('small', { text: COIN[s] }) : null)));
+      const mark = (s) => { for (const b of coins) b.setAttribute('aria-pressed', String(b.dataset.token === s)); };
+      const at = (s) => usable.filter((n) => n.assets.some((a) => a.asset === s)).map((network) => ({ network, asset: network.assets.find((a) => a.asset === s) }));
+      function networksFor(s) {
+        mark(s);
+        second.replaceChildren(h('h3', { id: 'tu-second', text: `Which network do you send ${s} on?` }),
+          h('p', { class: 'muted', text: 'Choose the same one in your wallet or exchange.' }),
+          h('div', { class: 'tu-tiles is-networks', role: 'group', 'aria-labelledby': 'tu-second' }, at(s).map(({ network, asset }) => {
+            const times = waits(network.credit_tiers);
+            const time = times.length ? `${times.length > 1 ? 'from ' : ''}${times[0][1]}` : network.expected_seconds === null ? null : wait(network.expected_seconds);
+            const alias = aliasOf(network, asset);
+            return h('button', { type: 'button', class: 'tu-tile', dataset: { network: network.network }, onclick: () => pay(network, asset) }, markOf(network.network),
+              h('span', {}, network.name, alias ? h('small', { text: alias }) : null), h('small', { class: 'tu-time', text: network.state === 'delayed' ? 'slow right now' : time?.replace(/a minute$|minutes?$/, (x) => (x === 'a minute' ? '1 min' : 'min')) }));
+          })));
+      }
+      function pick(s) {
+        const on = at(s);
+        if (on.length === 1) return pay(on[0].network, on[0].asset); // no choice to make: the network is named beside the address
+        networksFor(s);
+        reveal(second);
+      }
+      panel.replaceChildren(...[
+        pausedNote(),
+        h('div', {}, h('h3', { id: 'tu-first', text: 'Which coin do you send?' }), h('div', { class: 'tu-tiles', role: 'group', 'aria-labelledby': 'tu-first' }, coins)), second,
+        away.length ? h('p', { class: 'muted', text: `Not available right now: ${listed(away)}. Payments already sent there are not lost.` }) : null,
+        h('details', { class: 'tu-all' }, h('summary', { text: 'All coins, networks and contracts' }),
+          table('Accepted coins', ['Coin', 'Network', 'Smallest amount credited', 'Contract'], usable.flatMap((n) => n.assets.map((a) => [a.asset, n.name, smallestOf(a, dust), a.contract ? h('code', { class: 'tu-code', text: a.contract }) : 'The network’s own coin']))),
+          h('p', { class: 'muted', text: 'Only these exact coins count. One with the same name but another contract is not credited.' })),
+      ].filter(Boolean));
+      if (symbol && at(symbol).length > 1) networksFor(symbol);
+      if (focus) (coins.find((b) => b.dataset.token === symbol) ?? coins[0])?.focus();
+    }
+
+    async function pay(network, asset) {
+      const mine = ++turn;
+      const here = () => mine === turn && alive();
+      shown = asset.asset;
+      if (!globalThis.history.state?.funds) globalThis.history.pushState({ funds: true }, '');
+      const alias = aliasOf(network, asset);
+      const title = h('h3', { class: 'tu-title', tabindex: '-1' }, 'Send ', h('strong', { text: asset.asset }), ' on ', h('strong', { text: network.name }), alias ? h('span', { class: 'muted', text: ` (${alias})` }) : null);
+      const place = h('div', { class: 'tu-place' });
+      const wallet = h('div', { class: 'tu-paybox' });
+      const facts = h('div', { class: 'tu-facts' });
+      const liveBox = h('div', { class: 'tu-livebox' });
+      live = { box: liveBox, before: list.now().loaded ? old(list.now().rows, network, asset) : null, network, asset, sent: [] };
+      const showFacts = (tiers) => {
+        const times = waits(tiers);
+        facts.replaceChildren(cells([
+          ['Usual wait', times.length > 1 ? h('span', { class: 'tu-times' }, times.map(([size, t]) => h('span', { text: `${size}: ${t}` }))) : times.length ? times[0][1] : network.expected_seconds === null ? 'Until the network confirms it' : wait(network.expected_seconds),
+            network.state === 'delayed' ? `${network.name} is slow right now, so it may take longer. Nothing is lost.` : null],
+          ['You get', asset.stable ? `$1 for 1 ${asset.asset}` : 'Its value in US dollars', asset.stable ? 'Or its market value, if that is lower.' : 'At the exchange rate when it is confirmed.'],
+          min ? [`Sent less than ${dollars(min)}?`, 'Still credited', `Nothing is lost, from ${smallestOf(asset, dust)}.`] : null,
+          atOnce ? [`More than ${dollars(atOnce)}?`, 'All of it is credited', `${dollars(atOnce)} at once, then up to ${dollars(atOnce)} a day, automatically.`] : null,
+        ]));
+      };
+      showFacts(network.credit_tiers);
+      panel.replaceChildren(...[
+        h('div', { class: 'tu-bar-top' }, markOf(network.network), title, h('button', { type: 'button', class: 'btn-ghost btn-sm', id: 'tu-change', 'aria-label': 'Change coin or network', text: 'Change', onclick: change })),
+        pausedNote(),
+        h('p', { class: 'tu-warning', role: 'note' }, noticeMark(), h('span', {}, h('strong', { text: `Send only ${asset.asset}, only on ${network.name}.` }), ` Choose ${network.name}${alias ? ` (${alias})` : ''} in your wallet or exchange too. Sent any other way, the money can be lost.${network.family === 'ton' ? ' No memo or comment is needed.' : ''}`)),
+        place, liveBox, wallet, facts,
+        asset.contract ? h('details', { class: 'tu-all' }, h('summary', { text: `Token contract of ${asset.asset}` }), h('p', {}, h('code', { class: 'tu-code', text: asset.contract })), h('p', { class: 'muted', text: `Only to check that your ${asset.asset} is the right one. Never send to the contract itself.` })) : null,
+      ].filter(Boolean));
+      title.focus({ preventScroll: true });
+      reveal(panel.closest('.ac-card'), true);
+
+      const ask = topupTerms(account, () => { title.focus({ preventScroll: true }); start(); });
+      if (!ask) return start();
+      live.none = true; // no address yet, so nothing to wait for
+      drawLive(list.now());
+      place.replaceChildren(ask);
+
+      function start() {
+        const found = walletsFor(network).catch(() => []);
+        const code = vendored().catch(() => null);
+        const load = async () => {
+          const label = () => h('p', { class: 'muted', id: 'tu-address-label', text: `Your ${network.name} address` });
+          const yours = () => h('p', { class: 'muted', text: 'It is yours alone and stays the same. Use it as often as you like.' });
+          const slow = h('p', { class: 'tu-value', role: 'status', text: 'Getting your address…' });
+          place.replaceChildren(h('div', { class: 'tu-address is-loading', 'aria-busy': 'true' }, h('div', { class: 'tu-qrbox' }), h('div', { class: 'tu-own' }, label(), slow, h('span', { class: 'tu-ghost' }), yours())));
+          live.none = false;
+          drawLive(list.now());
+          const later = setTimeout(() => { slow.textContent = offline() ? 'You are offline. It shows up when you are back.' : 'Still getting it. This takes longer than usual…'; }, SLOW_MS);
+          let limit;
+          const r = await Promise.race([api.getTopupAddress(network.network), new Promise((done) => { limit = setTimeout(() => done({ state: 'error' }), ADDRESS_WAIT_MS); })]);
+          clearTimeout(later);
+          clearTimeout(limit);
+          if (!here() || ended(r)) return;
+          const address = r.data?.network === network.network ? r.data.address : null;
+          if (!address) {
+            live.none = true;
+            drawLive(list.now());
+            const full = r.code === 'topup_address_limit'; // no new address today: asking again soon does not help, another coin may have one already
+            place.replaceChildren(h('div', { class: 'ac-problem', role: 'alert' },
+              h('p', { text: `${offline() ? 'You are offline.' : r.data || !r.message ? 'Your address could not be shown.' : r.message} Do not send anything until you see your address.` }),
+              full ? h('button', { type: 'button', class: 'btn-ghost btn-sm', text: 'Choose another coin', onclick: change }) : tryAgain(load)));
+            return;
+          }
+          const tiers = r.data.credit_tiers.length ? r.data.credit_tiers : network.credit_tiers;
+          showFacts(tiers);
+          const qr = h('div', { class: 'tu-qrbox' });
+          const value = h('p', { class: 'mono tu-value', id: 'tu-address', 'aria-labelledby': 'tu-address-label' }, addressParts(address));
+          const copy = h('button', { type: 'button', class: 'btn-gold', id: 'tu-copy', text: 'Copy address' });
+          let undo;
+          copy.addEventListener('click', async () => {
+            clearTimeout(undo);
+            try {
+              await globalThis.navigator.clipboard.writeText(address);
+              copy.replaceChildren(checkMark(), 'Copied');
+              say(`Address copied. Send only ${asset.asset}, only on ${network.name}.`);
+            } catch {
+              globalThis.getSelection()?.selectAllChildren(value);
+              copy.textContent = 'Selected: copy it now';
+              say('The browser did not allow copying. The address is selected: copy it with your keyboard or menu.');
+            }
+            undo = setTimeout(() => { copy.textContent = 'Copy address'; }, 2500);
+          });
+          place.replaceChildren(h('div', { class: 'tu-address' }, qr, h('div', { class: 'tu-own' },
+            label(), value, copy, yours())));
+          say(`Your ${network.name} address is ready.`);
+          code.then((d) => { if (d) qr.replaceChildren(qrCode(d, address)); else qr.remove(); });
+          const wallets = await found;
+          if (here() && wallets.length) wallet.replaceChildren(payForm({ network, asset, address, wallets, tiers }));
+        };
+        load();
+      }
+    }
+
+    choose();
+    list.look();
+    return [
+      h('section', { class: 'ac-card tu-card', id: 'add-balance' }, h('div', { class: 'ac-heading' }, h('h2', { text: 'Add funds' }), min ? h('p', { class: 'muted', text: `Minimum ${dollars(min)}` }) : null), panel, told),
+      h('section', { class: 'ac-card', id: 'payments' }, h('h2', { text: 'Your payments' }), history,
+        h('details', { class: 'tu-all' }, h('summary', { text: 'A payment is missing?' }),
+          h('p', { class: 'muted', text: `See in your wallet or exchange that it was sent and confirmed, and on which network. If it is not here an hour later, ${WRITE} Coins sent on a network that is not offered here cannot always be recovered.` }))),
+    ];
+  }
+
+  return {
+    cards(topup) {
+      if (!topup.enabled) return [];
+      if (topup.up && topup.networks.some((n) => n.assets.length)) return addFunds(topup);
+      return [h('section', { class: 'ac-card', id: 'add-balance' }, h('h2', { text: 'Add funds' }),
+        h('p', { role: 'status', text: 'Adding funds with crypto is not available right now. Your balance and chats work as usual.' }),
+        h('p', { class: 'muted', text: 'A payment you already sent is not lost: it is credited when this works again.' }), tryAgain(again))];
+    },
+  };
+}

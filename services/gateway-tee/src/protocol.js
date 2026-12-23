@@ -37,6 +37,10 @@ export const ERR = Object.freeze({
   CAP_BELOW_USED: 'cap_below_used', // R-A2, I9: task.update below spent + held
   // v0.11 (ERROR_CODES_SINCE): the account console's ops
   SESSION_REQUIRED: 'session_required',
+  // v0.12 (ERROR_CODES_SINCE): crypto top-ups
+  TOPUP_UNAVAILABLE: 'topup_unavailable',
+  TOPUP_ADDRESS_LIMIT: 'topup_address_limit',
+  PRICE_CHANGED: 'price_changed', // v0.13: the price is above the request's max_price
   INTERNAL: 'internal',
 });
 for (const c of Object.values(ERR)) if (!P.ERROR_CODES[c]) throw new Error(`protocol adapter: unknown code ${c}`);
@@ -109,7 +113,7 @@ export function settlementFields(s) {
     request_id: s.request_id,
     charge: s.charge,
     quota_after: s.quota_after ?? 0,
-    balance_after: s.balance_after,
+    balance_after: Math.max(0, s.balance_after), // the ledger's may be below zero (a top-up taken back); the frame has no sign
     proof: s.proof ?? null,
     usage: { tokens_in: s.usage?.tokens_in ?? 0, tokens_out: s.usage?.tokens_out ?? 0, source: s.usage?.source ?? null },
   };

@@ -49,6 +49,10 @@ export const EMAIL_WINDOW_MS = 3600 * 1000;
 /** R-B6: factor applied to a route's R-B4 (c) tail per reconciliation alert, permille; cap. */
 export const TAIL_RAISE_PERMILLE = 1500;
 export const MAX_TAIL_FACTOR_PERMILLE = 10_000;
+/** R-B8: a top-up credited before finality can be taken back this long, never later. */
+export const TAKE_BACK_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+/** R-B8: in how many steps one top-up can be taken back (each is kept for ever). */
+export const TAKES_PER_EVENT_MAX = 20;
 /** Bound on one provider call during recovery (R-B4 (b)); past it the record counts as not there yet. */
 export const PROVIDER_CALL_TIMEOUT_MS = 10_000;
 /** close() waits at most this long for the anchor before giving up (R-B4 recovers the rest). */

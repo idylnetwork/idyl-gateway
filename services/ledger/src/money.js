@@ -5,10 +5,25 @@ import { PER_MILLION, INPUT_MARGIN_PERMILLE, IMPLAUSIBLE_INPUT_FACTOR } from './
 export const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
 export const isAmount = (n) => Number.isSafeInteger(n) && n > 0;
 
-/** ceil((in × price_in + out × price_out) / 1M), exact (BigInt). */
-export function costOf({ price_in, price_out }, input_tokens, output_tokens) {
-  const total = BigInt(input_tokens) * BigInt(price_in) + BigInt(output_tokens) * BigInt(price_out);
-  const c = (total + PER_MILLION - 1n) / PER_MILLION;
+/** The cached part of a usage's input: a whole number from 0 to input_tokens; anything else is 0. */
+export const cachedOf = (u) => (isCount(u?.cached_input_tokens) && u.cached_input_tokens <= u.input_tokens ? u.cached_input_tokens : 0);
+
+/** An offering's price for cached input: its own when it is a whole number from 0 to price_in, else price_in. */
+export const cachedPriceOf = ({ price_in, price_cached }) => (isCount(price_cached) && price_cached <= price_in ? price_cached : price_in);
+
+/**
+ * ceil((uncached in × price_in + cached in × price_cached + out × price_out) / 1M), exact (BigInt, any size). Never
+ * above the same tokens with no cached part.
+ */
+export function exactCost(prices, input_tokens, output_tokens, cached_tokens = 0) {
+  const { price_in, price_out } = prices;
+  const total = BigInt(input_tokens - cached_tokens) * BigInt(price_in) + BigInt(cached_tokens) * BigInt(cachedPriceOf(prices)) + BigInt(output_tokens) * BigInt(price_out);
+  return (total + PER_MILLION - 1n) / PER_MILLION;
+}
+
+/** exactCost as a number; a RangeError past the safe range. */
+export function costOf(prices, input_tokens, output_tokens, cached_tokens = 0) {
+  const c = exactCost(prices, input_tokens, output_tokens, cached_tokens);
   if (c > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError('cost out of range');
   return Number(c);
 }
@@ -18,6 +33,7 @@ export function inputBound(input_tokens, margin_permille = INPUT_MARGIN_PERMILLE
   return Number((BigInt(input_tokens) * BigInt(margin_permille) + 999n) / 1000n);
 }
 
+/** The hold: every input token at the full input price, since what is cached is known only afterwards. */
 export function maxCost(prices, input_tokens, max_tokens, margin_permille) {
   return costOf(prices, inputBound(input_tokens, margin_permille), max_tokens);
 }

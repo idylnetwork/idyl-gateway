@@ -20,7 +20,7 @@ import { Journal } from './journal.js';
 import { readRestoreMarker, clearRestoreMarker, RESTORE_MARKER, RESTORE_MARKER_TTL_MS, sealVersion, keyOf, ROLLBACK_CHANGED_FILE } from './backup.js';
 import { canonicalWithParts, changedAccounts, sealNote } from './snapshots.js';
 import { LedgerError, SimulatedCrash } from './errors.js';
-import { costOf, maxCost, plausibleUsage, isCount, isAmount, inputBound } from './money.js';
+import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, plausibleUsage, isCount, isAmount, inputBound } from './money.js';
 import * as C from './constants.js';
 import * as A from './accounts.js';
 
@@ -30,13 +30,13 @@ import * as A from './accounts.js';
  * `exact` is the true cost as a decimal string and `out_of_range` is set, so a loss is never recorded as a made-up
  * number.
  */
-function providerCost(prices, input_tokens, output_tokens) {
+function providerCost(prices, { input_tokens, output_tokens, cached_input_tokens }) {
+  const cached = cachedOf({ input_tokens, cached_input_tokens });
   try {
-    return { cost: costOf(prices, input_tokens, output_tokens), out_of_range: false };
+    return { cost: costOf(prices, input_tokens, output_tokens, cached), out_of_range: false };
   } catch (e) {
     if (!(e instanceof RangeError)) throw e;
-    const exact = (BigInt(input_tokens) * BigInt(prices.price_in) + BigInt(output_tokens) * BigInt(prices.price_out) + 999_999n) / 1_000_000n;
-    return { cost: Number.MAX_SAFE_INTEGER, out_of_range: true, exact: exact.toString() };
+    return { cost: Number.MAX_SAFE_INTEGER, out_of_range: true, exact: exactCost(prices, input_tokens, output_tokens, cached).toString() };
   }
 }
 
@@ -106,7 +106,7 @@ export function emptyState() {
     reservations: {}, // request_id → Reservation (state 'held' only; ended ones become records)
     records: {}, // request_id → RequestRecord
     tasks: {}, // task_id → AgentTask
-    payment_events: {}, // event_id → { account_id, amount, applied_at }   (R-B8)
+    payment_events: {}, // event_id → { account_id, amount, applied_at, before_final?: true, asked_back?: { at, by }, taken_back?: [{ amount, at, by }] }   (R-B8); beside it topups_paused_at?: ms, topups_clock_doubt?: true
     recoveries: {}, // request_id → pending R-B4 (b) recovery
     margins: {}, // offering_id → input margin permille, raised after a loss (I4)
     tail_factors: {}, // route_id → R-B4 (c) tail factor permille, raised by R-B6
@@ -121,6 +121,11 @@ function settlementOf(rec) {
   if (rec.task_after) out.task = { ...rec.task_after }; // the agent task after this charge (R-A2)
   return out;
 }
+
+/** The cached part of a provider's input count on a record: only when there is one (absent = 0, as in every older record). */
+const cachedField = (usage) => { const n = usage ? cachedOf(usage) : 0; return n > 0 ? { tokens_cached: n } : {}; };
+/** A lower price for cached input, kept with the reservation (and its recovery) like the other two; absent = price_in. */
+const cachedPriceField = (p) => { const c = cachedPriceOf(p); return c < p.price_in ? { price_cached: c } : {}; };
 
 const taskSnapshot = (t) => (t ? { task_id: t.task_id, budget_cap: t.budget_cap, spent: t.spent, held: t.held } : undefined);
 
@@ -329,6 +334,11 @@ export class Ledger {
     if (this.archiveOpts) this.archive = new Archive(this.dir, { cacheMax: this.archiveOpts.cacheMax }).open();
     this.journalFile = new Journal(this.dir);
     this.journalFile.open();
+    // An older copy forgot what was given and taken after it, and who paused what: automatic top-ups wait for a person (R-B8)
+    if (restoreCtx?.kind === 'rollback' && this.topupsPaused() === null) {
+      const { seq } = this.#mutate((s) => { s.topups_paused_at = this.now(); });
+      await this.#anchored(seq);
+    }
     await this.#recoverOrphans(restoreCtx); // R-B4 (policy (14) for a restored snapshot's held reservations)
     if (restoreCtx) {
       this.#fault('before_restore_marker_clear');
@@ -750,7 +760,7 @@ export class Ledger {
     return { status: 'in_progress' };
   }
 
-  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null } = {}) {
+  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null } = {}) {
     if (typeof request_id !== 'string' || !REQUEST_ID.test(request_id)) throw new LedgerError('bad_request', 'request_id');
     id32(account_id, 'account_id');
     if (api_key_id !== null) id32(api_key_id, 'api_key_id');
@@ -765,7 +775,10 @@ export class Ledger {
     const maxTokens = max_tokens ?? offering?.default_max_tokens; // R-B1: the offering's default without one
     if (offering && !isAmount(maxTokens)) throw new LedgerError('bad_request', 'max_tokens');
     const margin = offering ? this.#marginOf(this.working, offering) : 0;
-    const prices = offering ? { price_in: offering.price_in, price_out: offering.price_out } : null;
+    // R-C1: the price of the route the gateway picked at admission; it stays with the reservation, whatever the catalog says later
+    if (admitted !== null && !(isCount(admitted?.price_in) && isCount(admitted.price_out))) throw new LedgerError('bad_request', 'prices');
+    const from = admitted ?? offering;
+    const prices = offering ? { price_in: from.price_in, price_out: from.price_out, ...cachedPriceField(from) } : null;
     let cost = 0;
     if (offering) {
       try {
@@ -824,6 +837,7 @@ export class Ledger {
         max_tokens: maxTokens,
         price_in: prices.price_in,
         price_out: prices.price_out,
+        ...cachedPriceField(prices),
         margin_permille: margin,
         started_at: this.now(),
         state: 'held',
@@ -967,7 +981,7 @@ export class Ledger {
       this.#emit({ type: 'settle_without_count', offering_id: res.offering_id });
     }
     // our own count is clamped above, so only a provider count can leave the safe range (never masked for estimates)
-    const p = usage_source === 'provider' ? providerCost(res, used.input_tokens, used.output_tokens) : { cost: costOf(res, used.input_tokens, used.output_tokens), out_of_range: false };
+    const p = usage_source === 'provider' ? providerCost(res, used) : { cost: costOf(res, used.input_tokens, used.output_tokens), out_of_range: false };
     if (p.out_of_range) this.#emit({ type: 'provider_cost_out_of_range', offering_id: res.offering_id });
     const charge = Math.min(p.cost, res.max_cost); // I4: charge ≤ reservation
     const loss = usage_source === 'provider' ? p.cost - charge : 0;
@@ -1001,6 +1015,7 @@ export class Ledger {
         provider_request_id: prid,
         tokens_in: c.usage?.input_tokens ?? 0,
         tokens_out: c.usage?.output_tokens ?? 0,
+        ...(c.usage_source === 'provider' ? cachedField(c.usage) : {}),
         usage_source: c.usage_source,
         amount: c.charge,
         paid_quota: 0,
@@ -1323,7 +1338,7 @@ export class Ledger {
         const rule = info.rule;
         if (rule.rule === 'pending') {
           rec.refund_rule = 'pending';
-          s.recoveries[res.request_id] = { price_in: res.price_in, price_out: res.price_out, margin_permille: res.margin_permille, route_id: info.route_id, provider: info.provider, provider_key_id: info.provider_key_id, forwarded_at: info.forwarded_at, provider_request_id: info.provider_request_id, input_tokens: info.input_tokens, max_tokens: info.max_tokens, out_tokens: info.out_tokens, vm_lived: info.vm_lived, deadline: info.deadline, ...(info.restored ? { estimate: info.estimate, offering_id: info.offering_id, started_at: info.started_at, restored: info.restored } : {}) };
+          s.recoveries[res.request_id] = { price_in: res.price_in, price_out: res.price_out, ...cachedPriceField(res), margin_permille: res.margin_permille, route_id: info.route_id, provider: info.provider, provider_key_id: info.provider_key_id, forwarded_at: info.forwarded_at, provider_request_id: info.provider_request_id, input_tokens: info.input_tokens, max_tokens: info.max_tokens, out_tokens: info.out_tokens, vm_lived: info.vm_lived, deadline: info.deadline, ...(info.restored ? { estimate: info.estimate, offering_id: info.offering_id, started_at: info.started_at, restored: info.restored } : {}) };
         } else this.#applyRefund(s, rec, rule);
         if (task) rec.task_after = taskSnapshot(task);
       }
@@ -1340,7 +1355,7 @@ export class Ledger {
       const u = info.record;
       const bounds = { max_tokens: info.max_tokens, input_tokens: info.input_tokens, margin_permille: prices.margin_permille ?? C.INPUT_MARGIN_PERMILLE };
       if (plausibleUsage(u, bounds)) {
-        const p = providerCost(prices, u.input_tokens, u.output_tokens);
+        const p = providerCost(prices, u);
         if (p.out_of_range) this.#emit({ type: 'provider_cost_out_of_range', route_id: info.route_id });
         return { rule: 'b', usage: u, source: 'provider_record', charge: p.cost, exact: p.out_of_range ? p.exact : null, margin_permille: bounds.margin_permille, price_in: prices.price_in, input_tokens: info.input_tokens };
       }
@@ -1360,7 +1375,7 @@ export class Ledger {
     if (!unsupported && this.now() < info.deadline) return { rule: 'pending' };
     const jb = this.#journalBound(info);
     if (jb) {
-      const p = providerCost(prices, jb.input_tokens, jb.output_tokens); // never throws during recovery; capped by #applyRefund
+      const p = providerCost(prices, jb); // never throws during recovery; capped by #applyRefund
       if (p.out_of_range) this.#emit({ type: 'provider_cost_out_of_range', route_id: info.route_id });
       return { rule: 'c', usage: jb, source: 'journal_bound', charge: p.cost };
     }
@@ -1385,6 +1400,7 @@ export class Ledger {
     rec.usage_source = rule.source;
     rec.tokens_in = rule.usage?.input_tokens ?? 0;
     rec.tokens_out = rule.usage?.output_tokens ?? 0;
+    Object.assign(rec, cachedField(rule.usage));
     if (task) rec.task_after = taskSnapshot(task);
   }
 
@@ -1396,7 +1412,7 @@ export class Ledger {
       const j = { ...r, forwarded_at: r.forwarded_at ?? r.deadline - C.PROVIDER_RECORD_WINDOW_MS, provider_key_id: r.provider_key_id ?? this.working.records[request_id]?.provider_key_id ?? null };
       const record = await this.#providerRecord(j, request_id);
       const info = { ...r, forwarded: true, record };
-      const rule = this.#refundRule(info, { price_in: r.price_in, price_out: r.price_out, margin_permille: r.margin_permille });
+      const rule = this.#refundRule(info, { price_in: r.price_in, price_out: r.price_out, price_cached: r.price_cached, margin_permille: r.margin_permille });
       if (rule.rule === 'pending') continue;
       const { seq } = this.#mutate((s) => {
         if (!s.recoveries[request_id]) return;
@@ -1561,12 +1577,17 @@ export class Ledger {
 
   // ---------------------------------------------------------------- top-ups (R-B8)
 
-  /** Pilot: admin grant only; each event id applies once. */
-  async grant({ event_id, account_id, amount } = {}) {
+  /**
+   * Each event id applies once. `before_final`: the payment behind it is not final on its network yet; only such an
+   * event can ever be taken back (takeBack). Decided here, once, when the event is applied: a later call with the same id
+   * changes nothing.
+   */
+  async grant({ event_id, account_id, amount, before_final = false } = {}) {
     if (typeof event_id !== 'string' || !EVENT_ID.test(event_id)) throw new LedgerError('bad_request', 'event_id');
     safeKey(event_id, 'event_id');
     id32(account_id, 'account_id');
     if (!isAmount(amount)) throw new LedgerError('bad_request', 'amount');
+    if (typeof before_final !== 'boolean') throw new LedgerError('bad_request', 'before_final');
     if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
     const { result, seq } = this.#mutate((s) => {
       const prior = s.payment_events[event_id];
@@ -1574,12 +1595,127 @@ export class Ledger {
       if (!s.accounts[account_id]) throw new LedgerError('unknown_account');
       if (!Number.isSafeInteger(s.accounts[account_id].balance_usd_micro + amount)) throw new LedgerError('bad_request', 'amount');
       s.accounts[account_id].balance_usd_micro += amount;
-      s.payment_events[event_id] = { account_id, amount, applied_at: this.now() };
+      s.payment_events[event_id] = { account_id, amount, applied_at: this.now(), ...(before_final ? { before_final: true } : {}) };
       return { applied: true };
     });
     await this.#anchored(seq);
     const ev = this.committed.payment_events[event_id];
     return { event_id, applied: result.applied, account_id: ev.account_id, amount: ev.amount, balance_usd_micro: this.committed.accounts[ev.account_id].balance_usd_micro };
+  }
+
+  /**
+   * Takes back one earlier top-up, or a part of it, whose payment did not happen as it was credited: a transfer credited
+   * before its network's finality that is gone, or came to less. The only operation that lowers a balance without a request,
+   * so the ledger itself bounds it: one applied event, granted with `before_final`, not marked final since, at most
+   * TAKE_BACK_MAX_AGE_MS old now or when askBack was called for it, the same account, in all at most what that event added.
+   * The balance may fall below zero; then every paid request is refused (G2) until top-ups have made it up. A reservation held
+   * at that moment settles as usual. Kept on the event itself (a list of { amount, at, by }), so it is anchored with the balance.
+   * `by`: the id of the event that asked for it: each takes once, so a second call changes nothing. At most TAKES_PER_EVENT_MAX steps.
+   */
+  async takeBack({ event_id, account_id, amount, by } = {}) {
+    safeKey(event_id, 'event_id');
+    safeKey(by, 'by');
+    id32(account_id, 'account_id');
+    if (!isAmount(amount)) throw new LedgerError('bad_request', 'amount');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const { result: applied, seq } = this.#mutate((s) => {
+      const ev = s.payment_events[event_id];
+      const acct = s.accounts[account_id];
+      if (!ev || !acct || ev.account_id !== account_id) throw new LedgerError('unknown_event');
+      const takes = ev.taken_back ?? [];
+      if (takes.some((x) => x.by === by)) return false;
+      if (amount > ev.amount - takes.reduce((n, x) => n + x.amount, 0)) throw new LedgerError('bad_request', 'amount');
+      if (takes.length >= C.TAKES_PER_EVENT_MAX || !ev.before_final || (!ev.asked_back && this.now() - ev.applied_at > C.TAKE_BACK_MAX_AGE_MS)) throw new LedgerError('final_event');
+      if (!Number.isSafeInteger(acct.balance_usd_micro - amount)) throw new LedgerError('bad_request', 'amount');
+      acct.balance_usd_micro -= amount;
+      ev.taken_back = [...takes, { amount, at: this.now(), by }];
+      delete ev.asked_back; // carried out: a later one must be asked for in time again
+      return true;
+    });
+    await this.#anchored(seq);
+    return { event_id, applied, account_id, amount: this.committed.payment_events[event_id].taken_back.find((x) => x.by === by).amount, balance_usd_micro: this.committed.accounts[account_id].balance_usd_micro };
+  }
+
+  /**
+   * Notes that a take-back of this event was asked for in time, by the event `by`. The day's limit may let it wait beyond
+   * TAKE_BACK_MAX_AGE_MS; it is then still allowed. No money moves here.
+   */
+  async askBack({ event_id, by } = {}) {
+    safeKey(event_id, 'event_id');
+    safeKey(by, 'by');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const ev = this.working.payment_events[event_id];
+    if (!ev) throw new LedgerError('unknown_event');
+    if (ev.asked_back) {
+      if (!this.committed.payment_events[event_id]?.asked_back) await this.#anchored(this.seq);
+      return { event_id };
+    }
+    if (!ev.before_final || this.now() - ev.applied_at > C.TAKE_BACK_MAX_AGE_MS) throw new LedgerError('final_event');
+    const { seq } = this.#mutate((s) => { s.payment_events[event_id].asked_back = { at: this.now(), by }; });
+    await this.#anchored(seq);
+    return { event_id };
+  }
+
+  /** The payment is there again: nothing is asked back any more. The time in which it can be asked for goes on. */
+  async dropAsk(event_id) {
+    safeKey(event_id, 'event_id');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    if (!this.working.payment_events[event_id]) throw new LedgerError('unknown_event');
+    if (this.working.payment_events[event_id].asked_back) {
+      const { seq } = this.#mutate((s) => { delete s.payment_events[event_id].asked_back; });
+      await this.#anchored(seq);
+    } else if (this.committed.payment_events[event_id]?.asked_back) await this.#anchored(this.seq);
+    return { event_id };
+  }
+
+  /** The payment behind a top-up is final: it can never be taken back again. Nothing sets that back. */
+  async markFinal(event_id) {
+    safeKey(event_id, 'event_id');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    if (!this.working.payment_events[event_id]) throw new LedgerError('unknown_event');
+    if (this.working.payment_events[event_id].before_final) {
+      const { seq } = this.#mutate((s) => {
+        delete s.payment_events[event_id].before_final;
+        delete s.payment_events[event_id].asked_back;
+      });
+      await this.#anchored(seq);
+    } else if (this.committed.payment_events[event_id]?.before_final) await this.#anchored(this.seq);
+    return { event_id };
+  }
+
+  /** The operator's switch for automatic top-ups, kept here so that no lost side file switches them on again. → since when, or null */
+  topupsPaused() {
+    return this.working.topups_paused_at ?? null;
+  }
+  async pauseTopups(paused) {
+    if (typeof paused !== 'boolean') throw new LedgerError('bad_request');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    if (paused !== (this.topupsPaused() !== null)) {
+      const { seq } = this.#mutate((s) => {
+        if (paused) s.topups_paused_at = this.now();
+        else delete s.topups_paused_at;
+      });
+      await this.#anchored(seq);
+    } else if (paused !== (this.committed.topups_paused_at !== undefined)) await this.#anchored(this.seq); // said by another call, not durable yet
+    return this.topupsPaused();
+  }
+
+  /** The wall clock jumped and 24 hours cannot be counted with it yet (gateway, topup/clock.js). Kept here for the same reason. */
+  topupsClockDoubt() {
+    return this.working.topups_clock_doubt === true;
+  }
+  async doubtTopupsClock(doubt) {
+    if (typeof doubt !== 'boolean') throw new LedgerError('bad_request');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    if (doubt === this.topupsClockDoubt()) {
+      if (doubt !== (this.committed.topups_clock_doubt === true)) await this.#anchored(this.seq);
+      return;
+    }
+    const { seq } = this.#mutate((s) => {
+      if (doubt) s.topups_clock_doubt = true;
+      else delete s.topups_clock_doubt;
+    });
+    await this.#anchored(seq);
   }
 
   // ---------------------------------------------------------------- login (R-U1, R-U2) and API keys (R-U3)
@@ -1963,18 +2099,34 @@ export class Ledger {
     return {
       entries: page.map((r) => ({
         request_id: r.request_id, offering_id: r.offering_id ?? null, started_at: r.started_at, finished_at: r.finished_at,
-        tokens_in: r.tokens_in, tokens_out: r.tokens_out, amount: r.amount, outcome: r.outcome,
+        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, amount: r.amount, outcome: r.outcome,
         refund_pending: r.refund_rule === 'pending',
       })),
       next,
     };
   }
 
-  /** R-B8: balance added to the account, newest first. The event id stays inside (it is the team's or processor's). */
+  /** R-B8: balance added to the account, newest first, and what of it was taken back. The event id stays inside (it is the team's or processor's). */
   credits(account_id, { limit = 100 } = {}) {
     id32(account_id, 'account_id');
     const all = Object.values(this.committed.payment_events).filter((e) => e.account_id === account_id).sort((a, b) => b.applied_at - a.applied_at);
-    return { credits: all.slice(0, limit).map((e) => ({ amount: e.amount, at: e.applied_at })), more: all.length > limit };
+    return { credits: all.slice(0, limit).map((e) => ({ amount: e.amount, at: e.applied_at, ...(e.taken_back ? { taken_back: e.taken_back.reduce((n, x) => n + x.amount, 0) } : {}) })), more: all.length > limit };
+  }
+
+  /**
+   * R-B8: the applied payment events whose id starts with `prefix`, for the gateway's own check before and after a
+   * grant (crypto top-ups). From the working state, so an event still being anchored is seen; `anchored` says whether
+   * its credit is durable yet, `taken_back` what takeBack took of it in all, `takes` each step. Read only.
+   */
+  paymentEvents(prefix, account_id = null) {
+    if (typeof prefix !== 'string' || !prefix) throw new LedgerError('bad_request', 'prefix');
+    if (account_id !== null) id32(account_id, 'account_id');
+    const out = [];
+    for (const [event_id, e] of Object.entries(this.working.payment_events)) {
+      if (!event_id.startsWith(prefix) || (account_id !== null && e.account_id !== account_id)) continue;
+      out.push({ event_id, account_id: e.account_id, amount: e.amount, applied_at: e.applied_at, anchored: Object.hasOwn(this.committed.payment_events, event_id), before_final: e.before_final === true, asked_back: !!e.asked_back, taken_back: (e.taken_back ?? []).reduce((n, x) => n + x.amount, 0), takes: (e.taken_back ?? []).map((x) => ({ ...x })) });
+    }
+    return out;
   }
 
   /** The account's valid sign-ins, newest first. `current`: the one whose token is given. Nothing else is known of one. */

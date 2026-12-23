@@ -3,7 +3,8 @@
 // routeParams) and operator calls (loadAcceptedList, clearReview, banKey):
 //
 //   routes()                      → [{ id, provider, upstream_model, grade, status, tools: 'native'|'text'|'none', reasoning_effort, context_window?, availability?, cost?,
-//                                     tcb_grace?, tcb_grace_until?, needs_probe? (E5 half-open: the next request is the probe) }]
+//                                     tcb_grace?, tcb_grace_until?, needs_probe? (E5 half-open: the next request is the probe),
+//                                     probing? (that request runs now), probe_failed_at? (ms) }]
 //   verify(route)                 → [{ enclave_key, measurement, evidence, checked_at, accepted_list_version,
 //                                     tcb_policy_version }]   G4 + R-P2 cache; [] when no machine passes (fail closed)
 //   chat(route, request, signal, enclave, { account_id, key_id? } | { probe: true })  probe: the probe key only
@@ -12,6 +13,8 @@
 //                                    throws ProviderError { code: 'rejected'|'rate_limited'|'error', usage?, key_id? }
 //                                    rate_limited {0,0} before the POST while the key backs off (R-P7, rate-limits.js)
 //                                    key_id given and no longer the account's key → 'rejected' {0,0} before the POST
+//   ownFailures(route, account_id) → whether this account's own requests keep failing there: it takes another route, if one passes
+//   rateLimited(route, account_id?) → whether new requests should take another route now (R-P7); no account: the open catalog
 //   countInput(route, request)    → integer upper bound (R-B1)
 //   supportsTools(route)          → boolean: native tools (R-A4); toolsMode(route) → 'native'|'text'|'none'
 //   acceptedList()                → signed AcceptedList in force (served at /v1/accepted-list) | null
@@ -41,7 +44,9 @@ import { encodeEvidence } from '../../../packages/idyl-provider-verify/src/evide
 import { countInputUpperBound } from './count.js';
 import { createKeyPool, keyIdOf } from './key-pool.js';
 import { createSlowRoutes, PROBE_SOURCE, SLOW_COOLDOWN_MS } from './slow-routes.js';
+import { createOwnFailures } from './own-failures.js';
 import { createKeyLimits } from './rate-limits.js';
+import { createCacheSalts } from './cache-salt.js';
 import { createHash } from 'node:crypto';
 
 const NOTHING_BILLED = Object.freeze({ input_tokens: 0, output_tokens: 0 });
@@ -208,11 +213,11 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
   // E5 (slow-routes.js): a tripped route survives a restart (down until its end, then half-open until a probe answers)
   const slow = createSlowRoutes({
     now,
-    onDown: (id, { cooldown_ms }) => {
+    onDown: (id, { cooldown_ms, cause }) => {
       persistSlow();
-      noteDown(id, 'slow');
+      noteDown(id, cause);
       dropRoute(id, 'route_slow'); // back only through a fresh full check
-      alert('route_down_slow', { route: id, cooldown_ms });
+      alert('route_down_slow', { route: id, cooldown_ms, cause });
     },
     onClose: (id) => {
       persistSlow();
@@ -257,6 +262,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
   if (firstList) list.load(firstList);
 
   const keyLimits = createKeyLimits({ now, onAlert: alert }); // R-P7 per key (rate-limits.js)
+  const own = createOwnFailures({ now });
+  const cacheSalt = createCacheSalts({ now });
   const keyPools = new Map();
   // The gateway's validateEnv names the NEAR pool after its secret (IDYL_PROVIDER_KEYS_NEARAI → 'nearai'); the route prefix is 'near'.
   const poolOf = (p) => (Array.isArray(pools[p]) ? pools[p] : p === 'near' && Array.isArray(pools.nearai) ? pools.nearai : []);
@@ -655,7 +662,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       let final = null;
       // R-P7: a key backing off after a 429 (or with nothing left until its reset) → Refused before any POST, nothing
       // billed, route up; the account keeps its key (R-P4: only a ban moves accounts)
-      if (keyLimits.blockedUntil(route.provider, key.id)) throw Object.assign(new ProviderError('rate_limited', NOTHING_BILLED), { key_id: key.id });
+      const payer = opts.probe === true ? undefined : opts.account_id;
+      if (keyLimits.blockedUntil(route.provider, key.id, route.id) || (payer !== undefined && keyLimits.ownWaitUntil(route.provider, key.id, route.id, payer))) throw Object.assign(new ProviderError('rate_limited', NOTHING_BILLED), { key_id: key.id });
       // E5: a half-open route lets one request through as its probe; the others are refused before forwarding
       const claim = slow.claim(route.id, opts.probe === true ? PROBE_SOURCE : sourceOf(opts.account_id));
       if (!claim) throw Object.assign(new ProviderError('rejected', NOTHING_BILLED), { key_id: key.id });
@@ -682,12 +690,13 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         }
         const sent = { seq: ++authSeq, at: now() }; // an answer counts from when its request was sent (keyAuthFailed)
         let responded = false;
+        if (payer !== undefined) keyLimits.sent(route.provider, key.id, route.id, payer, opts.input_tokens);
         const onResponse = (res) => {
           responded = true;
-          keyLimits.observe(route.provider, key.id, res);
+          keyLimits.observe(route.provider, key.id, res, { route: route.id, sentAt: sent.at });
         };
         try {
-          for await (const ev of mod.chat(entry.handle, request, signal, { route, key: key.key, now, onResponse })) {
+          for await (const ev of mod.chat(entry.handle, request, signal, { route, key: key.key, now, onResponse, cacheSalt: cacheSalt(route.provider, opts.probe === true ? PROBE_SOURCE : `a:${opts.account_id}`) })) {
             if (ev?.type === 'final') {
               final = ev;
               continue;
@@ -698,6 +707,14 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
             }
           }
         } catch (e) {
+          // A 5xx or a cut stream counts against the route; not our own abort, a refusal, a failed binding, or an
+          // unreachable provider (its forced re-check below marks the route down).
+          const failing = !signal?.aborted && e?.binding !== true && e?.unreachable !== true && (Number.isInteger(e?.http) ? e.http >= 500 : e?.code === 'error');
+          if (failing) {
+            rec.settled = true;
+            slow.failed(claim);
+          }
+          if (payer !== undefined && (failing || (e?.unreachable === true && !signal?.aborted))) own.failed(route.id, claim.source);
           // E5: no verdict. Refused before any write (unreachable, a local refusal) → the probe slot is freed with no bar. First, so
           // nothing below can leave the slot held.
           if (!rec.settled) {
@@ -714,18 +731,27 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           // A key the provider no longer accepts (R-P4): see keyAuthFailed.
           if (e?.http === 401 && opts.probe !== true) keyAuthFailed(route.provider, key.id, opts.account_id);
           // R-P7: a 429 from a module that did not hand over its headers still starts the key's back-off
-          if (e?.http === 429 && !responded) keyLimits.observe(route.provider, key.id, { status: 429, headers: {} });
+          if (e?.http === 429 && !responded) keyLimits.observe(route.provider, key.id, { status: 429, headers: {} }, { route: route.id, sentAt: sent.at });
           const pe = e instanceof ProviderError ? e : new ProviderError('error'); // usage unknown: the body may have been sent
           pe.key_id = key.id;
           throw pe;
         }
         if (!final) {
-          if (!rec.settled) ((rec.settled = true), slow.release(claim, { forwarded: true }));
+          rec.settled = true;
+          if (signal?.aborted) slow.release(claim, { forwarded: true });
+          else {
+            slow.failed(claim); // the stream ended with no final event: a cut answer
+            if (payer !== undefined) own.failed(route.id, claim.source);
+          }
           throw Object.assign(new ProviderError('error'), { key_id: key.id });
         }
         if (!rec.settled) {
           if (signal?.aborted) ((rec.settled = true), slow.release(claim, { forwarded: true })); // cut before a first token
           else verdict(); // a complete empty answer is a verdict too
+        }
+        if (!signal?.aborted) {
+          slow.answered(route.id);
+          if (payer !== undefined) own.answered(route.id, claim.source);
         }
         if (opts.probe !== true) {
           keyAnswered(route.provider, key.id, sent);
@@ -927,6 +953,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         grade: r.grade,
         status: statusOf(r.id),
         ...(slow.mode(r.id) === 'half_open' && statusOf(r.id) === 'up' ? { needs_probe: true } : {}), // E5: the next request is the route's one probe
+        ...(slow.mode(r.id) === 'probing' ? { probing: true } : {}), // status is down only while that one request runs
+        ...(slow.probeFailedAt(r.id) !== null ? { probe_failed_at: slow.probeFailedAt(r.id) } : {}),
         tools: r.tools,
         reasoning_effort: r.reasoning_effort, // the upstream model honours the request's reasoning_effort (constants.js)
         reasoning_efforts: r.reasoning_efforts, // the levels it takes; [] when none
@@ -941,6 +969,19 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     async countInput(_route, request) {
       return countInputUpperBound(request);
     },
+    /**
+     * R-P7: whether new requests of this account should take another route now, because its key for this one backs off
+     * after a 429, or it waits there for its own ones (rate-limits.js; nobody else is moved). No account (the open catalog): whether any key in use does, so nobody pays more than it shows.
+     */
+    rateLimited(routeArg, accountId) {
+      const r = routes.get(routeArg?.id);
+      const pool = r && keyPools.get(r.provider);
+      if (!pool) return false;
+      const ids = typeof accountId === 'string' ? [pool.keyIdFor(accountId)] : pool.describe().key_ids.filter((k) => k.in_use && !k.banned && !k.gone).map((k) => k.id);
+      return ids.some((id) => id && (keyLimits.blockedUntil(r.provider, id, r.id) > 0 || (typeof accountId === 'string' && keyLimits.ownWaitUntil(r.provider, id, r.id, accountId) > 0)));
+    },
+    /** Whether this account's own requests keep failing on this route (own-failures.js): it takes another one, if one passes. */
+    ownFailures: (routeArg, accountId) => typeof accountId === 'string' && routes.has(routeArg?.id) && own.away(routeArg.id, sourceOf(accountId)),
     supportsTools(routeArg) {
       return routes.get(routeArg?.id)?.tools === 'native';
     },
@@ -1029,6 +1070,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         if (rec.reported || rec.answered) return { counted: false, down: false }; // once per request; a first token came
         rec.reported = true;
         rec.settled = true; // a first token after this is too late to be a verdict
+        if (rec.claim.source !== PROBE_SOURCE) own.failed(id, rec.claim.source);
         return slow.firstTokenTimeout(rec.claim);
       }
       if (rec || typeof source !== 'string' || source.length === 0 || source.length > 256 || source === PROBE_SOURCE) return { counted: false, down: false };

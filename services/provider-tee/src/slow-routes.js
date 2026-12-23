@@ -14,6 +14,11 @@
 //              freed and that source does not probe again for one cool-down. A probe that was forwarded and ended with
 //              no verdict bars its source for one cool-down too (noVerdict), without counting toward the re-trip; one
 //              refused before forwarding frees its slot with no bar. Only failures inside the current cool-down count.
+// Failures (2026-12-22): an answer that ends in a provider error (5xx) or is cut mid-stream counts like a
+// first-token timeout, in the same window. An account can provoke errors with odd requests, so once an error is among what
+// counts it takes SLOW_ERROR_SOURCES accounts, or a failed probe of the gateway's own; also to stay down after the
+// cool-down. First-token timeouts alone keep SLOW_MIN_SOURCES. A busy route has a few now and then: a failure trips it only while at least one in FAIL_SHARE of the
+// requests in the window failed. On the half-open probe a failure is a failed probe.
 // Sources: an opaque per-account tag (never an account id in logs or describe()), and PROBE_SOURCE for requests on
 // the probe key (the gateway's probes): one more source, capped like any other, never barred, taking the same slot.
 // At most SLOW_SOURCES_KEPT sources per route and per map (oldest evicted).
@@ -24,21 +29,44 @@
 
 export const SLOW_TIMEOUTS = 3;
 export const SLOW_WINDOW_MS = 5 * 60_000;
+export const FAIL_SHARE = 4;
+const ANSWERS_KEPT = 1024; // per route, newest
 export const SLOW_MIN_SOURCES = 2;
+export const SLOW_ERROR_SOURCES = 3;
 export const SLOW_SOURCES_KEPT = 256;
 export const SLOW_COOLDOWN_MS = 5 * 60_000;
 export const SLOW_COOLDOWN_MAX_MS = 60 * 60_000;
 export const PROBE_SOURCE = 'gateway-probe';
 const PER_SOURCE = SLOW_TIMEOUTS - 1;
+/** Whether these sources, errors among them, are enough to take a route down. */
+const enoughErrors = (sources) => sources.size >= SLOW_ERROR_SOURCES || (sources.size >= SLOW_MIN_SOURCES && sources.has(PROBE_SOURCE));
+/** One more failure of a source at t; keeps the window. → how many are in it. */
+function add(m, source, t) {
+  const mine = [...(m.get(source) ?? []), t].slice(-PER_SOURCE);
+  m.delete(source);
+  m.set(source, mine);
+  return live(m, t);
+}
+function live(m, t) {
+  let total = 0;
+  for (const [k, times] of m) {
+    const kept = times.filter((at) => at > t - SLOW_WINDOW_MS);
+    if (kept.length === 0) m.delete(k);
+    else total += kept.length;
+  }
+  while (m.size > SLOW_SOURCES_KEPT) m.delete(m.keys().next().value);
+  return total;
+}
 
 export function createSlowRoutes({ now = Date.now, onDown = () => {}, onClose = () => {} } = {}) {
-  // route id → { timeouts: Map(source → [at]), downUntil, cooldown, gen, probing: ticket | 0, probeFails, noVerdict, gwPassAt }
+  // route id → { timeouts: Map(source → [at]), slow: the same without errors, downUntil, cooldown, gen, probing: ticket | 0, probeFails, probeErrors, probeFailedAt, noVerdict, gwPassAt }
   const st = new Map();
+  const answers = new Map(); // route id → [at] of complete answers in the window (for FAIL_SHARE)
   let tickets = 0;
   let gens = 0;
   const get = (id) => {
     let s = st.get(id);
-    if (!s) st.set(id, (s = { timeouts: new Map(), downUntil: 0, cooldown: 0, gen: 0, probing: 0, probeFails: new Map(), noVerdict: new Map() }));
+    if (!s) st.set(id, (s = { timeouts: new Map(), slow: new Map(), downUntil: 0, cooldown: 0, gen: 0, probing: 0, probeFails: new Map(), probeErrors: new Map(), probeFailedAt: null, noVerdict: new Map() }));
     return s;
   };
   const isTripped = (s) => s && s.cooldown > 0;
@@ -62,22 +90,28 @@ export function createSlowRoutes({ now = Date.now, onDown = () => {}, onClose = 
       /* monitoring and persistence never break a request */
     }
   };
-  const goDown = (id, s, cooldown) => {
+  const goDown = (id, s, cooldown, cause) => {
     s.cooldown = Math.min(cooldown, SLOW_COOLDOWN_MAX_MS);
     s.downUntil = now() + s.cooldown;
     s.gen = ++gens;
     s.probing = 0;
     s.probeFails = new Map();
+    s.probeErrors = new Map();
+    s.probeFailedAt = null;
     s.noVerdict = new Map();
     s.timeouts = new Map();
-    safe(onDown, id, { until: s.downUntil, cooldown_ms: s.cooldown });
+    s.slow = new Map();
+    safe(onDown, id, { until: s.downUntil, cooldown_ms: s.cooldown, cause });
     return true;
   };
-  const probeFailed = (id, s, source) => {
+  const probeFailed = (id, s, source, cause) => {
     const t = now();
     mark(prune(s.probeFails, s, t), source, t);
+    if (cause === 'errors') mark(s.probeErrors, source, t);
+    s.probeFailedAt = t;
     s.noVerdict.delete(source); // a no-verdict end later reported as a timeout is a failure
-    if (s.probeFails.size >= SLOW_MIN_SOURCES) return { counted: true, down: goDown(id, s, s.cooldown * 2) };
+    const errors = prune(s.probeErrors, s, t);
+    if ([...s.probeFails.keys()].filter((a) => !errors.has(a)).length >= SLOW_MIN_SOURCES || enoughErrors(s.probeFails)) return { counted: true, down: goDown(id, s, s.cooldown * 2, cause) };
     return { counted: true, down: false };
   };
 
@@ -95,6 +129,8 @@ export function createSlowRoutes({ now = Date.now, onDown = () => {}, onClose = 
       if (!isTripped(s)) return null;
       return now() < s.downUntil ? 'down' : s.probing ? 'probing' : 'half_open';
     },
+    /** When a half-open probe of this route last failed (ms), while it is not open again; else null. */
+    probeFailedAt: (id) => st.get(id)?.probeFailedAt ?? null,
     /** Before forwarding → a claim, or null: the route is down meanwhile (slot taken, or this source barred). */
     claim(id, source) {
       const s = st.get(id);
@@ -113,34 +149,37 @@ export function createSlowRoutes({ now = Date.now, onDown = () => {}, onClose = 
       safe(onClose, c.id);
       return true;
     },
+    /** A complete answer (FAIL_SHARE's other side). */
+    answered(id) {
+      const t = now();
+      const l = (answers.get(id) ?? []).filter((at) => at > t - SLOW_WINDOW_MS);
+      l.push(t);
+      answers.set(id, l.slice(-ANSWERS_KEPT));
+    },
+    /** The claim's request ended in a provider error or a cut stream. → { counted, down } */
+    failed(c) {
+      return this.firstTokenTimeout(c, 'errors');
+    },
     /** A first-token timeout on the claim's request. → { counted, down } */
-    firstTokenTimeout(c) {
+    firstTokenTimeout(c, cause = 'slow') {
       const id = c.id;
       const s = get(id);
       if (c.probe && s.probing === c.probe) {
         s.probing = 0; // freed whatever the outcome; the source cannot take it again this cool-down
-        return probeFailed(id, s, c.source);
+        return probeFailed(id, s, c.source, cause);
       }
       // a probe whose slot was already released (aborted, then reported) still counts, in the same cool-down only. Another
       // source may have claimed the freed slot meanwhile: if this report re-trips the route, that probe's verdict is then
       // ignored (its ticket no longer holds the slot); harmless, the route is down again either way.
-      if (c.probe && isTripped(s) && c.gen === s.gen) return probeFailed(id, s, c.source);
+      if (c.probe && isTripped(s) && c.gen === s.gen) return probeFailed(id, s, c.source, cause);
       if (isTripped(s)) return { counted: false, down: false }; // a request that started before the route went down
       const t = now();
-      const a = c.source;
-      const mine = (s.timeouts.get(a) ?? []).filter((at) => at > t - SLOW_WINDOW_MS);
-      mine.push(t);
-      s.timeouts.delete(a);
-      s.timeouts.set(a, mine.slice(-PER_SOURCE));
-      let total = 0;
-      for (const [k, times] of s.timeouts) {
-        const live = times.filter((at) => at > t - SLOW_WINDOW_MS);
-        if (live.length === 0) s.timeouts.delete(k);
-        else total += live.length;
-      }
-      while (s.timeouts.size > SLOW_SOURCES_KEPT) s.timeouts.delete(s.timeouts.keys().next().value);
-      if (s.timeouts.size === 0) return st.delete(id), { counted: true, down: false };
-      if (total >= SLOW_TIMEOUTS && s.timeouts.size >= SLOW_MIN_SOURCES) return { counted: true, down: goDown(id, s, SLOW_COOLDOWN_MS) };
+      const total = add(s.timeouts, c.source, t);
+      const slow = cause === 'errors' ? live(s.slow, t) : add(s.slow, c.source, t);
+      const trip = () => ({ counted: true, down: goDown(id, s, SLOW_COOLDOWN_MS, cause) });
+      if (slow >= SLOW_TIMEOUTS && s.slow.size >= SLOW_MIN_SOURCES) return trip();
+      const good = (answers.get(id) ?? []).filter((at) => at > t - SLOW_WINDOW_MS).length;
+      if (total >= SLOW_TIMEOUTS && enoughErrors(s.timeouts) && good <= total * (FAIL_SHARE - 1)) return trip();
       return { counted: true, down: false };
     },
     /** The request ended without a verdict: a probe frees its slot; forwarded → its source waits one cool-down. */

@@ -16,6 +16,27 @@ const Message = T.obj({
 /** A place in the account's finished requests: rows strictly before it in (finished_at, request_id) order. */
 const Cursor = T.obj({ finished_at: T.int(0), request_id: T.hex(16) });
 
+// v0.12: bounds and small shapes of the top-up ops.
+export const TOPUP = Object.freeze({ NETWORKS_MAX: 16, ASSETS_MAX: 16, DEPOSITS_MAX: 25, CURSOR_MAX: 512 });
+const matching = (re, why) => (v, p) => (typeof v === 'string' && re.test(v) ? v : T.lit(why)(Symbol(), p));
+const TopupId = matching(/^[a-z][a-z0-9-]{0,31}$/, 'a network id');
+const TopupAsset = matching(/^[A-Za-z0-9.]{1,16}$/, 'a token symbol');
+const TopupAddress = matching(/^[A-Za-z0-9:_-]{1,128}$/, 'an address');
+const Atomic = matching(/^(0|[1-9][0-9]{0,77})$/, 'a whole number as a decimal string');
+const Decimal = matching(/^(0|[1-9][0-9]{0,77})(\.[0-9]{1,30})?$/, 'a decimal string');
+/** v0.12: what a deposit is for its owner. Only `credited` is money, and only the ledger says it (I15). */
+export const TOPUP_STATUSES = Object.freeze(['seen', 'confirming', 'processing', 'queued', 'credited', 'checking', 'taken_back', 'failed', 'not_accepted']);
+/** Why a deposit waits or was not accepted. Codes only: a page says it in its own words, never in the payment service's. */
+export const TOPUP_REASONS = Object.freeze([
+  'limit', 'paused', // queued: credited by itself, at expected_at when that can be told
+  'price', 'verification', 'maturing', 'person', // processing, checking
+  'token_not_accepted', 'below_minimum', 'duplicate', 'not_assigned', 'nothing_received', 'refused', // not_accepted
+  'not_on_chain', // failed, taken_back
+]);
+/** How long a payment usually waits, by its size, smallest first; the last has no upper end (null). */
+const Tiers = T.arr(T.obj({ up_to_usd_micro: T.nullable(T.int(1)), expected_seconds: T.int(0) }), 8);
+export const TOPUP_NETWORK_STATES = Object.freeze(['ok', 'delayed', 'off']);
+
 export const OPS = Object.freeze({
   chat: {
     stream: true,
@@ -25,6 +46,10 @@ export const OPS = Object.freeze({
       max_tokens: T.opt(T.int(1, 1_000_000)),
       params: T.opt(T.obj({}, { open: true })),   // temperature, top_p, tools, tool_choice... (OpenAI names)
       task_id: T.opt(T.hex(16)),                   // agent request (G6, R-A2)
+      // v0.13: the highest price the client accepts (catalog fields and units; price_cached absent = price_in). The
+      // offering dearer now for any of them: refused with price_changed before admission, at no charge. An older gateway
+      // refuses the field (closed shape), so only a client that knows its gateway is v0.13 sends it.
+      max_price: T.opt(T.obj({ price_in: T.int(0), price_out: T.int(0), price_cached: T.opt(T.int(0)) })),
     }),
   },
   result: { payload: T.obj({ request_id: T.hex(16) }) },
@@ -67,6 +92,13 @@ export const OPS = Object.freeze({
   'session.end': { payload: T.obj({}) },    // sign out: the asking session ends; one already over gets the same answer
   'sessions.end_all': { payload: T.obj({}) }, // sign out everywhere: every session of the account ends, this one too
   limits: { payload: T.obj({}) },           // the limits this gateway enforces on the account
+  // v0.12 (crypto top-ups, R-B8). Session only, not charged, with their own rate limit. `topup.networks` answers
+  // enabled false on a gateway without top-ups; the others then get topup_unavailable, as they do while the payment
+  // service cannot be used. An address is one the gateway checked itself against the owner's key.
+  'topup.networks': { payload: T.obj({}) },
+  'topup.address': { payload: T.obj({ network: TopupId }) },
+  'topup.deposits': { payload: T.obj({ cursor: T.opt(T.nonEmpty(TOPUP.CURSOR_MAX)) }) }, // newest first; cursor = the `next` before
+  'topup.transfer': { payload: T.obj({ network: T.oneOf('solana') }) }, // what a wallet transfer needs from the chain now
 });
 
 export function checkOpPayload(op, payload) {
@@ -106,6 +138,9 @@ export function nearestEffort(effort, levels) {
 const OfferingShape = T.obj({
   id: T.nonEmpty(128), model: T.nonEmpty(256), tier: T.oneOf('standard', 'fast', 'unrestricted'),
   price_in: T.int(0), price_out: T.int(0),     // USD micro per 1M tokens
+  // v0.13 (version-gated): the price of input tokens the provider read from its prompt cache, at most price_in.
+  // Absent = cached input costs price_in. All three are the price of the route in use now and may change with it.
+  price_cached: T.opt(T.int(0)),
   default_max_tokens: T.int(1), min_grade: T.oneOf('e2e', 'relay'),
   available: T.bool(), tools: T.bool(),        // tools: routes pass tool calls (R-A4)
   tools_mode: T.opt(T.oneOf(...TOOLS_MODES)),
@@ -131,6 +166,7 @@ const OfferingShape = T.obj({
 });
 const Offering = (v, p) => {
   OfferingShape(v, p);
+  if (v.price_cached !== undefined && v.price_cached > v.price_in) throw new ProtocolError('bad_request', `${p}.price_cached: above price_in`);
   if (v.tools_mode !== undefined && v.tools !== (v.tools_mode === 'native')) throw new ProtocolError('bad_request', `${p}.tools: must equal tools_mode === 'native'`);
   if (v.reasoning_efforts) {
     const own = REASONING_EFFORTS.filter((x) => v.reasoning_efforts.includes(x));
@@ -156,7 +192,8 @@ export const loginMethodsFor = (methods, proto) => (methods ?? []).filter((m) =>
 /** Result shapes ('result' frame d). */
 export const RESULTS = Object.freeze({
   catalog: T.obj({ offerings: T.arr(Offering, 1024) }),
-  account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16) }),
+  // owed_usd_micro (v0.12): how far below zero the balance is, only when it is (a top-up was taken back); the balance then reads 0.
+  account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), owed_usd_micro: T.opt(T.int(1)), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16) }),
   task: T.obj({ task_id: T.hex(16), budget_cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0), closed: T.bool() }),
   // v0.5: op task.get. Integer USD micro-units; no content, no request ids.
   'task.status': T.obj({ cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0), status: T.oneOf('open', 'closed') }),
@@ -184,10 +221,11 @@ export const RESULTS = Object.freeze({
       request_id: T.hex(16), offering: T.nullable(T.str(200)), started_at: T.int(0), finished_at: T.int(0),
       tokens_in: T.int(0), tokens_out: T.int(0), charge: T.int(0), outcome: T.oneOf('settled', 'unverified', 'refused', 'restart'),
       refund_pending: T.bool(),
+      tokens_cached: T.opt(T.int(0)), // v0.13: the part of tokens_in charged at the cached price (price_cached)
     }), LIMITS.ACCOUNT_LIST_MAX),
     next: T.nullable(Cursor),
   }),
-  'credits.list': T.obj({ credits: T.arr(T.obj({ amount: T.int(1), at: T.int(0) }), LIMITS.ACCOUNT_LIST_MAX), more: T.bool() }),
+  'credits.list': T.obj({ credits: T.arr(T.obj({ amount: T.int(1), at: T.int(0), taken_back: T.opt(T.int(1)) }), LIMITS.ACCOUNT_LIST_MAX), more: T.bool() }),
   'sessions.list': T.obj({ sessions: T.arr(T.obj({ signed_in_at: T.int(0), expires_at: T.int(0), current: T.bool() }), LIMITS.ACCOUNT_LIST_MAX), more: T.bool() }),
   'session.end': T.obj({ ended: T.bool() }),
   'sessions.end_all': T.obj({ ended: T.int(0) }),
@@ -196,6 +234,35 @@ export const RESULTS = Object.freeze({
     first_token_timeout_ms: T.int(1), total_timeout_ms: T.int(1), max_request_bytes: T.int(1),
     session_ttl_ms: T.int(1),
   }),
+  // v0.12 (crypto top-ups). up false: the payment service does not answer now (then networks is what the gateway last
+  // knew, every one `off`, or empty). Contracts and decimals are the measured config's, never the service's word.
+  // paused: the operator stopped crediting: what arrives is queued until it goes on.
+  // at_once_usd_micro: what one deposit is credited in 24 h at most; the rest follows by itself, in parts.
+  // min_usd_micro: the minimum a page states before a payment. What arrives is credited at its value also
+  // below it; only less than dust_usd_micro, or than the token's minimum_atomic, is not.
+  'topup.networks': T.obj({
+    enabled: T.bool(), up: T.bool(), paused: T.bool(), at_once_usd_micro: T.nullable(T.int(1)), min_usd_micro: T.nullable(T.int(1)), dust_usd_micro: T.nullable(T.int(1)),
+    networks: T.arr(T.obj({
+      network: TopupId, name: T.nonEmpty(64), family: TopupId, chain_id: T.nullable(T.int(1)), state: T.oneOf(...TOPUP_NETWORK_STATES),
+      expected_seconds: T.nullable(T.int(0)), credit_tiers: Tiers,
+      assets: T.arr(T.obj({ asset: TopupAsset, contract: T.nullable(TopupAddress), decimals: T.int(0, 30), minimum_atomic: Atomic, stable: T.bool(), program: T.opt(T.oneOf('token-2022')) }), TOPUP.ASSETS_MAX),
+    }), TOPUP.NETWORKS_MAX),
+  }),
+  // credit_tiers: this account's own, payments of it that are still open already counted; empty: not known now.
+  'topup.address': T.obj({ network: TopupId, family: TopupId, address: TopupAddress, credit_tiers: Tiers }),
+  // credited_usd_micro is the amount the ledger added (null until it did), never the service's figure; a queued deposit
+  // may have a part of it already. expected_at: about when the rest is credited; expected_seconds: the usual wait on
+  // the network for one that is on its way.
+  'topup.deposits': T.obj({
+    deposits: T.arr(T.obj({
+      id: T.nonEmpty(128), network: TopupId, asset: T.nullable(TopupAsset), amount: T.nullable(Decimal), txid: T.nullable(TopupAddress),
+      status: T.oneOf(...TOPUP_STATUSES), confirmations: T.nullable(T.int(0)), confirmations_required: T.nullable(T.int(0)),
+      seen_at: T.nullable(T.int(0)), credited_usd_micro: T.nullable(T.int(1)), credited_at: T.nullable(T.int(0)),
+      reason: T.nullable(T.oneOf(...TOPUP_REASONS)), expected_seconds: T.nullable(T.int(0)), expected_at: T.nullable(T.int(0)), total_usd_micro: T.nullable(T.int(1)),
+    }), TOPUP.DEPOSITS_MAX),
+    next: T.nullable(T.nonEmpty(TOPUP.CURSOR_MAX)),
+  }),
+  'topup.transfer': T.obj({ network: T.oneOf('solana'), blockhash: matching(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/, 'a blockhash'), last_valid_block_height: T.int(1) }),
   session: T.obj({ session: T.nonEmpty(4096), expires_at: T.int(0), account_id: T.nonEmpty(128), created: T.opt(T.bool()) }),
 });
 export const RESULT_OF = Object.freeze({
@@ -205,9 +272,12 @@ export const RESULT_OF = Object.freeze({
   'evidence.get': 'evidence.part',
   'usage.list': 'usage.list',
   'credits.list': 'credits.list', 'sessions.list': 'sessions.list', 'session.end': 'session.end', 'sessions.end_all': 'sessions.end_all', limits: 'limits',
+  'topup.networks': 'topup.networks', 'topup.address': 'topup.address', 'topup.deposits': 'topup.deposits', 'topup.transfer': 'topup.transfer',
 });
+/** v0.12: the top-up ops. */
+export const TOPUP_OPS = Object.freeze(['topup.networks', 'topup.address', 'topup.deposits', 'topup.transfer']);
 /** v0.11: ops that take a session credential only (an API key gets session_required). */
-export const SESSION_OPS = Object.freeze(['usage.list', 'credits.list', 'sessions.list', 'session.end', 'sessions.end_all']);
+export const SESSION_OPS = Object.freeze(['usage.list', 'credits.list', 'sessions.list', 'session.end', 'sessions.end_all', ...TOPUP_OPS]);
 /**
  * Compatibility (v0.4, 2026-12-15): result fields added after v0.3, with the minor version that added them.
  * Path segments: a key, or '*' for every element of an array. A gateway strips, for a client of version p, every
@@ -215,10 +285,13 @@ export const SESSION_OPS = Object.freeze(['usage.list', 'credits.list', 'session
  * so every shape stays closed per version. Every future result field is added here.
  */
 export const RESULT_FIELDS_SINCE = Object.freeze({
-  catalog: [{ path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }],
+  account: [{ path: ['owed_usd_micro'], since: 12 }],
+  'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }],
+  catalog: [{ path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }],
+  'usage.list': [{ path: ['entries', '*', 'tokens_cached'], since: 13 }],
 });
 /** Ops added after v0.3 (a gateway refuses them from an older client with unknown_op). */
-export const OPS_SINCE = Object.freeze({ 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11 });
+export const OPS_SINCE = Object.freeze({ 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11, 'topup.networks': 12, 'topup.address': 12, 'topup.deposits': 12, 'topup.transfer': 12 });
 /** Whether a client of protocol minor version `proto` may use op (gateway: otherwise answer unknown_op). */
 export const opAllowed = (op, proto) => Object.hasOwn(OPS, op) && (OPS_SINCE[op] ?? 0) <= proto;
 

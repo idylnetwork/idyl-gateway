@@ -51,6 +51,13 @@ export const ERROR_CODES = Object.freeze({
   cap_below_used: { where: 'gateway', retry: 'ask', rule: 'R-A2/I9 (task.update below spent + held)' },
   // v0.11 (account console): the ops only a signed-in person may use, content-free.
   session_required: { where: 'gateway', retry: 'no', rule: 'R-B1 (this op takes a sign-in session, not an API key)' },
+  // v0.12 (crypto top-ups): top-ups are off here, the payment service cannot be used now, or it gave an answer the
+  // gateway refused (an address without a valid proof, or a changed one). Nothing else is affected.
+  topup_unavailable: { where: 'gateway', retry: 'later', rule: 'R-B8 (crypto top-ups)' },
+  // no new deposit address for this account or network today; the ones it has stay good
+  topup_address_limit: { where: 'gateway', retry: 'later', rule: 'R-B8 (crypto top-ups)' },
+  // v0.13: the offering now costs more than the request's max_price; before admission, content-free.
+  price_changed: { where: 'gateway', retry: 'ask', rule: 'R-C1 (read the catalog again)' },
   internal: { where: 'gateway', retry: 'new_id', rule: 'protocol' },
   // Client-side stream checks.
   cut: { where: 'client', retry: 'new_id', rule: 'R-G8' },
@@ -68,6 +75,9 @@ export const ERROR_CODES_SINCE = Object.freeze({
   task_closed: { since: 5, fallback: 'bad_request' },
   cap_below_used: { since: 5, fallback: 'bad_request' },
   session_required: { since: 11, fallback: 'bad_request' },
+  topup_unavailable: { since: 12, fallback: 'internal' },
+  topup_address_limit: { since: 12, fallback: 'internal' },
+  price_changed: { since: 13, fallback: 'bad_request' },
 });
 /** The code a client of protocol minor version `proto` is sent for `code` (itself, or the fallback it knows). */
 export const errorCodeFor = (code, proto) => {

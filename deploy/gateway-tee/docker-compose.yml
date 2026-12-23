@@ -28,6 +28,7 @@ services:
       - IDYL_ALERT_WEBHOOK=${IDYL_ALERT_WEBHOOK}
       - IDYL_PROVIDER_PRICES=${IDYL_PROVIDER_PRICES}
       - IDYL_MAIL_KEY=${IDYL_MAIL_KEY}
+      - IDYL_TOPUP_KEY=${IDYL_TOPUP_KEY}
     ulimits:
       core: 0
     mem_limit: 3g

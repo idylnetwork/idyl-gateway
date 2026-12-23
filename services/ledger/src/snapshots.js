@@ -399,7 +399,8 @@ export async function restoreFromSink({ dir, sink, key, anchor, now = Date.now()
  * Where the chain breaks (a note missing or pruned) the versions from the snapshot up to the break are listed in
  * `missing` = { from, to } (inclusive): the list is then incomplete, and says so. `unverified_accounts` = accounts named by any note of a
  * missing version (a hint only; the true note may be absent).
- * Returns { accounts, complete, missing, unverified_accounts, ancestry_verified }. Throws snapshot_not_in_history
+ * `several_paths`: more than one history fits; the accounts of all of them are listed.
+ * Returns { accounts, complete, missing, unverified_accounts, ancestry_verified, bad_notes, several_paths }. Throws snapshot_not_in_history
  * when the chain reaches the snapshot's n with another hash (the snapshot was never part of the anchored history).
  */
 export async function changedAccountsSince({ sink, key, to, head }) {
@@ -418,21 +419,25 @@ export async function changedAccountsSince({ sink, key, to, head }) {
     byN.get(x.n).push(x);
   }
   const accounts = new Set();
-  let want = head.hash;
+  // a hash covers the state alone, so a cut history can hold the same state under the same number: every note that fits is
+  // followed, and the list names a few accounts too many rather than one too few
+  let several = false;
+  let want = new Set([head.hash]);
   let i = head.n;
   for (; i > to.n; i--) {
-    const c = (byN.get(i) ?? []).find((x) => x.hash === want);
-    if (!c) break;
-    for (const a of c.accounts) accounts.add(a);
-    want = c.prev_hash;
+    const fit = (byN.get(i) ?? []).filter((x) => want.has(x.hash));
+    if (!fit.length) break;
+    for (const c of fit) for (const a of c.accounts) accounts.add(a);
+    want = new Set(fit.map((c) => c.prev_hash));
+    several ||= want.size > 1;
   }
-  if (i === to.n && want !== to.hash) throw bad('snapshot_not_in_history', `the anchored version ${to.n} has another hash than the snapshot`);
+  if (i === to.n && !want.has(to.hash)) throw bad('snapshot_not_in_history', `the anchored version ${to.n} has another hash than the snapshot`);
   // versions to.n+1 .. i have no note on the anchored chain
   const missing = i > to.n ? { from: to.n + 1, to: i } : null;
   const unverified = new Set();
   for (let j = to.n + 1; j <= i; j++) for (const x of byN.get(j) ?? []) for (const a of x.accounts) unverified.add(a);
   for (const a of accounts) unverified.delete(a);
-  return { accounts: [...accounts].sort(), complete: !missing, missing, unverified_accounts: [...unverified].sort(), ancestry_verified: i === to.n, bad_notes };
+  return { accounts: [...accounts].sort(), complete: !missing, missing, unverified_accounts: [...unverified].sort(), ancestry_verified: i === to.n, bad_notes, several_paths: several };
 }
 
 /**
@@ -485,6 +490,7 @@ export async function prepareRollback({ dir, sealed, key, anchor, sink, now = Da
     changed.warnings.push(hashes > 1 ? `ancestry unproven: ${hashes} snapshots at n=${v.n}, accepted explicitly` : `ancestry unproven: the change notes do not reach n=${v.n}`);
   }
   if (changed.bad_notes) changed.warnings.push(`${changed.bad_notes} change notes could not be opened (wrong key or tampered)`);
+  if (changed.several_paths) changed.warnings.push('more than one history fits the change notes (an earlier rollback left versions with the same number and state): the accounts of all of them are listed, some may be unchanged');
   const writer = newWriterKey();
   writeFileDurable(path.join(dir, RESTORE_MARKER), JSON.stringify({ kind: 'rollback', from_epoch: head.epoch, from_n: head.n, from_hash: head.hash, n: v.n, hash: v.hash, writer_pub: writer.pub, snapshot_at: v.created_at, created_at: now }));
   writeFileDurable(path.join(dir, 'writer.json'), JSON.stringify({ seed: writer.seed, pub: writer.pub }));

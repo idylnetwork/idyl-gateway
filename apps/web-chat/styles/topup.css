@@ -1,0 +1,145 @@
+/* Billing: add funds with crypto (topup-view.js). Gold only on the one main button: warnings and states are calm. */
+.tu-card { gap: 20px; scroll-margin: 16px; }
+.tu-card > .ac-heading { width: 100%; }
+.tu-card > .ac-heading h2 { width: auto; }
+.tu-panel, .tu-history { width: 100%; }
+.tu-panel { display: flex; flex-direction: column; gap: 20px; }
+.tu-panel > :empty { display: none; }
+.tu-panel h3, .tu-panel h4 { margin: 0; font: 500 14px/1.4 var(--font-ui); color: var(--bone); }
+.tu-panel :is(h3, h4):focus { outline: none; }
+.tu-mark, .tu-check, .tu-notice { flex: none; width: 24px; height: 24px; color: var(--bone-2); }
+.tu-mark .line, .tu-check .line, .tu-notice .line { fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linejoin: round; stroke-linecap: round; }
+.tu-mark .fill { fill: currentColor; }
+
+/* coins and networks */
+.tu-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-top: 12px; }
+.tu-tiles.is-networks { grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); }
+.tu-tile { display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 56px; padding: 8px 14px; border: 1px solid var(--line-strong); border-radius: 12px; background: none; color: var(--bone); font: 500 14.5px/1.3 var(--font-ui); text-align: left; cursor: pointer; transition: border-color .15s, background .15s; }
+.tu-tile small { display: block; color: var(--mute); font-size: 12px; font-weight: 400; }
+.tu-tile .tu-time { margin-left: auto; white-space: nowrap; }
+.tu-tile:hover { border-color: var(--mute); background: #ffffff05; }
+.tu-tile[aria-pressed=true] { border-color: var(--bone); background: #ffffff0a; }
+.tu-tile[aria-pressed=true] .tu-mark { color: var(--bone); }
+.tu-second .muted { margin-top: 2px; }
+
+/* where to send */
+.tu-bar-top { display: flex; align-items: center; gap: 12px; }
+.tu-bar-top .tu-mark { width: 30px; height: 30px; }
+.tu-bar-top .btn-ghost { margin-left: auto; }
+.tu-panel .tu-title { font: 400 21px/1.3 var(--font-ui); letter-spacing: -.02em; }
+.tu-title strong { font-weight: 600; }
+.tu-warning { display: flex; gap: 12px; padding: 14px 16px; border: 1px solid var(--line-strong); border-radius: 12px; color: var(--bone-2); font-size: 13.5px; }
+.tu-warning strong { color: var(--bone); font-weight: 600; }
+.tu-notice { width: 20px; height: 20px; color: var(--bone); }
+.tu-address { display: grid; grid-template-columns: 208px minmax(0, 1fr); gap: 24px; align-items: center; }
+.tu-qrbox { width: 208px; height: 208px; border-radius: 12px; background: #ffffff08; }
+.tu-qr { display: block; width: 100%; height: 100%; border-radius: 12px; background: #fff; }
+.tu-qr path { fill: #000; }
+.tu-own { display: flex; flex-direction: column; align-items: start; gap: 12px; min-width: 0; }
+.tu-own:only-child { grid-column: 1 / -1; }
+.tu-value { min-height: 1.6em; font-size: 16px; line-height: 1.6; color: var(--bone-2); user-select: all; overflow-wrap: anywhere; }
+.tu-value b { white-space: nowrap; font-weight: 600; color: var(--bone); }
+.tu-own .btn-gold, .tu-ghost { min-width: 176px; height: 44px; }
+.tu-ghost { border-radius: 999px; background: #ffffff08; }
+.tu-own .tu-check { width: 18px; height: 18px; margin-left: -4px; color: inherit; }
+.tu-code { font-size: 12px; font-weight: 400; user-select: all; overflow-wrap: anywhere; }
+
+/* the payment on its way */
+.tu-livebox { display: grid; gap: 8px; min-height: 76px; }
+.tu-live { display: flex; align-items: flex-start; gap: 14px; padding: 14px 16px; border-radius: 12px; background: var(--ink-950); font-size: 13.5px; }
+.tu-live > div { flex: 1; display: grid; gap: 4px; min-width: 0; }
+.tu-live-title { font-size: 14.5px; font-weight: 500; }
+.tu-live strong { font-weight: 600; }
+.tu-live .btn-ghost { align-self: center; }
+.tu-live.is-ok { align-items: center; }
+.tu-live.is-ok .tu-check { width: 28px; height: 28px; color: var(--meadow); }
+.tu-live.is-bad .tu-notice { color: #ffac96; }
+.tu-pulse { flex: none; width: 8px; height: 8px; margin: 7px 6px; border-radius: 50%; background: var(--bone-2); }
+.tu-steps { display: flex; justify-content: space-between; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; font-size: 12.5px; color: var(--mute); }
+.tu-steps .is-now { color: var(--bone); font-weight: 500; }
+.tu-steps .is-done { color: var(--bone-2); }
+.tu-bar { display: block; width: 100%; height: 4px; margin-bottom: 6px; border: 0; border-radius: 4px; overflow: hidden; appearance: none; background: var(--line-strong); }
+.tu-bar::-webkit-progress-bar { background: var(--line-strong); }
+.tu-bar::-webkit-progress-value { background: var(--bone-2); border-radius: 4px; transition: width .6s var(--ease); }
+.tu-bar::-moz-progress-bar { background: var(--bone-2); border-radius: 4px; }
+@media (prefers-reduced-motion: no-preference) {
+  .tu-pulse { animation: wc-pulse 2.4s ease-in-out infinite; }
+  .tu-live.is-ok { animation: tu-in .4s var(--ease); }
+}
+@keyframes tu-in { from { opacity: 0; transform: translateY(4px); } }
+
+/* what to expect */
+.tu-cells { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 18px 24px; margin: 0; padding-top: 18px; border-top: 1px solid var(--line); }
+.tu-cells dt { color: var(--mute); font-size: 12.5px; }
+.tu-cells dd { margin: 2px 0 0; font-weight: 500; }
+.tu-cells small { display: block; color: var(--mute); font-size: 12.5px; font-weight: 400; line-height: 1.45; }
+.tu-times { display: grid; }
+.tu-all > summary, .tu-folded > summary { width: fit-content; cursor: pointer; }
+.tu-all > summary { color: var(--bone-2); font-size: 13px; }
+.tu-all > :nth-child(2) { margin-top: 10px; }
+.tu-all p { font-size: 13px; }
+.tu-folded > summary { font: 550 16px/1.4 var(--font-ui); letter-spacing: -.015em; }
+.tu-folded { display: block; }
+.tu-folded:not([open]) { padding-block: 18px; }
+.tu-folded > summary + .muted { margin: 10px 0; }
+
+/* from a wallet */
+.tu-note, .ac-body .tu-note[role=status] { color: var(--bone); }
+.tu-note:empty { display: none; }
+.tu-note[role=alert] { color: #ffac96; }
+div.tu-note { display: grid; gap: 10px; justify-items: start; }
+.tu-pay { display: flex; flex-direction: column; align-items: start; gap: 14px; padding-top: 18px; border-top: 1px solid var(--line); }
+.tu-pay dd .tu-code { display: block; }
+.tu-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 12px; align-items: end; width: 100%; }
+.tu-fields label { display: grid; gap: 6px; color: var(--bone-2); font-size: 13px; }
+.tu-fields :is(input, select) { height: 44px; min-width: 0; width: 100%; padding: 0 12px; color: var(--bone); border: 1px solid var(--line-strong); border-radius: 10px; background: var(--ink-950); font: inherit; font-size: 16px; }
+.tu-fields [aria-invalid] { border-color: #ffac96; }
+.tu-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+
+/* every payment so far */
+.tu-history { display: grid; gap: 14px; justify-items: start; }
+.tu-rows { width: 100%; margin: 0; padding: 0; list-style: none; }
+.tu-row { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; gap: 2px 14px; padding: 14px 0; }
+.tu-row + .tu-row { border-top: 1px solid var(--line); }
+.tu-row > .tu-mark { margin-top: 8px; }
+.tu-row strong { font-weight: 550; }
+.tu-when, .tu-status, .tu-why { font-size: 12.5px; color: var(--mute); }
+.tu-when a { white-space: nowrap; }
+.tu-worth { text-align: right; }
+.tu-worth .tnum { font-weight: 550; }
+.tu-status::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 7px; vertical-align: 2px; border-radius: 50%; background: currentColor; }
+.tu-status.is-wait { color: var(--bone-2); }
+.tu-status.is-ok { color: var(--meadow); }
+.tu-status.is-bad { color: #ffac96; }
+.tu-why { grid-column: 2 / -1; color: var(--bone-2); }
+@container (max-width: 600px) {
+  .tu-panel { gap: 16px; }
+  .tu-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .tu-tiles.is-networks { grid-template-columns: minmax(0, 1fr); }
+  .tu-tiles:not(.is-networks) .tu-tile { flex-direction: column; justify-content: center; gap: 6px; min-height: 76px; padding: 10px 4px; text-align: center; }
+  .tu-panel .tu-title { font-size: 18px; }
+  /* on a phone: address, what happens with the payment, what to expect, then the QR code (for a second device) */
+  .tu-place, .tu-address { display: contents; }
+  .tu-place > .ac-problem { order: 0; }
+  .tu-livebox { order: 1; }
+  .tu-facts { order: 2; }
+  .tu-qrbox { order: 3; }
+  .tu-paybox, .tu-facts ~ * { order: 4; }
+  .tu-own .btn-gold, .tu-ghost { width: 100%; }
+  .tu-value { min-height: 3.2em; }
+  .tu-cells { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 16px; }
+  .tu-cells > :has(.tu-times) { grid-column: 1 / -1; }
+  .tu-qrbox { margin: 0 auto; }
+  .tu-fields { grid-template-columns: minmax(0, 1fr); }
+  .tu-live.is-ok { flex-wrap: wrap; }
+  .tu-live.is-ok > div { flex-basis: 180px; }
+  .tu-live.is-ok .btn-ghost { margin-left: 42px; }
+  .tu-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .tu-row > .tu-mark { display: none; }
+  .tu-why { grid-column: 1 / -1; }
+}
+/* beside the open form, the top bar's own button would only repeat it */
+.wc-app:has(#add-balance) .wc-add { display: none; }
+.tu-agree { display: flex; flex-direction: column; align-items: start; gap: 14px; }
+.tu-tick { display: flex; align-items: start; gap: 12px; font-size: 14px; line-height: 1.55; }
+.tu-tick input { flex: none; width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--gold); }

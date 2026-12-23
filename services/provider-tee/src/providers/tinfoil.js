@@ -123,14 +123,14 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
       return { machines: results };
     },
 
-    chat(handle, req, signal, { key, onResponse }) {
+    chat(handle, req, signal, { key, onResponse, cacheSalt }) {
       return (async function* () {
         // Policy 2026-12-15 (11): Tinfoil is used for model question and answer only; a paid extra (web search,
         // documents, any non-function tool) is refused before any POST, so Tinfoil's export covers all it bills.
         if (paidExtra(req)) throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 });
         const effort = req?.reasoning_effort;
         if (effort !== undefined && !EFFORTS.includes(effort)) throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 });
-        const body = Buffer.from(JSON.stringify(upstreamBody(req, handle.upstream, effort === undefined ? {} : { reasoning_effort: effort })));
+        const body = Buffer.from(JSON.stringify(upstreamBody(req, handle.upstream, { ...(effort === undefined ? {} : { reasoning_effort: effort }), ...(cacheSalt ? { cache_salt: cacheSalt } : {}) })));
         let res;
         try {
           res = await request(`https://${handle.host}/v1/chat/completions`, {

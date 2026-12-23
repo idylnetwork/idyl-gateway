@@ -9,9 +9,9 @@
 //   that object (reviews 58, 59); the measured config (default config/gateway.json) must be ready to serve (C4,
 //   checkGatewayConfig below).
 // --prices <file> (gateway, required): IDYL's PRIVATE cost-price file, the same JSON as the IDYL_PROVIDER_PRICES CVM
-//   secret (route id -> { in_usd_micro_per_m, out_usd_micro_per_m }; env.js parseProviderPrices). It lives outside the
+//   secret (route id -> { in_usd_micro_per_m, out_usd_micro_per_m, cached_in_usd_micro_per_m? }; env.js parseProviderPrices). It lives outside the
 //   repository (private release tooling, policy 2026-12-16) and is never committed or printed. With it, R-C1 is
-//   checked as main.js boots: every catalog route priced, no offering below its dearest route. Without it the gate
+//   checked as main.js boots: every catalog route priced, no route sold below its cost. Without it the gate
 //   refuses (prices_missing); --rehearsal skips that check and says so.
 // anchor: the same for deploy/anchor-tee (renderAnchorCompose, canonicalAnchorAppCompose, config/anchor.json), and
 //   the anchor's release keys must equal the gateway config's (--gateway-config, default config/gateway.json).
@@ -25,6 +25,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkCompose, composeDigest, composeCodeSha256, parseProviderPrices } from '../../services/gateway-tee/src/env.js';
 import { mailerConfigProblem } from '../../services/gateway-tee/src/mailer.js';
+import { topupConfigProblem } from '../../services/gateway-tee/src/topup/config.js';
 import { googleConfigProblem } from '../../services/gateway-tee/src/google.js';
 import { mainName, extraNames } from '../../services/gateway-tee/src/extra-names.js';
 
@@ -126,18 +127,20 @@ async function catalogCostProblems(config, prices) {
   }
   return [
     ...unpricedRoutes(config.catalog, prices).map((u) => `route_price_missing: offering ${u.offering.slice(0, 80)} route ${u.route.slice(0, 80)} has no price in the --prices file (main.js refuses boot)`),
-    ...catalog.belowCost.map((id) => `offering_below_cost: offering ${id.slice(0, 80)} is priced below its dearest route (R-C1)`),
+    ...catalog.belowCost.map((id) => `offering_below_cost: offering ${id.slice(0, 80)} sells a route below its cost (R-C1)`),
+    ...catalog.cachedBelowCost.map((id) => `cached_price_below_cost: offering ${id.slice(0, 80)} sells cached input below its cost, or its route has no cached_in_usd_micro_per_m in the --prices file (R-C1)`),
   ];
 }
 
 /**
  * Sell prices are set by the owners (R1) and committed in the measured config; until then price_in / price_out are
- * null. One line per offering without a price above 0 in both directions (nothing is free, policy 2026-12-19).
+ * null. One line per offering without a price above 0 in both directions, its own or a route's (nothing is free, policy
+ * 2026-12-19). price_cached is optional, but never 0 or null.
  */
 export function missingSellPrices(config) {
   const set = (v) => Number.isFinite(v) && v > 0;
   return (Array.isArray(config?.catalog) ? config.catalog : [])
-    .filter((o) => !set(o?.price_in) || !set(o?.price_out))
+    .filter((o) => [o, ...Object.values(o?.route_prices ?? {})].some((p) => !set(p?.price_in) || !set(p?.price_out) || (p.price_cached !== undefined && !set(p.price_cached))))
     .map((o) => `offering_price_missing: offering ${String(o?.id).slice(0, 80)} has no sell price (price_in, price_out in the measured config; the owners set it, never a guess)`);
 }
 
@@ -153,15 +156,31 @@ export function readPricesFile(file) {
   try {
     return { prices: parseProviderPrices(text) };
   } catch {
-    return { problem: 'prices_bad: the --prices file is not a JSON map of route id to { in_usd_micro_per_m, out_usd_micro_per_m } (env.js parseProviderPrices)' };
+    return { problem: 'prices_bad: the --prices file is not a JSON map of route id to { in_usd_micro_per_m, out_usd_micro_per_m, cached_in_usd_micro_per_m? } (env.js parseProviderPrices)' };
   }
+}
+
+/** R-C3: every fast offering counts as fast by the speeds of the release (route_speeds), or it would start unavailable. */
+export async function fastProblems(config, now = Date.now()) {
+  const { createFastCheck, routeSpeedsOf } = await import('../../services/gateway-tee/src/fast.js');
+  const { loadCatalog } = await import('../../services/gateway-tee/src/routing.js');
+  let released;
+  let catalog;
+  try {
+    released = routeSpeedsOf(config);
+    catalog = loadCatalog(config.catalog);
+  } catch (e) {
+    return String(e?.message).startsWith('route_speeds_bad') ? [e.message] : []; // a bad catalog is named by the other checks
+  }
+  const fast = createFastCheck({ catalog, measured: () => null, released, now: () => now });
+  return [...catalog.values()].filter((o) => o.tier === 'fast' && !o.routes.some((id) => fast.qualifies(o, id))).map((o) => `fast_not_measured: offering ${o.id} has no measured speed (route_speeds, at most 30 days old) that beats its standard offering's usual route`);
 }
 
 /**
  * C4: the measured gateway config is ready to serve. Codes: routes_empty, release_keys_empty, catalog_route_unknown,
  * anchor_url_placeholder, tls_domain_placeholder, email_without_mailer, mailer_bad, route_price_in_config, offering_price_missing
  * (R-C1 is then judged only once every offering has its sell price), and R-C1 against
- * `prices` (the parsed --prices file: prices_missing without it, route_price_missing, offering_below_cost). With
+ * `prices` (the parsed --prices file: prices_missing without it, route_price_missing, offering_below_cost, cached_price_below_cost), and route_preference_bad. With
  * { rehearsal: true } the two placeholder address checks, and prices_missing, are returned in `skipped` instead (dev only).
  */
 export async function checkGatewayConfig(config, { rehearsal = false, prices = null, pricesProblem = null } = {}) {
@@ -198,6 +217,14 @@ export async function checkGatewayConfig(config, { rehearsal = false, prices = n
   if (mail) problems.push(mail);
   const google = googleConfigProblem(config); // google_bad
   if (google) problems.push(google);
+  const topup = topupConfigProblem(config); // topup_bad
+  if (topup) problems.push(topup);
+  try {
+    (await import('../../services/gateway-tee/src/routing.js')).routePreferenceOf(config);
+  } catch (e) {
+    problems.push(e.message); // route_preference_bad
+  }
+  if (routes.length > 0) problems.push(...(await fastProblems(config)));
   const unsold = missingSellPrices(config);
   problems.push(...unsold);
   const noPrices = pricesProblem ?? (prices ? null : readPricesFile(undefined).problem);

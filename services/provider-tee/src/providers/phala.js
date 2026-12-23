@@ -267,10 +267,11 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
       }
     },
 
-    chat(handle, req, signal, { key, now = Date.now, onResponse } = {}) {
+    chat(handle, req, signal, { key, now = Date.now, onResponse, cacheSalt } = {}) {
       return (async function* () {
         const clear = normalizeRequest(req, handle.upstream, handle.session_id);
         if (!clear) throw new ProviderError('rejected', NOTHING_BILLED); // refused before any network or key use
+        if (cacheSalt) clear.cache_salt = cacheSalt; // cache-salt.js: covered by the receipt's request digest like the rest
         const nowS = Math.floor(now() / 1000);
         if (!(nowS + CHAT_MIN_LEFT_S < handle.session_expires_at && nowS + CHAT_MIN_LEFT_S < handle.keyset.not_after)) throw new ProviderError('rejected', NOTHING_BILLED);
         const clearText = JSON.stringify(clear);

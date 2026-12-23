@@ -1,0 +1,16 @@
+{
+  "name": "idyl-web-chat-vendor-topup",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Build input only: the pinned packages bundled into ../topup-deps.js by ../build.mjs. Nothing here is installed at run time.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "@solana-program/system": "0.16.0",
+    "@solana-program/token": "0.18.0",
+    "@solana/kit": "8.6.0",
+    "@wallet-standard/app": "1.1.1",
+    "esbuild": "0.25.10",
+    "qr": "0.7.2"
+  }
+}

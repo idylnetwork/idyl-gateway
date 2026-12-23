@@ -36,7 +36,7 @@ export const ALERT_SECRET_NAME = 'IDYL_ALERT_WEBHOOK';
 /**
  * R-C1 (policy 2026-12-16 "Publish exactly what verification needs"): what each route costs IDYL lives only in this
  * encrypted CVM secret (and IDYL's private release tooling), never in code or the measured config. JSON, one line: a
- * map of route id to { in_usd_micro_per_m, out_usd_micro_per_m } (micro-USD per 1M tokens, the catalog's unit).
+ * map of route id to { in_usd_micro_per_m, out_usd_micro_per_m, cached_in_usd_micro_per_m? } (micro-USD per 1M tokens, the catalog's unit).
  * Required: missing → boot_refused provider_prices_missing, malformed → provider_prices_bad (providerPricesOf). The
  * values are commercial: never logged, never in health or an error message.
  */
@@ -45,7 +45,10 @@ export const PRICES_SECRET_NAME = 'IDYL_PROVIDER_PRICES';
 /** The mail service's API key for email sign-in codes (mailer.js); unset or '' is fine while `login.email` is false. */
 export const MAIL_SECRET_NAME = 'IDYL_MAIL_KEY';
 
-export const SECRET_NAMES = Object.freeze([...PROVIDER_SECRET_NAMES, ADMIN_SECRET_NAME, ...PROBE_SECRET_NAMES, ...BILLING_SECRET_NAMES, ALERT_SECRET_NAME, PRICES_SECRET_NAME, MAIL_SECRET_NAME]);
+/** Crypto top-ups: the payment service's API secret (topup/client.js); unset or '' → top-ups are off, whatever the config says. */
+export const TOPUP_SECRET_NAME = 'IDYL_TOPUP_KEY';
+
+export const SECRET_NAMES = Object.freeze([...PROVIDER_SECRET_NAMES, ADMIN_SECRET_NAME, ...PROBE_SECRET_NAMES, ...BILLING_SECRET_NAMES, ALERT_SECRET_NAME, PRICES_SECRET_NAME, MAIL_SECRET_NAME, TOPUP_SECRET_NAME]);
 
 /**
  * The one non-secret env value, set LITERALLY in the measured compose (`- IDYL_ENV=production`, never `${IDYL_ENV}`: a
@@ -183,7 +186,7 @@ export function validateEnv(env) {
     const keys = String(env[name]).split(',');
     if (!keys.every((k) => KEY_RE.test(k)) || new Set(keys).size !== keys.length || keys.some((k) => poolKeys.has(k))) bad.push(name); // never a pool key (provider-tee)
   }
-  for (const name of [...BILLING_SECRET_NAMES, MAIL_SECRET_NAME]) if (name in env && env[name] !== '' && !KEY_RE.test(String(env[name]))) bad.push(name);
+  for (const name of [...BILLING_SECRET_NAMES, MAIL_SECRET_NAME, TOPUP_SECRET_NAME]) if (name in env && env[name] !== '' && !KEY_RE.test(String(env[name]))) bad.push(name);
   if (!alertWebhookOk(env[ALERT_SECRET_NAME])) bad.push(ALERT_SECRET_NAME);
   if (bad.length) throw new BootRefused('bad secret', bad);
   return pools;
@@ -218,11 +221,13 @@ const alertWebhookOk = (v) => {
 };
 
 const PRICE_KEYS = ['in_usd_micro_per_m', 'out_usd_micro_per_m'];
+const CACHED_PRICE_KEY = 'cached_in_usd_micro_per_m';
 const ROUTE_ID_RE = /^[\x21-\x7e]{1,200}$/;
 /**
  * The one parser of IDYL_PROVIDER_PRICES (main.js and check-release.mjs --prices): JSON object of route id →
- * { in_usd_micro_per_m, out_usd_micro_per_m } (exactly these keys, safe integers > 0: a 0 is a placeholder, never a cost), at most 64 KiB and 1000 routes.
- * → Map(route id → frozen { price_in, price_out }) (routing.js loadCatalog's routeCosts). Throws Error('bad') with no
+ * { in_usd_micro_per_m, out_usd_micro_per_m, cached_in_usd_micro_per_m? } (exactly these keys, safe integers > 0: a 0 is a placeholder, never a cost;
+ * cached at most in; without it the provider bills cached input as input), at most 64 KiB and 1000 routes.
+ * → Map(route id → frozen { price_in, price_out, price_cached }) (routing.js loadCatalog's routeCosts). Throws Error('bad') with no
  * detail otherwise: no part of the value ever reaches a message.
  */
 export function parseProviderPrices(value) {
@@ -242,8 +247,11 @@ export function parseProviderPrices(value) {
     const p = o[id];
     if (!ROUTE_ID_RE.test(id) || !plain(p)) throw new Error('bad');
     const keys = Object.keys(p);
-    if (keys.length !== PRICE_KEYS.length || !PRICE_KEYS.every((k) => keys.includes(k) && Number.isSafeInteger(p[k]) && p[k] > 0)) throw new Error('bad');
-    out.set(id, Object.freeze({ price_in: p.in_usd_micro_per_m, price_out: p.out_usd_micro_per_m }));
+    const want = keys.includes(CACHED_PRICE_KEY) ? [...PRICE_KEYS, CACHED_PRICE_KEY] : PRICE_KEYS;
+    if (keys.length !== want.length || !want.every((k) => keys.includes(k) && Number.isSafeInteger(p[k]) && p[k] > 0)) throw new Error('bad');
+    const cached = p[CACHED_PRICE_KEY] ?? p.in_usd_micro_per_m;
+    if (cached > p.in_usd_micro_per_m) throw new Error('bad');
+    out.set(id, Object.freeze({ price_in: p.in_usd_micro_per_m, price_out: p.out_usd_micro_per_m, price_cached: cached }));
   }
   return out;
 }
@@ -258,7 +266,7 @@ export function providerPricesOf(env) {
   try {
     return parseProviderPrices(String(v));
   } catch {
-    throw new BootRefused(`provider_prices_bad: ${PRICES_SECRET_NAME} is not a JSON map of route id to { in_usd_micro_per_m, out_usd_micro_per_m }`);
+    throw new BootRefused(`provider_prices_bad: ${PRICES_SECRET_NAME} is not a JSON map of route id to { in_usd_micro_per_m, out_usd_micro_per_m, cached_in_usd_micro_per_m? }`);
   }
 }
 

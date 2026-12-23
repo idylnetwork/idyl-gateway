@@ -20,3 +20,9 @@ export const RELEASE_THRESHOLD = 1;
  */
 export const MIN_LIST_VERSION = 4;
 export const SIMULATED = false;
+/**
+ * The one switch for the sentences by which a customer accepts IDYL's terms (src/legal.js): null shows none of them.
+ * Once the owners have approved the legal texts and they are online, the effective date of the Terms, 'YYYY-MM-DD';
+ * a newer date asks every account once more.
+ */
+export const TERMS_VERSION = null;

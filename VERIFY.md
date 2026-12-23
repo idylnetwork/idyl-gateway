@@ -157,7 +157,9 @@ Be clear about the limits.
   Providers differ in strength. On an end-to-end route the request stays encrypted until the attested machine that
   runs the model. On a relay route the provider's own attested gateway opens the request and passes it on inside
   the provider's network, and the model machine's evidence is not tied to your request; such routes are labeled
-  relay and are used only when no end-to-end route is available.
+  relay. The gateway uses the cheapest route that is up and passes its checks, so a relay route may serve your
+  request also while an end-to-end route is up. The evidence with each answer states which kind served it, for clients of
+  protocol v0.13 and later (not yet IDYL Desktop 0.5.3).
 - **Metadata.** The network and the host can see when you connect, from which address, and how large requests and
   answers are. Content is protected; traffic patterns are not hidden.
 - **One moment, one list.** The tool checks the gateway at the moment you run it, against the list you give it. It

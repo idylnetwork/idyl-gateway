@@ -11,11 +11,16 @@
 <link rel="stylesheet" href="styles/idyl.css">
 <link rel="stylesheet" href="styles/web-chat.css">
 <link rel="stylesheet" href="styles/account.css">
+<link rel="stylesheet" href="styles/topup.css">
 <script type="importmap">{"imports":{"node:crypto":"./src/node/crypto.js","node:module":"./src/node/module.js","node:fs/promises":"./src/node/unavailable.js","node:path":"./src/node/unavailable.js","node:tls":"./src/node/unavailable.js","node:http":"./src/node/unavailable.js"}}</script>
 <script type="module" src="src/main.js"></script>
 </head>
 <body>
 <noscript><p class="wc-fatal">The IDYL web chat needs JavaScript: it checks IDYL’s gateway and encrypts your messages in this page.</p></noscript>
-<p class="wc-boot">Loading the IDYL web chat…</p>
+<!-- The first screen of app.js (shell), drawn before the scripts are here: the gateway check runs from the first moment. -->
+<div class="wc wc-boot"><div class="wc-signin"><div class="wc-connect">
+<div><span class="wc-gw is-checking" role="status"><span class="dot warn"></span>Checking IDYL’s gateway…</span></div>
+<p class="wc-si-label">This page’s code is served by IDYL. Your browser cannot check that code itself, so the web chat is trusted like IDYL. For the strongest guarantee, use IDYL Desktop.</p>
+</div></div></div>
 </body>
 </html>

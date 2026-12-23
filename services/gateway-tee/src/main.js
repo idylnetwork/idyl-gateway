@@ -29,10 +29,13 @@ import { REPLAY_CACHE_MAX_BYTES, EVIDENCE_STORE_MAX_BYTES, OWN_REFUSALS_MAX } fr
 const REPLAY_DISK_ENTRIES = Math.floor(REPLAY_CACHE_MAX_BYTES / 5500);
 import { createBootKeys, P } from './protocol.js';
 import { ANCHOR_TLS_DIR, loadOrCreateAnchorIdentity, createAnchorClient, productionVerifiers, releasesFrom, dcapVerifierFrom, publishWithAnchor, offerToAnchor } from './anchor-wiring.js';
-import { loadCatalog, bootPriceCheck } from './routing.js';
+import { loadCatalog, bootPriceCheck, routePreferenceOf } from './routing.js';
+import { routeSpeedsOf } from './fast.js';
 import { createGateway } from './gateway.js';
 import { mailerOf } from './mailer.js';
 import { googleVerifierOf } from './google.js';
+import { topupOf } from './topup/index.js';
+import { topupConfigProblem } from './topup/config.js';
 import { createLogger, createCounters } from './observe.js';
 import { loadOrCreateTlsKey, spkiOfCert, certMatchesKey, dstackQuoter, releaseOf } from './tee.js';
 import { bootCodeCheck, APP_ROOT } from './code-hash.js';
@@ -106,11 +109,17 @@ async function boot() {
   // R-C1 prices live only in IDYL_PROVIDER_PRICES: the old route_costs table or a route's provider_price in the
   // measured config is refused, never silently ignored (policy 2026-12-16: no cost price in the measured config)
   loadCatalog(config.catalog); // the catalog's shape, before anything else (fail closed); priced against routePrices below
+  let routePreference;
+  let releasedSpeeds;
   try {
+    routePreference = routePreferenceOf(config); // route_preference_bad
+    releasedSpeeds = routeSpeedsOf(config); // route_speeds_bad
     bootPriceCheck(config, routePrices); // route_costs, route_price_in_config, route_price_missing (routing.js)
   } catch (e) {
     throw new BootRefused(String(e.message).slice(0, 300)); // fixed text and config ids only, never a price
   }
+  const topupProblem = topupConfigProblem(config); // crypto top-ups: absent → off; a malformed block refuses boot
+  if (topupProblem) throw new BootRefused(topupProblem);
   const quoter = dstackQuoter();
   const info = await quoter.info();
   const { identity, releaseHash } = releaseOf(info); // G7: what this CVM is running, from its own event log
@@ -192,8 +201,8 @@ async function boot() {
       fetchStreak.onAlert(what);
     },
   });
-  // R-C1: an offering priced below its dearest route (IDYL_PROVIDER_PRICES; provider-tee's own provider_price is
-  // ignored) is left out of the catalog (routing.js); a route provider-tee does not know refuses boot
+  // R-C1: a route sold below its cost (IDYL_PROVIDER_PRICES; provider-tee's own provider_price is ignored) is never
+  // used (routing.js); a route provider-tee does not know refuses boot
   const dRoutes = await providers.routes();
   let catalog;
   try {
@@ -286,11 +295,21 @@ async function boot() {
       log('route_speed_save_failed', {});
     }
   }, 10 * 60_000).unref();
-  const gateway = createGateway({ keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders });
+  // Crypto top-ups (R-B8): null unless the measured config names the payment service and its secret is set
+  const topup = topupOf(config, process.env, {
+    ledger,
+    dir: join(DATA_DIR, 'topup'),
+    alert: (what) => {
+      counters.inc('alert', what);
+      log('alert', { alert: what });
+    },
+  });
+  const gateway = createGateway({ topup, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds });
   // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
   const probeTimer = setInterval(() => {
     try {
       gateway.probeTick().catch(() => {});
+      gateway.routeTick().catch(() => {}); // R-C2 (route-choice.js)
     } catch {
       /* a probe never takes the process down */
     }
@@ -311,10 +330,11 @@ async function boot() {
         }
         return report;
       },
+      topup: topup?.admin ?? null, // crypto top-ups: holds, release, dismiss
       publishReleaseList, // R-G1 + R-G3.6: stored, then offered to the anchor (anchor-wiring.js)
       ...providerOps(providers), // R-K1 clearReview, E6/R-P4 banKey: provider-tee's calls (admin.js)
       ...recovery(null, () => ({ n: ledger.n, hash: ledger.committedHash })), // export default: the anchored head; recoveryInfo, snapshotList, snapshotExport (the rest refuse: not_in_maintenance)
-      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health() }),
+      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null }),
       publishAcceptedList: (doc) => {
         // a failed write answers internal and the next boot loads the previous stored list (a lower version than
         // the one in memory now): republish after a write error
@@ -359,6 +379,7 @@ async function boot() {
     namedCerts: extra.certs,
   });
   server.listen(PORT, () => log('listening', { port: PORT }));
+  topup?.start();
   const adminServer = listenAdmin(adminListen, { admin, key: tls.key, cert });
   const certs = createCertManager({
     domain,
@@ -399,6 +420,8 @@ async function boot() {
     clearInterval(probeTimer);
     gateway.stopProbes();
     try {
+      // no new credit; one being anchored is finished before the ledger drains, but never at the cost of the drain
+      if (topup) await Promise.race([topup.stop(), new Promise((r) => setTimeout(r, 30_000))]);
       await gateway.drain();
       saveSpeed();
       anchor.close?.(); // after the drain (its last checkpoint): stops the ledger's background session renewal

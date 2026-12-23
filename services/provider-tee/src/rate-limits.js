@@ -8,21 +8,36 @@
 //   ratelimit-{limit,remaining,reset} (read as requests). Not read: the structured `RateLimit:` header of the later
 //   IETF drafts (none of the three providers sends any limit header today).
 //
-// Per key:
-//   429             → the key backs off: Retry-After when given, else the reset of a kind with nothing left (capped at
-//                     BACKOFF_MAX_MS, at least BACKOFF_MIN_MS), else 1 s, 2 s, 4 s … up to
-//                     BACKOFF_DEFAULT_MAX_MS; alert `provider_rate_limited` once per back-off. While it runs, requests on
-//                     that key are refused before any POST as rate_limited {0,0} (R-P7: Refused for that request, the
-//                     route stays up) instead of each one earning its own 429. A success ends the 429 run.
-//   remaining = 0   → the key backs off until the given reset (capped likewise).
-//   remaining ≤ 10 % of the limit → alert `provider_quota_low` {provider, key_id, kind, remaining, limit, reset_ms},
-//                     once until it is back above 20 %.
+// 429 → the key backs off for the model it was asked for (a route: providers throttle per model, and one busy model must
+//   not move the others). Until then no request is sent there: the gateway takes the offering's next route (blockedUntil,
+//   providers.rateLimited), and chat refuses before any POST as rate_limited {0,0}. The route stays up.
+//   How long: Retry-After when given, else the reset of a kind with nothing left, else BACKOFF_MIN_MS, doubling with
+//   each back-off of the same run up to BACKOFF_DEFAULT_MAX_MS. Never under BACKOFF_MIN_MS, at most BACKOFF_MAX_MS. A
+//   given time shorter than the step the run has reached gives way to it, so a price never moves every few seconds. A run
+//   ends after RUN_QUIET_MS without a back-off; an answer in between does not end it. Alert `provider_rate_limited`.
+// One account should not move a model's price for the others. On any 429, whoever received it, the key's use of that model
+//   in the last minute is looked at: an account with more than half of it (requests or input tokens, from HEAVY_REQUESTS
+//   or HEAVY_INPUT_TOKENS up) is heavy, and stays so for RUN_QUIET_MS after its last 429 whenever it sent anything in that
+//   minute. Then only that account waits: it takes the offering's next route at its
+//   shown price meanwhile (api.js rateLimited), and nobody else's price moves. While it waits, a 429 to a request sent before
+//   its wait began is part of the same burst; one to a later request means the limit holds without it, and the key backs
+//   off. So this makes it harder for one account to move a price, not impossible. It sits under the gateway's own
+//   per-account limits (requests a minute, at once).
+// remaining = 0   → the same: a heavy account waits until the given reset (capped likewise); with none, or when it comes
+//   again while that one waits, the key backs off for every model until the reset.
+// remaining ≤ 10 % of the limit → alert `provider_quota_low` {provider, key_id, kind, remaining, limit, reset_ms},
+//   once until it is back above 20 %.
 // Accounts never move between keys for load (R-P4: only a ban moves a group; R-B6 records the key used): the pool's
-// hash spread is the load spread. Content-free: key ids (hash prefixes), counts and times only.
+// hash spread is the load spread. Memory only; key ids (hash prefixes), account ids, counts and times, no content.
 
+export const BACKOFF_MIN_MS = 10_000;
+export const BACKOFF_DEFAULT_MAX_MS = 2 * 60_000;
 export const BACKOFF_MAX_MS = 10 * 60_000; // a Retry-After longer than this is capped (never a key out for hours)
-export const BACKOFF_DEFAULT_MAX_MS = 60_000;
-export const BACKOFF_MIN_MS = 1000;
+export const RUN_QUIET_MS = 10 * 60_000;
+export const HEAVY_WINDOW_MS = 60_000;
+export const HEAVY_REQUESTS = 10;
+export const HEAVY_INPUT_TOKENS = 500_000;
+const SENT_MAX = 20_000; // requests remembered per key and model
 export const QUOTA_LOW_RATIO = 0.1;
 export const QUOTA_OK_RATIO = 0.2;
 
@@ -89,12 +104,18 @@ export function readLimits(headers, now = Date.now()) {
 }
 
 export function createKeyLimits({ now = Date.now, onAlert = () => {} } = {}) {
-  const st = new Map(); // `${provider}|${keyId}` → { fails, backoffUntil, requests, tokens, low: Set(kind) }
+  const keys = new Map(); // `${provider}|${keyId}` → { until, requests, tokens, low: Set(kind), routes: Map(route → run), sent: Map(route → [{ at, account, tokens }]) }
+  const newRun = () => ({ fails: 0, until: 0, alertedAt: null, own: new Map() }); // own: account → run (and `from`, when its wait began), for a heavy account
   const get = (p, k) => {
     const id = `${p}|${k}`;
-    let s = st.get(id);
-    if (!s) st.set(id, (s = { fails: 0, backoffUntil: 0, requests: null, tokens: null, low: new Set() }));
+    let s = keys.get(id);
+    if (!s) keys.set(id, (s = { until: 0, requests: null, tokens: null, low: new Set(), routes: new Map(), sent: new Map() }));
     return s;
+  };
+  const runOf = (map, id) => {
+    let r = map.get(id);
+    if (!r) map.set(id, (r = newRun()));
+    return r;
   };
   const alert = (what, f) => {
     try {
@@ -103,9 +124,59 @@ export function createKeyLimits({ now = Date.now, onAlert = () => {} } = {}) {
       /* monitoring never breaks a request */
     }
   };
+  /** The account that fills this key's use of the model now (see the header), or null. */
+  function heavyOf(s, route, t) {
+    const use = new Map(); // account → { n, tokens }
+    let n = 0;
+    let tokens = 0;
+    for (const x of s.sent.get(route) ?? []) {
+      if (t - x.at >= HEAVY_WINDOW_MS) continue;
+      const u = use.get(x.account) ?? { n: 0, tokens: 0 };
+      use.set(x.account, { n: u.n + 1, tokens: u.tokens + x.tokens });
+      n++;
+      tokens += x.tokens;
+    }
+    for (const [a, u] of use) if ((u.n >= HEAVY_REQUESTS && u.n * 2 > n) || (u.tokens >= HEAVY_INPUT_TOKENS && u.tokens * 2 > tokens)) return a;
+    const own = s.routes.get(route)?.own ?? new Map();
+    const known = [...own].filter(([a, r]) => use.has(a) && t - r.until <= RUN_QUIET_MS); // heavy a moment ago
+    return known.sort((x, y) => use.get(y[0]).n - use.get(x[0]).n)[0]?.[0] ?? null;
+  }
+  /** The key hit a limit: → true when that is put on a heavy account, which now waits, and the key goes on. */
+  function putOnHeavy(s, route, given, t, sentAt) {
+    const run = runOf(s.routes, route);
+    if (run.until > t) return false; // the key backs off already
+    const waiting = [...run.own.values()].filter((r) => r.until > t);
+    if (waiting.length > 0) return sentAt !== undefined && waiting.some((r) => sentAt <= r.from);
+    const account = heavyOf(s, route, t);
+    if (account === null) return false;
+    for (const [a, r] of run.own) if (t - r.until > RUN_QUIET_MS) run.own.delete(a);
+    const own = runOf(run.own, account);
+    own.from = t;
+    backOff(own, given, t);
+    return true;
+  }
+  /** One back-off of a run. → its length, or null when one was running already (concurrent 429s count once). */
+  function backOff(run, given, t) {
+    const fresh = run.until <= t;
+    if (fresh && t - run.until > RUN_QUIET_MS) run.fails = 0;
+    if (fresh) run.fails++;
+    const step = Math.min(BACKOFF_MIN_MS * 2 ** Math.min(run.fails - 1, 20), BACKOFF_DEFAULT_MAX_MS);
+    const wait = given === null ? step : Math.min(Math.max(given, step), BACKOFF_MAX_MS);
+    run.until = Math.max(run.until, t + wait);
+    return fresh ? wait : null;
+  }
   return {
-    /** A provider answered a request on this key (any status) with these headers. */
-    observe(provider, keyId, { status, headers } = {}) {
+    /** A request goes to the provider on this key. */
+    sent(provider, keyId, route, account, tokens = 0) {
+      const s = get(provider, keyId);
+      const t = now();
+      let list = s.sent.get(route);
+      if (!list) s.sent.set(route, (list = []));
+      while (list.length > 0 && (t - list[0].at >= HEAVY_WINDOW_MS || list.length >= SENT_MAX)) list.shift();
+      list.push({ at: t, account, tokens: Number.isSafeInteger(tokens) && tokens > 0 ? tokens : 0 });
+    },
+    /** The provider answered a request on this key (any status) with these headers. sentAt: when that request was sent. */
+    observe(provider, keyId, { status, headers } = {}, { route = '', sentAt } = {}) {
       const t = now();
       const s = get(provider, keyId);
       const lim = readLimits(headers, t);
@@ -122,42 +193,39 @@ export function createKeyLimits({ now = Date.now, onAlert = () => {} } = {}) {
         }
       }
       if (status === 429) {
-        const fresh = s.backoffUntil <= t;
-        if (fresh && t - s.backoffUntil > BACKOFF_DEFAULT_MAX_MS) s.fails = 0; // long quiet since the last back-off: a new run
-        if (fresh) s.fails++; // concurrent 429s of one back-off count once
-        // Retry-After first; else the latest reset of a kind with nothing left; else 1 s doubling. At least BACKOFF_MIN_MS
-        // (a Retry-After of 0 or a past date never means "send again at once", and never one alert per request).
         const resets = ['requests', 'tokens'].map((k) => lim[k]).filter((q) => q?.remaining === 0 && q.reset_ms != null).map((q) => q.reset_ms);
         const given = lim.retry_after_ms ?? (resets.length > 0 ? Math.max(...resets) : null);
-        const from = lim.retry_after_ms != null ? 'retry_after' : given != null ? 'reset' : 'default';
-        const wait = Math.max(BACKOFF_MIN_MS, given != null ? Math.min(given, BACKOFF_MAX_MS) : Math.min(1000 * 2 ** Math.min(s.fails - 1, 20), BACKOFF_DEFAULT_MAX_MS));
-        s.backoffUntil = Math.max(s.backoffUntil, t + wait);
-        // once when a run starts, then at most once per BACKOFF_MAX_MS while it lasts (a key answering 429 with
-        // Retry-After 0 for an hour is a few alerts, not one per second)
-        if (fresh && (s.fails === 1 || t - (s.alertedAt ?? -Infinity) >= BACKOFF_MAX_MS)) {
-          s.alertedAt = t;
-          alert('provider_rate_limited', { provider, key_id: keyId, backoff_ms: wait, from });
+        if (putOnHeavy(s, route, given, t, sentAt)) return;
+        const run = runOf(s.routes, route);
+        const wait = backOff(run, given, t);
+        // once when a run starts, then at most once per BACKOFF_MAX_MS while it lasts
+        if (wait !== null && (run.fails === 1 || t - (run.alertedAt ?? -Infinity) >= BACKOFF_MAX_MS)) {
+          run.alertedAt = t;
+          alert('provider_rate_limited', { provider, key_id: keyId, backoff_ms: wait, from: lim.retry_after_ms != null ? 'retry_after' : given != null ? 'reset' : 'default' });
         }
         return;
       }
-      if (status >= 200 && status < 300) s.fails = 0;
       // a key with nothing left until its reset: wait for the reset rather than spend a 429 per request
-      for (const kind of ['requests', 'tokens']) {
-        const q = lim[kind];
-        if (q?.remaining === 0 && q.reset_ms != null && q.reset_ms > 0) s.backoffUntil = Math.max(s.backoffUntil, t + Math.min(q.reset_ms, BACKOFF_MAX_MS));
-      }
+      const resets = ['requests', 'tokens'].map((k) => lim[k]).filter((q) => q?.remaining === 0 && q.reset_ms > 0).map((q) => Math.min(q.reset_ms, BACKOFF_MAX_MS));
+      if (resets.length > 0 && !putOnHeavy(s, route, Math.max(...resets), t, sentAt)) s.until = Math.max(s.until, t + Math.max(...resets));
     },
-    /** The time until which requests on this key are refused before the POST, or 0. */
-    blockedUntil(provider, keyId) {
-      const s = st.get(`${provider}|${keyId}`);
-      return s && s.backoffUntil > now() ? s.backoffUntil : 0;
+    /** The time until which this key takes no request for this model, or 0. */
+    blockedUntil(provider, keyId, route = '') {
+      const s = keys.get(`${provider}|${keyId}`);
+      const until = s ? Math.max(s.until, s.routes.get(route)?.until ?? 0) : 0;
+      return until > now() ? until : 0;
     },
-    /** Health / the gateway's per-account limits: what the provider last said about this key. */
+    /** The time until which this one account has to wait for its own 429s, or 0. */
+    ownWaitUntil(provider, keyId, route, account) {
+      const until = keys.get(`${provider}|${keyId}`)?.routes.get(route)?.own.get(account)?.until ?? 0;
+      return until > now() ? until : 0;
+    },
+    /** Health: what the provider last said about this key, and the longest back-off running on it. */
     describe(provider, keyId) {
-      const s = st.get(`${provider}|${keyId}`);
+      const s = keys.get(`${provider}|${keyId}`);
       if (!s) return null;
-      const until = s.backoffUntil > now() ? s.backoffUntil : null;
-      return { backoff_until: until, requests: s.requests, tokens: s.tokens };
+      const until = Math.max(s.until, ...[...s.routes.values()].map((r) => r.until));
+      return { backoff_until: until > now() ? until : null, requests: s.requests, tokens: s.tokens };
     },
   };
 }

@@ -63,7 +63,8 @@ export function httpAnchor(baseUrl, { timeoutMs = 5000, dangerouslyAllowPlainFor
     try {
       res = await fetch(new URL(path, baseUrl), {
         method,
-        headers: body ? { 'content-type': 'application/json' } : {},
+        // a connection of its own: an idle one may be closed by the server at the moment it is used again
+        headers: { connection: 'close', ...(body ? { 'content-type': 'application/json' } : {}) },
         body: body ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(timeoutMs),
       });

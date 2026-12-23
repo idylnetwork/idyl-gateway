@@ -4,6 +4,7 @@
 //   - R-A2: each conversation has a gateway task with the user's spending cap; every paid turn names it (task_id), a
 //     cap change is sent (task.update) before the next turn, an unknown or closed task is opened again once.
 //   - Shorter answers near a low balance or cap (as Desktop): max_tokens so the gateway's hold fits.
+//   - The price shown for the model goes with each message (max_price): dearer by now, it is refused at no charge.
 //   - R-K1 label from the proof at the end; cut answers marked; R-B7 charge and balance from the settlement frame.
 // One turn at a time per conversation.
 
@@ -26,6 +27,16 @@ export function answerLimit(off, { messages, roomMicro }) {
   if (Number.isSafeInteger(off.context_window)) n = Math.min(n, off.context_window - Math.ceil(bytes / 3) - 1024);
   if (Number.isFinite(roomMicro) && off.price_out > 0) n = Math.min(n, Math.floor((roomMicro * 1e6 - inputBound(bytes) * (off.price_in || 0)) / off.price_out));
   return n >= want || n < MIN_ANSWER_TOKENS ? null : n;
+}
+
+/** An offering's price now, as a request carries it: the most this page accepts. */
+export const priceNow = (o) => ({ price_in: o.price_in, price_out: o.price_out, price_cached: o.price_cached ?? o.price_in });
+/** The price the conversation last used with this model, when the model costs more now for any kind of token; else null. */
+export function dearerThan(conv, off) {
+  const was = conv?.price;
+  if (!off || !was || was.offering !== off.id) return null;
+  const is = priceNow(off);
+  return ['price_in', 'price_out', 'price_cached'].some((k) => is[k] > was[k]) ? was : null;
 }
 
 /** The levels a model takes (catalog v0.8), [] when none. */
@@ -99,7 +110,8 @@ export function createChat({ gateway, credential, balance = () => null, now = Da
     conv.messages.push(reply);
     try {
       const messages = turns(conv.messages.slice(0, -1));
-      const payload = { offering: offering.id, messages };
+      const payload = { offering: offering.id, messages, max_price: priceNow(offering) };
+      conv.price = { offering: offering.id, ...payload.max_price };
       const rooms = [balance(), roomOf(conv)].filter(Number.isFinite);
       const limit = answerLimit(offering, { messages, roomMicro: rooms.length ? Math.min(...rooms) : null });
       if (limit) payload.max_tokens = limit;

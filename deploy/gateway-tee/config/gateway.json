@@ -1,52 +1,161 @@
 {
   "_comment": "Measured config baked into the image (R-G5: routes and limits live in the compose, never in env). Offering prices (public): micro-USD per 1M tokens. Provider cost prices are NOT here (policy 2026-12-16): they live only in the encrypted CVM secret IDYL_PROVIDER_PRICES and IDYL's private release tooling.",
-  "_comment_catalog": "PILOT PLACEHOLDER SELL PRICES, spent in test money: not a price decision, the owners set the real ones (R1). An offering without a price (null) refuses boot and check-release.mjs names it (offering_price_missing); never fill in a guess. Offerings: public model names only, no provider names (clients see opaque route ids); one offering holds only routes that serve the same weights (a provider's own modified build is an offering of its own). Each offering must be priced at or above its dearest route's cost in and out (R-C1, costs from IDYL_PROVIDER_PRICES): main.js refuses boot when a catalog route has no cost price and leaves out any offering below cost; run check-release.mjs --prices <private file> before every release to refuse both (release.mjs does not run it). Tiers standard and unrestricted: no fast offering until R-C3 is qualified. min_grade relay: e2e routes are preferred and a relay route serves only when no e2e route is up (G3). Routes and offerings prepared but switched off are in deploy/gateway-tee/catalog-off.json, which is not in the image; deploy/gateway-tee/catalog-switch.mjs turns one route on or off.",
+  "_comment_route_preference": "Which of an offering's usable routes serves a request (R-C2). price_first: the cheapest one, whatever its grade (owner decision 2026-12-22). grade_first (also when absent): an end-to-end route whenever one is up. Every route passes the same checks (G3, G4) either way, and an account set to end-to-end only never gets a relay route. Any other value refuses boot.",
+  "route_preference": "price_first",
+  "_comment_catalog": "Selling prices, micro-USD per 1M tokens: price_in, price_out, and price_cached for input the provider read from its prompt cache (absent: charged as price_in). An offering shows one price at a time, that of the route in use now; route_prices gives a route a price of its own, every other route is sold at the offering's. An offering or route price without a value (null) refuses boot and check-release.mjs names it (offering_price_missing); never fill in a guess. Offerings: public model names only, no provider names (clients see opaque route ids); one offering holds only routes that serve the same weights (a provider's own modified build is an offering of its own). No route is sold below its cost (R-C1, costs from IDYL_PROVIDER_PRICES): main.js refuses boot when a catalog route has no cost price and never uses a route sold below cost; run check-release.mjs --prices <private file> before every release to refuse both (release.mjs does not run it). A fast offering (R-C3) has one end-to-end route and no other: it is unavailable while that route is down, rate-limited or not measurably faster than the one its standard offering normally takes (route_speeds, then the gateway's own 7-day medians). An offering whose provider was never seen to serve input from its cache lists no price_cached. min_grade relay: a relay route may serve. Routes and offerings prepared but switched off are in deploy/gateway-tee/catalog-off.json, which is not in the image; deploy/gateway-tee/catalog-switch.mjs turns one route on or off.",
+  "_comment_route_speeds": "Median output tokens per second measured for this release through the full gateway path (services/provider-tee/bin/live-measure.mjs, samples interleaved between the routes). Used and shown until a route has enough real answers of its own, for at most 30 days after measured_at (services/gateway-tee/src/fast.js); measure again before a later release.",
+  "route_speeds": {
+    "tinfoil:glm-5-3": {
+      "p50_tps": 179,
+      "samples": 7,
+      "measured_at": "2026-12-22"
+    },
+    "phala:z-ai/glm-5.3": {
+      "p50_tps": 104,
+      "samples": 7,
+      "measured_at": "2026-12-22"
+    },
+    "tinfoil:kimi-k3-1-pro": {
+      "p50_tps": 137,
+      "samples": 7,
+      "measured_at": "2026-12-22"
+    },
+    "phala:moonshotai/kimi-k3.1-pro": {
+      "p50_tps": 29,
+      "samples": 7,
+      "measured_at": "2026-12-22"
+    },
+    "tinfoil:deepseek-v4-1-flash-1214": {
+      "p50_tps": 307,
+      "samples": 7,
+      "measured_at": "2026-12-22"
+    },
+    "phala:deepseek/deepseek-v4.1-flash-1214": {
+      "p50_tps": 135,
+      "samples": 7,
+      "measured_at": "2026-12-22"
+    },
+    "tinfoil:gemma4-31b": {
+      "p50_tps": 126,
+      "samples": 7,
+      "measured_at": "2026-12-22"
+    },
+    "phala:google/gemma-4-31b-it": {
+      "p50_tps": 55,
+      "samples": 7,
+      "measured_at": "2026-12-22"
+    }
+  },
   "catalog": [
     {
       "id": "glm-5.3-standard",
       "model": "glm-5.3",
       "tier": "standard",
-      "price_in": 2400000,
-      "price_out": 7900000,
+      "price_in": 1700000,
+      "price_cached": 300000,
+      "price_out": 5300000,
       "default_max_tokens": 16384,
       "min_grade": "relay",
       "routes": [
         "tinfoil:glm-5-3",
         "phala:z-ai/glm-5.3"
+      ],
+      "route_prices": {
+        "tinfoil:glm-5-3": {
+          "price_in": 2150000,
+          "price_cached": 550000,
+          "price_out": 6900000
+        }
+      }
+    },
+    {
+      "id": "glm-5.3-fast",
+      "model": "glm-5.3",
+      "tier": "fast",
+      "price_in": 2150000,
+      "price_cached": 550000,
+      "price_out": 6900000,
+      "default_max_tokens": 16384,
+      "min_grade": "e2e",
+      "routes": [
+        "tinfoil:glm-5-3"
       ]
     },
     {
       "id": "kimi-k3.1-pro-standard",
       "model": "kimi-k3.1-pro",
       "tier": "standard",
-      "price_in": 5500000,
-      "price_out": 26000000,
+      "price_in": 2400000,
+      "price_cached": 250000,
+      "price_out": 12000000,
       "default_max_tokens": 16384,
       "min_grade": "relay",
       "routes": [
         "tinfoil:kimi-k3-1-pro",
         "phala:moonshotai/kimi-k3.1-pro"
+      ],
+      "route_prices": {
+        "tinfoil:kimi-k3-1-pro": {
+          "price_in": 4800000,
+          "price_cached": 500000,
+          "price_out": 24000000
+        }
+      }
+    },
+    {
+      "id": "kimi-k3.1-pro-fast",
+      "model": "kimi-k3.1-pro",
+      "tier": "fast",
+      "price_in": 4800000,
+      "price_cached": 500000,
+      "price_out": 24000000,
+      "default_max_tokens": 16384,
+      "min_grade": "e2e",
+      "routes": [
+        "tinfoil:kimi-k3-1-pro"
       ]
     },
     {
       "id": "deepseek-v4.1-flash-1214-standard",
       "model": "deepseek-v4.1-flash-1214",
       "tier": "standard",
-      "price_in": 800000,
-      "price_out": 2000000,
+      "price_in": 350000,
+      "price_cached": 7000,
+      "price_out": 1450000,
       "default_max_tokens": 32768,
       "min_grade": "relay",
       "routes": [
         "tinfoil:deepseek-v4-1-flash-1214",
         "phala:deepseek/deepseek-v4.1-flash-1214"
+      ],
+      "route_prices": {
+        "tinfoil:deepseek-v4-1-flash-1214": {
+          "price_in": 700000,
+          "price_cached": 12000,
+          "price_out": 1750000
+        }
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-fast",
+      "model": "deepseek-v4.1-flash-1214",
+      "tier": "fast",
+      "price_in": 700000,
+      "price_cached": 12000,
+      "price_out": 1750000,
+      "default_max_tokens": 32768,
+      "min_grade": "e2e",
+      "routes": [
+        "tinfoil:deepseek-v4-1-flash-1214"
       ]
     },
     {
       "id": "deepseek-v4.1-flash-1017-standard",
       "model": "deepseek-v4.1-flash-1017",
       "tier": "standard",
-      "price_in": 850000,
-      "price_out": 1900000,
+      "price_in": 700000,
+      "price_cached": 12000,
+      "price_out": 1750000,
       "default_max_tokens": 32768,
       "min_grade": "relay",
       "routes": [
@@ -57,8 +166,8 @@
       "id": "gpt-oss-120b-standard",
       "model": "gpt-oss-120b",
       "tier": "standard",
-      "price_in": 200000,
-      "price_out": 850000,
+      "price_in": 180000,
+      "price_out": 700000,
       "default_max_tokens": 32768,
       "min_grade": "relay",
       "routes": [
@@ -69,21 +178,41 @@
       "id": "gemma-4-31b-standard",
       "model": "gemma-4-31b",
       "tier": "standard",
-      "price_in": 550000,
-      "price_out": 1400000,
+      "price_in": 180000,
+      "price_cached": 90000,
+      "price_out": 550000,
       "default_max_tokens": 32768,
       "min_grade": "relay",
       "routes": [
         "tinfoil:gemma4-31b",
         "phala:google/gemma-4-31b-it"
+      ],
+      "route_prices": {
+        "tinfoil:gemma4-31b": {
+          "price_in": 500000,
+          "price_out": 1200000
+        }
+      }
+    },
+    {
+      "id": "gemma-4-31b-fast",
+      "model": "gemma-4-31b",
+      "tier": "fast",
+      "price_in": 500000,
+      "price_out": 1200000,
+      "default_max_tokens": 32768,
+      "min_grade": "e2e",
+      "routes": [
+        "tinfoil:gemma4-31b"
       ]
     },
     {
       "id": "inkling-2-small-standard",
       "model": "inkling-2-small",
       "tier": "standard",
-      "price_in": 450000,
-      "price_out": 1350000,
+      "price_in": 350000,
+      "price_cached": 35000,
+      "price_out": 1200000,
       "default_max_tokens": 32768,
       "min_grade": "relay",
       "routes": [
@@ -94,8 +223,8 @@
       "id": "qwen4-35b-standard",
       "model": "qwen4-35b",
       "tier": "standard",
-      "price_in": 90000,
-      "price_out": 500000,
+      "price_in": 70000,
+      "price_out": 450000,
       "default_max_tokens": 32768,
       "min_grade": "relay",
       "routes": [
@@ -106,8 +235,8 @@
       "id": "qwen2.5-7b-standard",
       "model": "qwen2.5-7b",
       "tier": "standard",
-      "price_in": 140000,
-      "price_out": 300000,
+      "price_in": 120000,
+      "price_out": 250000,
       "default_max_tokens": 4096,
       "min_grade": "relay",
       "routes": [
@@ -118,8 +247,9 @@
       "id": "glm-5.3-unrestricted",
       "model": "glm-5.3",
       "tier": "unrestricted",
-      "price_in": 1900000,
-      "price_out": 6200000,
+      "price_in": 1700000,
+      "price_cached": 300000,
+      "price_out": 5300000,
       "default_max_tokens": 16384,
       "min_grade": "relay",
       "routes": [
@@ -130,8 +260,9 @@
       "id": "kimi-k3.1-pro-unrestricted",
       "model": "kimi-k3.1-pro",
       "tier": "unrestricted",
-      "price_in": 2900000,
-      "price_out": 13500000,
+      "price_in": 2400000,
+      "price_cached": 250000,
+      "price_out": 12000000,
       "default_max_tokens": 16384,
       "min_grade": "relay",
       "routes": [
@@ -142,8 +273,9 @@
       "id": "deepseek-v4.1-flash-1214-unrestricted",
       "model": "deepseek-v4.1-flash-1214",
       "tier": "unrestricted",
-      "price_in": 400000,
-      "price_out": 1700000,
+      "price_in": 350000,
+      "price_cached": 12000,
+      "price_out": 1450000,
       "default_max_tokens": 32768,
       "min_grade": "relay",
       "routes": [
@@ -154,8 +286,8 @@
       "id": "qwen4-35b-unrestricted",
       "model": "qwen4-35b",
       "tier": "unrestricted",
-      "price_in": 80000,
-      "price_out": 550000,
+      "price_in": 70000,
+      "price_out": 450000,
       "default_max_tokens": 32768,
       "min_grade": "relay",
       "routes": [
@@ -166,8 +298,9 @@
       "id": "gemma-4-26b-unrestricted",
       "model": "gemma-4-26b",
       "tier": "unrestricted",
-      "price_in": 220000,
-      "price_out": 950000,
+      "price_in": 180000,
+      "price_cached": 60000,
+      "price_out": 850000,
       "default_max_tokens": 32768,
       "min_grade": "relay",
       "routes": [
@@ -377,7 +510,7 @@
       "context_window": 262144
     }
   ],
-  "_comment_route_costs": "R-C1: the gateway prices each offering against the IDYL_PROVIDER_PRICES CVM secret (JSON: route id -> { in_usd_micro_per_m, out_usd_micro_per_m }); any price the provider module's routes() still returns is ignored. Missing or malformed secret, or a catalog route without a price, refuses boot. At boot an offering priced below the dearest of its routes is left out of the catalog (alert offering_price_below_cost). The old route_costs key is refused at boot.",
+  "_comment_route_costs": "R-C1: the gateway prices each offering against the IDYL_PROVIDER_PRICES CVM secret (JSON: route id -> { in_usd_micro_per_m, out_usd_micro_per_m, cached_in_usd_micro_per_m? }); any price the provider module's routes() still returns is ignored. Missing or malformed secret, or a catalog route without a price, refuses boot. cached_in_usd_micro_per_m absent: the provider bills cached input as input, and a lower price_cached is then not sold (alert cached_price_below_cost). At boot a route sold below its cost is taken out of its offering (alert offering_price_below_cost). The old route_costs key is refused at boot.",
   "_comment_ledger": "anchor_url: the anchor's address (ledger); ledger_genesis: true only in the first release (the ledger creates the writer on a fresh anchor), false in every later release.",
   "_comment_admin": "K8, optional: \"admin\": { \"port\": <1024-65535>, \"host\"?: <IP> } serves the admin endpoint only on that port (same TLS key, hybrid-only), bound to host, which must be an address inside the container, or left out (default 0.0.0.0); an address the container does not have, or a port in use, refuses boot (boot_refused admin_listen, exit 78); the public port then answers admin with 404. The port is never published in the compose nor in the app-compose port policy, so it is reachable only from inside the CVM network. Absent (default): admin on the public port.",
   "_comment_proxy": "proxy_protocol: must equal pp of port 8443 in app-settings.json port_policy. Spike S1: behind dstack TLS passthrough the TCP peer is always the dstack gateway; the client address for login limits comes from the PROXY v2 header.",
@@ -412,5 +545,6 @@
   "_comment_login": "Sign-in methods (owner decision 2026-12-21: Google, wallet and email on the website). Wallet is always on. Google: add \"google\": { \"client_id\": \"<number>-<id>.apps.googleusercontent.com\" } to login (public, no secret; boot and check-release refuse another form; services/gateway-tee/src/google.js). Email: off until a mail service account exists; to turn it on: login.email true, a top-level mailer { provider: 'resend', from: 'IDYL <login@your verified domain>' } and the IDYL_MAIL_KEY secret (services/gateway-tee/src/mailer.js); check-release refuses half of it (email_without_mailer, mailer_bad), boot refuses a missing key.",
   "login": {
     "email": false
-  }
+  },
+  "_comment_topup": "Crypto top-ups (services/gateway-tee/src/topup/config.js): off, because there is no top-level topup block here. To turn them on: add topup { url, key_id, environment, manifest_keys, limits, stable_deviation_permille, networks } in the form config.js checks, and set the IDYL_TOPUP_KEY secret. A malformed block refuses boot and check-release (topup_bad); a block without the secret boots with top-ups off and warns (topup_key_missing)."
 }

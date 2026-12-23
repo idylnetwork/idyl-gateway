@@ -48,18 +48,32 @@ export const BRAIN_PATHS = Object.freeze([
   'M6.004 5.125a4 4 0 0 0-2.526 5.77',
 ]);
 
-/** The model's name: "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214-unrestricted". The standard tier is not named. */
+/**
+ * Tokens per second, or null when nothing was measured: the median of the offering's route, the slowest one when several
+ * can serve, so it is never promised faster than it may be. Routes as the catalog sends them ({ p50_tps }) or as Desktop keeps them ({ p50 }).
+ */
+export function speedOf(o) {
+  const all = (Array.isArray(o?.routes) ? o.routes : []).map((r) => r?.p50_tps ?? r?.p50);
+  return all.length && all.every((n) => Number.isSafeInteger(n) && n > 0) ? Math.min(...all) : null;
+}
+export const speedText = (n) => (n ? `${n} tok/s` : '');
+export const SPEED_NOTE = 'Typical measured speed of an answer, in tokens per second. A single answer can be slower or faster.';
+
+/** The model's name: "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214-fast", "deepseek-v4.1-flash-1214-unrestricted". The standard tier is not named. */
 export const modelName = (o) => `${o?.model || o?.id || ''}${o?.tier && o.tier !== 'standard' ? `-${o.tier}` : ''}`;
 
 export const GROUPS = Object.freeze([
   Object.freeze({ key: 'unrestricted', title: 'Unrestricted', note: 'Models with built-in refusals removed, for research and expert work where a standard model declines to answer.' }),
-  Object.freeze({ key: 'standard', title: 'Standard', note: 'The models as their makers released them.' }),
+  Object.freeze({ key: 'standard', title: 'Standard', note: 'The models as their makers released them. A fast one is the same model on a faster route, at a higher price.' }),
 ]);
 
-/** [{ key, title, note, items }]: the groups that have models, each with the highest score first, models without a score last. */
+/** [{ key, title, note, items }]: the groups that have models, each with the highest score first, models without a score last; a fast one right after its model's standard one. */
 export function groupModels(list) {
   const of = (o) => (o?.tier === 'unrestricted' ? 'unrestricted' : 'standard');
-  return GROUPS.map((g) => ({ ...g, items: (list || []).filter((o) => of(o) === g.key).sort((a, b) => (raw(b) ?? -1) - (raw(a) ?? -1)) })).filter((g) => g.items.length);
+  const all = list || [];
+  const first = (o) => all.findIndex((x) => x.model === o.model && of(x) === of(o)); // models with the same score, or none, stay together
+  const order = (a, b) => (raw(b) ?? -1) - (raw(a) ?? -1) || first(a) - first(b) || (a.tier === 'fast') - (b.tier === 'fast');
+  return GROUPS.map((g) => ({ ...g, items: all.filter((o) => of(o) === g.key).sort(order) })).filter((g) => g.items.length);
 }
 
 /** 1048576 → "1M", 262144 → "262K"; null when the catalog does not say. */

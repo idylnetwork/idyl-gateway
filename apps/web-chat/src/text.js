@@ -10,6 +10,12 @@ export const LABEL_TITLE = Object.freeze({
 /** The empty chat's line: no more than WEB_LABEL allows (R12). */
 export const EMPTY_TEXT = 'Your message is encrypted in this browser and sealed to IDYL’s verified gateway, so only that enclave can open it. This page’s code is served by IDYL: see “What this page checks”.';
 
+export const GRADE_LABEL = 'Privacy grade';
+/** R-C2: the grade of the route that served an answer, from its signed evidence. An answer without one says nothing. */
+export const GRADE_TEXT = Object.freeze({
+  e2e: 'End-to-end: on the provider’s side, your request was decrypted inside the model’s own enclave.',
+  relay: 'Relay: the provider’s gateway enclave, which was verified, decrypted your request and passed it on to the model. The model server behind it is not checked for each request.',
+});
 export const PROOF_TEXT = Object.freeze({
   valid: 'The provider’s end-of-answer proof matched the answer as received.',
   channel_only: 'This route’s proof is its pinned, verified channel.',
@@ -49,9 +55,10 @@ export const REFUSAL_TEXT = Object.freeze({
   no_funds: 'Your balance is too low for this request. The price of the longest possible answer is set aside first; only what is used is charged. A cheaper model may still work.',
   agent_cap: 'This conversation has reached its spending cap. Raise the cap to continue.',
   no_route: 'This model is not available right now. You were not charged.',
-  provider_check_failed: 'The model’s secure enclave could not be verified, so nothing was forwarded. You were not charged.',
+  price_changed: 'The price of this model went up before this message was accepted, so it was not sent on. You were not charged. The new price is shown now: send the message again to use it.',
+  provider_check_failed: 'The provider’s secure enclave could not be verified, so nothing was forwarded. You were not charged.',
   provider_refused: 'The model’s provider refused this request.',
-  rate_limited: 'Too many requests right now. Try again in a moment.',
+  rate_limited: 'Too many requests right now, so this message was not answered. You were not charged. Send it again in a moment.',
   first_token_timeout: 'The model did not start answering in time.',
   anchor_unavailable: 'IDYL cannot take new requests right now. Try again shortly.',
   draining: 'IDYL is restarting its gateway. Try again in a few minutes.',
@@ -63,6 +70,8 @@ export const REFUSAL_TEXT = Object.freeze({
   task_closed: 'This conversation’s budget is no longer open. Send the message again.',
   cap_below_used: 'The cap is below what this conversation has already spent.',
   session_required: 'Sign in to do this.',
+  topup_unavailable: 'Adding funds with crypto is not available right now. Try again in a few minutes.',
+  topup_address_limit: 'No new address can be made today for this account or this internet connection. An address you already have still works. Try again tomorrow.',
   unknown_request: 'IDYL no longer has an answer for this request.',
   internal: 'IDYL’s gateway had a problem with this request.',
   bad_envelope: 'IDYL’s gateway could not open this request. Send it again.',
@@ -71,6 +80,9 @@ export const REFUSAL_TEXT = Object.freeze({
   bad_evidence: 'The answer’s evidence did not check out. Treat this answer as unverified.',
   cut: 'The connection broke, so the answer was cut off.',
 });
+/** One line beside the message box when a conversation's model costs more than it did there before. */
+export const dearerText = (name, is, was) => `${name} costs more now, per 1M tokens: input ${is[0]}, cached ${is[1]}, output ${is[2]} (was ${was[0]}, ${was[1]}, ${was[2]}).`;
+
 export const refusalText = (code) => REFUSAL_TEXT[code] || GATEWAY_CHECK_TEXT[code] || 'The request was refused.';
 
 export const SIGNING_OUT = 'Signing out…';
@@ -108,6 +120,7 @@ export const VERIFY_TEXT = Object.freeze({
   cannot: [
     'A web page cannot check its own code. This page is served by IDYL’s gateway, so you trust IDYL for it. IDYL Desktop does not have this limit.',
     'A browser does not show which key the secure connection uses, so this page cannot pin it to the attested key as Desktop does. Your messages are still encrypted to the attested key inside that connection.',
+    'On some routes the provider’s gateway enclave decrypts your message and passes it on to the model. IDYL’s gateway verifies that enclave, but the model server behind it is not checked for each request.',
     'Provider evidence is kept with each answer; this browser does not re-check the provider’s hardware chain itself (Desktop does).',
   ],
   howTitle: 'Check it from outside',
