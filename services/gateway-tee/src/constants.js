@@ -46,11 +46,23 @@ export const PROVIDER_EVIDENCE_MAX_B64 = P.LIMITS.MAX_FRAME_BYTES - 24 * 1024;
 export const ACCOUNT_OPS_PER_MINUTE = 60;
 /** Hard cap on task.* request_ids kept for the replay window (G7/R-G8 memory), and each account's share. */
 export const OPS_SEEN_MAX = 200_000;
-export const OPS_SEEN_PER_ACCOUNT = ACCOUNT_OPS_PER_MINUTE * 12; // the replay window twice over, plus margin
+export const OPS_SEEN_PER_ACCOUNT = 2 * ACCOUNT_OPS_PER_MINUTE * 12; // sign-ins and API keys (a limiter each), the replay window twice over, plus margin
 
 /** R-P7: IDYL's own per-account limits, below the providers' per-key limits. [to set] */
 export const ACCOUNT_REQUESTS_PER_MINUTE = 60;
 export const ACCOUNT_CONCURRENT_REQUESTS = 4;
+/**
+ * The most all API keys of an account together may take of the two limits above, so that a program (or a leaked key) never
+ * leaves the owner without a chat: a quarter of the minute and one place always stay for sign-ins. Their account
+ * operations and kept refusals are counted apart too.
+ */
+export const API_KEYS_REQUESTS_PER_MINUTE = 45;
+export const API_KEYS_CONCURRENT_REQUESTS = 3;
+/**
+ * The OpenAI libraries give up after 600 s and repeat the request twice, each a new charged one. So an answer of the
+ * OpenAI-compatible API ends before that: this limit and then up to ABORT_READ_MAX_MS to read what the provider billed.
+ */
+export const PLAIN_TOTAL_TIMEOUT_MS = 540_000;
 
 /** Largest sealed request body accepted on POST /v1/sealed: idyl-protocol's plaintext limit plus envelope overhead. */
 export const MAX_ENVELOPE_BYTES = P.LIMITS.MAX_REQUEST_BYTES + 1 + 16 + P.XWING.CT + 16;
@@ -72,12 +84,30 @@ export const EVIDENCE_STORE_MAX_BYTES = 128 * 1024 * 1024;
  * the client address group (address.js, memory only, section 2.2 "rate-limit counters"), by the login address (email or
  * wallet), and overall. [to set]
  */
-export const LOGIN_PER_PEER_PER_MINUTE = 10;
-export const LOGIN_PER_WIDE_GROUP_PER_MINUTE = 60; // IPv6 /48
+export const LOGIN_PER_PEER_PER_MINUTE = 30; // 15 sign-ins at one moment from one address: an office, a phone company, an event
+/** login.methods: every load of the web chat reads it, and a whole office can be one address. A read that keeps nothing. */
+export const LOGIN_METHODS_PER_PEER_PER_MINUTE = 120;
+export const LOGIN_PER_WIDE_GROUP_PER_MINUTE = 180; // IPv6 /48
+/**
+ * First steps of one IPv4 address or IPv6 /48 in a day: this many at once, and as many again as come back in a day. Every new
+ * account stays in the ledger's state, which is written whole at each checkpoint, so making
+ * accounts must not be free for one connection. [to set]
+ */
+export const LOGIN_PER_NETWORK_AT_ONCE = 500;
+export const LOGIN_PER_NETWORK_PER_DAY = 1000;
+/**
+ * New accounts (login.js createNewAccountLimit) [to set], by network: an IPv4 /24 or an IPv6 /40. In any hour at most `all`. While
+ * fewer than `calm` were made, a network may have `network` in the hour, so 300 people of one event or 400 of one phone company get in.
+ * From there to `shared` a network gets its fair share of it, never less than `few`; the rest is for networks that have made fewer than `few`.
+ */
+export const NEW_ACCOUNTS_HOUR = Object.freeze({ all: 3000, shared: 2000, calm: 1000, network: 500, few: 16 });
+/** Above so many in 24 hours (many days' worth of newcomers), a network with `network` of them waits: a flood that goes on all day. */
+export const NEW_ACCOUNTS_DAY = Object.freeze({ calm: 5000, network: 50 });
 export const LOGIN_PER_ADDRESS_PER_MINUTE = 5;
-export const LOGIN_PER_MINUTE = 600;
+/** Three times what it was, like the two above: locking everybody out still takes about 90 addresses (login.js, U3). */
+export const LOGIN_PER_MINUTE = 1800;
 /** login.* request_ids recorded in the replay window (G7/R-G8): only ops that passed every limit, overall included, are
- * recorded, so at most its burst plus LOGIN_PER_MINUTE × twice the window (600 + 6000 entries); the cap is above. */
+ * recorded, so at most its burst plus LOGIN_PER_MINUTE × twice the window (1,800 + 18,000 entries); the cap is above. */
 export const LOGIN_SEEN_MAX = LOGIN_PER_MINUTE * 12;
 /** Time limit on the mailer's delivery of a login code (login.email.start). */
 export const MAILER_CALL_MAX_MS = 15_000;
@@ -88,11 +118,11 @@ export const MAILER_CALL_MAX_MS = 15_000;
  */
 export const MAIL_PER_ADDRESS_PER_NETWORK_PER_HOUR = 5; // one network's own sends to one address
 export const MAIL_PER_ADDRESS_PER_HOUR = 10; // all networks to one address: also the most mail an address gets
-export const MAIL_PER_NETWORK_PER_HOUR = 20;
-export const MAIL_PER_NETWORK_PER_DAY = 100;
+export const MAIL_PER_NETWORK_PER_HOUR = 60;
+export const MAIL_PER_NETWORK_PER_DAY = 300;
 /** All addresses together in any 24 hours: a backstop against cost only; addresses that already have an account still
  *  get their code past it. */
-export const MAIL_PER_DAY = 2000;
+export const MAIL_PER_DAY = 5000; // 1,000 new customers a day, some of whom ask twice, with room
 
 /** Admin endpoint (POST /v1/admin): failed authentications per minute per client address group (a right token is
  * never refused by it). */

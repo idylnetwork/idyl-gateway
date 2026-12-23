@@ -28,6 +28,8 @@ import { mailerConfigProblem } from '../../services/gateway-tee/src/mailer.js';
 import { topupConfigProblem } from '../../services/gateway-tee/src/topup/config.js';
 import { googleConfigProblem } from '../../services/gateway-tee/src/google.js';
 import { mainName, extraNames } from '../../services/gateway-tee/src/extra-names.js';
+import { plainApiOf } from '../../services/gateway-tee/src/plain-api.js';
+import { termsVersionOf } from '../../services/gateway-tee/src/terms.js';
 
 /** tls.domain as main.js resolves it at boot (a stand-in app id for the host's own address), or null when refused. */
 const domainOf = (tls) => {
@@ -208,6 +210,16 @@ export async function checkGatewayConfig(config, { rehearsal = false, prices = n
     for (const n of extraNames(config.tls)) if (isPlaceholderHost(n)) placeholder.push(`tls_also_placeholder: tls.also ${n} is a placeholder`);
   } catch (e) {
     problems.push(`tls_also_bad: ${e.message}`);
+  }
+  try {
+    plainApiOf(config);
+  } catch (e) {
+    problems.push(`plain_api_bad: ${e.message}`);
+  }
+  try {
+    termsVersionOf(config);
+  } catch (e) {
+    problems.push(`terms_version_bad: ${e.message}`);
   }
   if (!domainOf(config.tls)) problems.push('tls_domain_bad: tls.domain is not a lower-case DNS name, or "<app_id>-8443s.<base domain>", as main.js accepts it (extra-names.js mainName)');
   if (Object.hasOwn(config, 'route_costs')) problems.push('route_costs_present: main.js refuses route_costs (R-C1 prices come from the IDYL_PROVIDER_PRICES secret)');

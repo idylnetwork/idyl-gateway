@@ -25,6 +25,10 @@ body { overflow: hidden; }
 .wc-si-h { font: 600 15px/1.3 var(--font-ui); margin: 8px 0 0; }
 .wc-si-wallets button { flex: 1; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .wc-si-wallets { display: flex; flex-wrap: wrap; gap: 10px; }
+.wc-google { display: flex; align-items: center; justify-content: center; gap: 12px; min-height: 44px; padding: 10px 16px; border: 1px solid #8e918f; border-radius: var(--r-md); background: #131314; color: #e3e3e3; font: 500 15px/1.3 var(--font-ui); cursor: pointer; }
+.wc-google:hover { background: #1f1f20; }
+.wc-google:disabled { opacity: .6; cursor: default; }
+.wc-google svg { width: 20px; height: 20px; flex: none; }
 .wc-si-email { display: flex; flex-direction: column; gap: 8px; }
 .wc-si-email input { height: 42px; padding: 0 14px; border-radius: var(--r-md); border: 1px solid var(--line-strong); background: var(--ink-850); color: var(--bone); font: inherit; }
 .wc-si-label { font-size: 12.5px; color: var(--mute); border-top: 1px solid var(--line); padding-top: 14px; margin: 6px 0 0; }
@@ -312,7 +316,9 @@ body { overflow: hidden; }
   #model option .wc-score { margin-left: auto; }
   #model option::checkmark { margin-left: 0; width: 14px; }
   @media (max-width: 760px) { #model::picker(select) { margin-inline: 10px; } }
-  :is(#model, #effort) option:is(:hover, :focus-visible) { background: var(--line); outline-offset: -2px; }
+  #model option:disabled { color: var(--mute); cursor: default; }
+  #model option:disabled .wc-score { opacity: .45; }
+  :is(#model, #effort) option:not(:disabled):is(:hover, :focus-visible) { background: var(--line); outline-offset: -2px; }
 }
 .wc-score { display: inline-flex; flex: none; align-items: center; gap: 4px; min-width: 32px; color: #6fb1ea; font: 500 11.5px/1 var(--font-ui); font-variant-numeric: tabular-nums; cursor: default; }
 .wc-score::after { content: attr(data-n); }
@@ -323,6 +329,7 @@ body { overflow: hidden; }
 .wc-sel:has(#cap)::before { content: ''; width: 15px; height: 15px; border: 2px solid #8995a7; border-radius: 50%; position: absolute; left: 6px; top: 9px; pointer-events: none; }
 .wc-spent { order: -1; color: var(--mute); font-size: 12px; }
 #send { flex: none; border-radius: 50%; padding: 0; width: 36px; height: 36px; font-size: 0; position: relative; margin-left: 4px; }
+#send:disabled { opacity: .4; cursor: default; }
 #send::before, #send::after { content: ''; position: absolute; }
 #send[type=submit]::before { width: 2px; height: 16px; background: currentColor; border-radius: 2px; }
 #send[type=submit]::after { width: 11px; height: 11px; border: solid currentColor; border-width: 2px 2px 0 0; transform: translateY(-2px) rotate(-45deg); }

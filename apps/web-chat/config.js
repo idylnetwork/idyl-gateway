@@ -21,8 +21,7 @@ export const RELEASE_THRESHOLD = 1;
 export const MIN_LIST_VERSION = 4;
 export const SIMULATED = false;
 /**
- * The one switch for the sentences by which a customer accepts IDYL's terms (src/legal.js): null shows none of them.
- * Once the owners have approved the legal texts and they are online, the effective date of the Terms, 'YYYY-MM-DD';
- * a newer date asks every account once more.
+ * Sign-in with Google (src/google.js), offered when the gateway offers it (login.methods). `home`: the one address of
+ * this page that Google sends people back to (<home>/signin/google, entered in Google's client settings).
  */
-export const TERMS_VERSION = null;
+export const GOOGLE = Object.freeze({ authorize: 'https://accounts.google.com/o/oauth2/v2/auth', home: 'https://gw.idylnetwork.com' });

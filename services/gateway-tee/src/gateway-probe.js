@@ -6,7 +6,8 @@
 //             first-token timeout inside the window, or a half-open route whose probe slot is free. At most one probe in
 //             flight per route, and none sooner than PROBE_MIN_INTERVAL_MS after the last one on that route; half-open:
 //             after a probe that timed out while the route stayed half-open, the gap doubles up to the route's cool-down
-//             (provider-tee's describe().slow_routes), and a pass or a re-trip resets it.
+//             (provider-tee's describe().slow_routes), and a pass or a re-trip resets it. 'balance' (balance.js): one route
+//             of a provider that refused for lack of our balance, when its wait is over; provider-tee reads the answer.
 //   request   a fixed, content-free prompt (PROBE_PROMPT), max_tokens 1, through provider-tee's chat(route, req,
 //             signal, enclave, { probe: true }): provider-tee's separate probe key, never a pool key, no account id.
 //             provider-tee takes the half-open slot itself. No ledger reservation, no charge and no record: nothing
@@ -20,8 +21,8 @@
 
 export const PROBE_MIN_INTERVAL_MS = 60_000;
 export const PROBE_PROMPT = 'ping';
-export const PROBE_REASONS = Object.freeze(['rejected', 'rate_limited', 'error', 'check_failed']);
-const PROVIDER_CODES = new Set(['rejected', 'rate_limited', 'error']);
+export const PROBE_REASONS = Object.freeze(['rejected', 'rate_limited', 'error', 'unavailable', 'check_failed']);
+const PROVIDER_CODES = new Set(['rejected', 'rate_limited', 'error', 'unavailable']);
 
 const withTimeout = (p, ms) => {
   let timer;

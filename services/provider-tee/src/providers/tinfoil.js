@@ -156,9 +156,9 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
         }
         reportResponse(onResponse, res); // (R-P7: the API reads rate-limit headers per key)
         if (res.status !== 200) {
-          await readBody(res.body, 1 << 20).catch(() => {}); // read and drop: never logged (R-G10)
+          const said = await readBody(res.body, 1 << 20).catch(() => null); // never logged (R-G10)
           // 4xx (incl. 429): refused before inference, nothing billed. 5xx: the provider may have started, usage unknown.
-          throw httpError(res.status);
+          throw httpError(res.status, said);
         }
         const it = readChatStream(res.body, { signal });
         let r;
@@ -173,7 +173,7 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
           return;
         }
         if (!done) throw new ProviderError('error', state.usage ?? undefined);
-        yield { type: 'final', usage: state.usage ?? undefined, provider_request_id: state.id, proof: PROOF.CHANNEL_ONLY, hashes: { response_sha256: hash } };
+        yield { type: 'final', usage: state.usage ?? undefined, provider_request_id: state.id, finish_reason: state.finish, proof: PROOF.CHANNEL_ONLY, hashes: { response_sha256: hash } };
       })();
     },
 

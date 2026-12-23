@@ -57,10 +57,14 @@ export function statusNote(d, { smallest = null, now = Date.now() } = {}) {
   }
   if (d.status === 'taken_back') return RETAKEN;
   if (d.status === 'processing' && !d.reason) return 'The network confirmed it. Your balance is next.';
+  if (d.status === 'processing' && d.reason === 'verification' && d.expected_at !== null) {
+    const left = Math.max(0, d.expected_at - now) / 1000;
+    return `Your payment has arrived. A second independent source has to confirm it, then the full amount is credited automatically. Next check ${left < 90 ? 'within a minute or so' : `around ${clock(d.expected_at, now)}`}.`;
+  }
   if (d.status !== 'queued') return REASON[d.reason] ?? null;
   const rest = d.credited_usd_micro ? `${fmtMicro(d.credited_usd_micro)}${d.total_usd_micro ? ` of ${fmtMicro(d.total_usd_micro)}` : ''} is in your balance. The rest is` : 'It is';
   if (d.reason === 'paused') return `Crediting is paused for the moment. ${rest} credited automatically when it resumes.`;
-  return d.expected_at === null ? `${rest} credited automatically as the daily limit frees up.` : `${rest} credited automatically by about ${clock(d.expected_at, now)}.`;
+  return d.expected_at === null ? `${rest} credited automatically as soon as possible.` : `${rest} credited automatically by about ${clock(d.expected_at, now)}.`;
 }
 /** How far a payment on its way is, 0 to 1: by blocks where the network counts them, else by the usual time; null: not known. */
 export function progressOf(d, now = Date.now()) {
@@ -127,11 +131,11 @@ const outside = (url, text, label) => h('a', { href: url, target: '_blank', rel:
 const offline = () => globalThis.navigator?.onLine === false;
 
 /**
- * createTopupView({ api, account, table, onCredited, signedOut, alive, again }) → { cards(topup) → nodes }
- *   alive(): still on screen; onCredited(): the ledger added or took back something since the last look; again(): load
+ * createTopupView({ api, terms, table, onCredited, signedOut, alive, again }) → { cards(topup) → nodes }
+ *   terms: the account's, { version, top_up } or null (none in force); alive(): still on screen; onCredited(): the ledger added or took back something since the last look; again(): load
  *   Billing once more.
  */
-export function createTopupView({ api, account, table, onCredited, signedOut, alive, again, loadDeps = () => import('../vendor/topup-deps.js') }) {
+export function createTopupView({ api, terms, table, onCredited, signedOut, alive, again, loadDeps = () => import('../vendor/topup-deps.js') }) {
   let deps = null;
   const vendored = () => (deps ??= loadDeps().catch((e) => { deps = null; throw e; }));
   const ended = (r) => r.state === 'refused' && r.code === 'auth_failed' && (signedOut(), true);
@@ -215,7 +219,7 @@ export function createTopupView({ api, account, table, onCredited, signedOut, al
   }
 
   function addFunds(topup) {
-    const { networks, at_once_usd_micro: atOnce, min_usd_micro: min, dust_usd_micro: dust, paused: stopped = false } = topup;
+    const { networks, min_usd_micro: min, dust_usd_micro: dust, paused: stopped = false } = topup;
     let paused = stopped;
     const formMin = testing() ? dust : min;
     const usable = networks.filter((n) => n.assets.length);
@@ -347,7 +351,6 @@ export function createTopupView({ api, account, table, onCredited, signedOut, al
             ['You send', text], ['Network', network.name], ['To your IDYL address', h('code', { class: 'tu-code', text: address })],
             asset.contract ? ['Token contract', h('code', { class: 'tu-code', text: asset.contract })] : null,
             ['Added to your balance', [usd === null ? 'Its dollar value when confirmed' : `About ${fmtMicro(usd)}`, tiers.length ? `, usually ${usd === null && waits(tiers).length > 1 ? 'within the times above' : waits(tiers, usd ?? 0)[0][1]} after you send` : '']],
-            atOnce && usd > atOnce ? ['Large payment', `${dollars(atOnce)} at once, then up to ${dollars(atOnce)} a day, automatically`] : null,
           ].filter(Boolean).map(([k, v]) => h('div', {}, h('dt', { text: k }), h('dd', {}, v)))),
           h('p', { class: 'muted' }, `Your wallet adds the network’s fee${network.family === 'solana' && asset.contract ? ' and, the first time, about 0.002 SOL to open the token account' : ''}. Check that it shows this same address: a payment cannot be undone.`),
           out, h('div', { class: 'tu-actions' }, go, back));
@@ -434,7 +437,6 @@ export function createTopupView({ api, account, table, onCredited, signedOut, al
             network.state === 'delayed' ? `${network.name} is slow right now, so it may take longer. Nothing is lost.` : null],
           ['You get', asset.stable ? `$1 for 1 ${asset.asset}` : 'Its value in US dollars', asset.stable ? 'Or its market value, if that is lower.' : 'At the exchange rate when it is confirmed.'],
           min ? [`Sent less than ${dollars(min)}?`, 'Still credited', `Nothing is lost, from ${smallestOf(asset, dust)}.`] : null,
-          atOnce ? [`More than ${dollars(atOnce)}?`, 'All of it is credited', `${dollars(atOnce)} at once, then up to ${dollars(atOnce)} a day, automatically.`] : null,
         ]));
       };
       showFacts(network.credit_tiers);
@@ -448,11 +450,28 @@ export function createTopupView({ api, account, table, onCredited, signedOut, al
       title.focus({ preventScroll: true });
       reveal(panel.closest('.ac-card'), true);
 
-      const ask = topupTerms(account, () => { title.focus({ preventScroll: true }); start(); });
-      if (!ask) return start();
-      live.none = true; // no address yet, so nothing to wait for
-      drawLive(list.now());
-      place.replaceChildren(ask);
+      agreed();
+
+      /** The address, or first the tick. `changed`: other Terms are in force than those this page asked for. */
+      function agreed(changed = false) {
+        const ask = topupTerms(terms, { acceptTerms: api.acceptTerms, ended, onNewer, changed, onAgreed: () => { terms = { ...terms, top_up: true }; if (!ask.isConnected) return; title.focus({ preventScroll: true }); start(); } });
+        if (!ask) return start();
+        live.none = true; // no address yet, so nothing to wait for
+        drawLive(list.now());
+        place.replaceChildren(ask);
+      }
+
+      /** The gateway refused by its Terms: reads what it asks of this account now and goes on with that. False: nothing new to go by. */
+      async function onNewer() {
+        const now = await api.getAccount();
+        if (!here() || ended(now)) return true;
+        const next = now.data?.terms;
+        if (!now.data || (!next && !terms) || (next && next.version === terms?.version && next.top_up === terms.top_up)) return false;
+        terms = next;
+        title.focus({ preventScroll: true });
+        agreed(true);
+        return true;
+      }
 
       function start() {
         const found = walletsFor(network).catch(() => []);
@@ -470,6 +489,7 @@ export function createTopupView({ api, account, table, onCredited, signedOut, al
           clearTimeout(later);
           clearTimeout(limit);
           if (!here() || ended(r)) return;
+          if (r.code === 'terms_required' && await onNewer()) return; // newer Terms since this page read the account
           const address = r.data?.network === network.network ? r.data.address : null;
           if (!address) {
             live.none = true;

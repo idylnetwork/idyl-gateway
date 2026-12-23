@@ -45,6 +45,7 @@ export function createMockProvider({ routes: given = MOCK_ROUTES, scenarios = {}
       return byId(route?.id)?.tools ?? 'none';
     },
     rateLimited: () => false,
+    keySpent: () => false,
     ownFailures: () => false,
     supportsTools(route) {
       return byId(route?.id)?.tools === 'native';

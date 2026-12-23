@@ -35,11 +35,24 @@ const SETTLEMENT_FIELDS = {
   quota_after: T.int(0),
   balance_after: T.int(0),
   proof: T.nullable(T.oneOf(...PROOF)),          // null: refused before any answer existed
-  usage: T.obj({ tokens_in: T.int(0), tokens_out: T.int(0), source: T.nullable(T.oneOf(...USAGE_SOURCE)) }),
+  usage: T.obj({ tokens_in: T.int(0), tokens_out: T.int(0), source: T.nullable(T.oneOf(...USAGE_SOURCE)),
+    tokens_cached: T.opt(T.int(1)) }), // v0.14: the part of tokens_in charged at the cached price; absent = none
   // v0.6: budget_cap null = a task with no limit (R-A2).
   task: T.opt(T.obj({ task_id: T.hex(16), budget_cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0) })),
 };
 export const Settlement = T.obj(SETTLEMENT_FIELDS);
+/**
+ * Compatibility (rule 2) for frames, v0.14: a gateway sends an older client the settlement without usage.tokens_cached,
+ * and no `finish_reason` data frame. A v0.14 client gets, after the last text or tool call of a complete answer, one
+ * data frame { finish_reason } ('stop' | 'length' | 'tool_calls' | ..., the provider's word), when the provider gave one.
+ */
+export const FRAME_FIELDS_SINCE = Object.freeze({ 'settlement.usage.tokens_cached': 14, 'data.finish_reason': 14 });
+export const FINISH_REASONS = Object.freeze(['stop', 'length', 'tool_calls', 'content_filter']);
+export function settlementFor(s, proto) {
+  if (proto >= FRAME_FIELDS_SINCE['settlement.usage.tokens_cached'] || s.usage?.tokens_cached === undefined) return s;
+  const { tokens_cached, ...usage } = s.usage;
+  return { ...s, usage };
+}
 
 const base = { n: T.int(0, 0xffffffff), final: T.bool() };
 const SHAPES = {
@@ -64,7 +77,7 @@ export const settlementOf = (f) => ({ request_id: f.request_id, charge: f.charge
  * or a proof that differs between settlement and evidence.
  */
 /** Section 4: refusals after Admitted (settled, charge = what the provider billed, usually 0). */
-export const POST_ADMISSION_CODES = Object.freeze(['no_funds', 'agent_cap', 'no_route', 'provider_check_failed', 'provider_refused', 'rate_limited', 'first_token_timeout', 'total_timeout', 'provider_error']);
+export const POST_ADMISSION_CODES = Object.freeze(['no_funds', 'agent_cap', 'key_limit_reached', 'no_route', 'provider_check_failed', 'provider_refused', 'rate_limited', 'first_token_timeout', 'total_timeout', 'provider_error']);
 /** Codes that may cut an answer after its first token (section 4: provider error, 10 min; 'internal' = gateway fault). */
 export const CUT_CODES = Object.freeze(['total_timeout', 'provider_error', 'internal']);
 /**

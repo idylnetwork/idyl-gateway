@@ -14,6 +14,8 @@ How to check it: [VERIFY.md](VERIFY.md). Labels used in code comments (R-G8, G4,
 | `services/ledger`, `services/anchor` | Balances and usage counts. They run in the same gateway image (and the anchor in its own confidential VM), so they are public too. |
 | `packages/idyl-protocol` | The wire format and the cryptography (HPKE with a hybrid post-quantum key exchange, hybrid signatures, signed lists). `vendor/` holds three bundled crypto libraries; `scripts/vendor-check.mjs` rebuilds them from pinned sources. |
 | `packages/idyl-verify` | The client library: it checks the gateway's attestation before sending anything and seals every request to the attested key. |
+| `packages/idyl-broker` | The encrypted API for your own programs: a small local server that looks like OpenAI's, checks the gateway and seals every request to it. |
+| `packages/idyl-openai` | The translation between OpenAI's format and IDYL's protocol, used by the gateway and the broker. |
 | `deploy/gateway-tee`, `deploy/anchor-tee` | Everything needed to rebuild the container images byte for byte (`build-image.mjs`) and to recompute the hash the confidential VM measures (`release-entry.mjs`). |
 | `tools/verify` | `idyl-verify-cli`: fetches a gateway's attestation, rebuilds the image, and compares. |
 

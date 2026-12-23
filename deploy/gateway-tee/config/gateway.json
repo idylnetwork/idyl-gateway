@@ -516,11 +516,13 @@
   "_comment_proxy": "proxy_protocol: must equal pp of port 8443 in app-settings.json port_policy. Spike S1: behind dstack TLS passthrough the TCP peer is always the dstack gateway; the client address for login limits comes from the PROXY v2 header.",
   "proxy_protocol": true,
   "_comment_tls": "tls.domain: the gateway's DNS name (PLACEHOLDER until it is named), pointed at the dstack passthrough (deploy/launch/2-gateway.mjs writes the host's own address of this app); tls.also: optional further names of the same gateway, each certified by itself once its DNS records exist (src/extra-names.js); tls.acme_directory: Let's Encrypt production. ACME runs inside the CVM with TLS-ALPN-01 on 8443 (src/acme.js).",
+  "_comment_plain_api": "Optional, absent = off: \"plain_api\": { \"name\": \"api.idylnetwork.com\", \"tls_groups\": [\"X25519MLKEM768\", \"X25519\"] } serves the OpenAI-compatible API on that name, which must also be listed in tls.also, after the web chat's name. tls_groups holds for that name only; every other name stays hybrid-only. [\"X25519MLKEM768\"] alone = hybrid-only there too. A name that accepts X25519 serves nothing but this API and the public documents. The gateway boots and works before the name has DNS records: until then the name has no certificate and the API is reachable nowhere; it orders one every hour.",
   "tls": {
     "domain": "<app_id>-8443s.dstack-pha1-prod5.phala.network",
     "acme_directory": "https://acme-v02.api.letsencrypt.org/directory",
     "also": [
-      "gw.idylnetwork.com"
+      "gw.idylnetwork.com",
+      "api.idylnetwork.com"
     ]
   },
   "_comment_release": "release_keys: IDYL release public key(s) in the hybrid JSON form (scripts/release-key.mjs), the same the clients pin; publishReleaseList (admin) accepts only lists they sign, release_threshold distinct signers (pilot 1). EMPTY until the pilot public key is provided.",
@@ -542,9 +544,17 @@
       }
     }
   },
-  "_comment_login": "Sign-in methods (owner decision 2026-12-21: Google, wallet and email on the website). Wallet is always on. Google: add \"google\": { \"client_id\": \"<number>-<id>.apps.googleusercontent.com\" } to login (public, no secret; boot and check-release refuse another form; services/gateway-tee/src/google.js). Email: off until a mail service account exists; to turn it on: login.email true, a top-level mailer { provider: 'resend', from: 'IDYL <login@your verified domain>' } and the IDYL_MAIL_KEY secret (services/gateway-tee/src/mailer.js); check-release refuses half of it (email_without_mailer, mailer_bad), boot refuses a missing key.",
+  "_comment_login": "Sign-in methods (owner decision 2026-12-21: Google, wallet and email on the website). Wallet is always on. Google: off while google is null; to turn it on put { \"client_id\": \"<number>-<id>.apps.googleusercontent.com\" } there (public, no secret; boot and check-release refuse another form; services/gateway-tee/src/google.js). The client at Google (type Web application) needs the JavaScript origin https://idylnetwork.com (Desktop, through the site) and the redirect URI https://gw.idylnetwork.com/signin/google (web chat, GOOGLE.home in apps/web-chat/config.js), and a published consent screen. Email: off until a mail service account exists; to turn it on: login.email true, a top-level mailer { provider: 'resend', from: 'IDYL <login@your verified domain>' } and the IDYL_MAIL_KEY secret (services/gateway-tee/src/mailer.js); check-release refuses half of it (email_without_mailer, mailer_bad), boot refuses a missing key.",
   "login": {
-    "email": false
+    "email": false,
+    "google": null
   },
-  "_comment_topup": "Crypto top-ups (services/gateway-tee/src/topup/config.js): off, because there is no top-level topup block here. To turn them on: add topup { url, key_id, environment, manifest_keys, limits, stable_deviation_permille, networks } in the form config.js checks, and set the IDYL_TOPUP_KEY secret. A malformed block refuses boot and check-release (topup_bad); a block without the secret boots with top-ups off and warns (topup_key_missing)."
+  "_comment_topup": "Crypto top-ups (services/gateway-tee/src/topup/config.js): off, because there is no top-level topup block here. To turn them on: add topup { url, key_id, environment, manifest_keys, limits, stable_deviation_permille, networks } in the form config.js checks, and set the IDYL_TOPUP_KEY secret. A malformed block refuses boot and check-release (topup_bad); a block without the secret boots with top-ups off and warns (topup_key_missing).",
+  "plain_api": {
+    "name": "api.idylnetwork.com",
+    "tls_groups": [
+      "X25519MLKEM768",
+      "X25519"
+    ]
+  }
 }

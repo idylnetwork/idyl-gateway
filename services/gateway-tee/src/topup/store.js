@@ -1,7 +1,8 @@
 // What top-ups remember beside the ledger, on the same encrypted volume, never in it. Nothing here says what is due or what
 // was given: losing it moves no money (topup.js reads the service's whole stream after each start).
 //
-//   state.json       { v: 3, dismissed }: what an operator closed, the one closed first in front   written whole (tmp + fsync + rename)
+//   state.json       { v: 3, dismissed, silent }: what an operator closed, the one closed first in front   written whole (tmp + fsync + rename)
+//                    silent: accounts whose sum the service does not tell
 //   addresses.jsonl  one line per address given, a later one of the same account and family is the one shown: { a: account, f: family, d: address, t: ms, s: ms }   append + fsync
 //                     t: when it came here; s: when the service gave it out, by its word (only in the list for its restore)
 //
@@ -24,7 +25,7 @@ export function topupStore(dir) {
   function loadState() {
     if (!existsSync(statePath)) return EMPTY();
     const s = JSON.parse(readFileSync(statePath, 'utf8'));
-    if (!plain(s) || s.v !== 3 || !plain(s.dismissed) || !Object.values(s.dismissed).every((d) => plain(d) && (typeof d.digest === 'string' || Number.isSafeInteger(d.amount)))) throw new Error('topup state');
+    if (!plain(s) || s.v !== 3 || !plain(s.dismissed) || (s.silent !== undefined && !(Array.isArray(s.silent) && s.silent.every((a) => /^[0-9a-f]{32}$/.test(a)))) || !Object.values(s.dismissed).every((d) => plain(d) && (typeof d.digest === 'string' || Number.isSafeInteger(d.amount)))) throw new Error('topup state');
     return s;
   }
 

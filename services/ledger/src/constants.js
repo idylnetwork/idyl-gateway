@@ -3,6 +3,8 @@
 
 /** R-G3.2 checkpoint batch interval, 100–200 ms [to set]. */
 export const CHECKPOINT_INTERVAL_MS = 150;
+/** Checkpoints whose times are kept for the health report (memory only). */
+export const CHECKPOINT_TIMES_KEPT = 50;
 /** Retry interval while the anchor is unreachable (R-G3.5). */
 export const ANCHOR_RETRY_MS = 1000;
 /** R-B4: the journal records out_tokens every 2 s. */
@@ -53,6 +55,8 @@ export const MAX_TAIL_FACTOR_PERMILLE = 10_000;
 export const TAKE_BACK_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
 /** R-B8: in how many steps one top-up can be taken back (each is kept for ever). */
 export const TAKES_PER_EVENT_MAX = 20;
+/** Accepted versions of the Terms kept per account (each is kept for ever). */
+export const TERMS_KEPT_MAX = 50;
 /** Bound on one provider call during recovery (R-B4 (b)); past it the record counts as not there yet. */
 export const PROVIDER_CALL_TIMEOUT_MS = 10_000;
 /** close() waits at most this long for the anchor before giving up (R-B4 recovers the rest). */
@@ -95,3 +99,10 @@ export const ABUSE_REPORT_MAX_AGE_MS = 10 * 60 * 1000;
 export const ABUSE_REPORT_FUTURE_SKEW_MS = 2 * 60 * 1000;
 /** R-P5: replay entries kept per provider within the window (one per provider_request_id); beyond: refused. */
 export const ABUSE_REPORTS_PER_PROVIDER = 10_000;
+
+/**
+ * R-U3 API keys per account [to set]: active ones, and all that are kept (a revoked key stays, so a charge can still name
+ * it, until it is the one unused longest and a new key needs its place). Not in the logic: they only bound the anchored state, which every checkpoint writes whole.
+ */
+export const API_KEYS_ACTIVE_MAX = 20;
+export const API_KEYS_TOTAL_MAX = 200;

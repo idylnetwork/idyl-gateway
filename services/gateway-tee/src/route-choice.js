@@ -18,6 +18,12 @@ const BRIEF_CHECK_MS = 30_000;
 export const RETURN_STABLE_MS = 10 * 60_000;
 export const RETURN_CHECK_MS = 2 * 60_000;
 
+// What customers are shown must not wait for a customer to run into it: a route without a valid check (its last one ended,
+// or failed and its short wait is over) is checked here, whether or not anybody uses it. So a model whose privacy cannot be
+// verified turns grey, and comes back, by itself. At most once in DUE_CHECK_MS per route, DUE_AT_ONCE at a time.
+export const DUE_CHECK_MS = 20_000;
+export const DUE_AT_ONCE = 6;
+
 export function createRouteChoice({ catalog, providers, preference = 'grade_first', avoidProbe = null, now = Date.now, stableMs = RETURN_STABLE_MS, checkMs = RETURN_CHECK_MS, fast = null, bounded = (fn) => fn() }) {
   const lastDown = new Map(); // route id → when it was last seen not usable (only routes not settled yet)
   const lastCheck = new Map();
@@ -26,6 +32,20 @@ export function createRouteChoice({ catalog, providers, preference = 'grade_firs
   const probeFailed = new Map(); // route id → the last failed half-open probe already taken in
   const watched = new Set([...catalog.values()].filter((o) => o.routes.length > 1).flatMap((o) => o.routes)); // a single route has no other to give way to
   let running = null;
+  const inOffers = new Set([...catalog.values()].flatMap((o) => o.routes));
+  const lastDue = new Map(); // route id → when it was last checked here
+  const checking = new Set();
+
+  function checkDue(routes) {
+    const t = now();
+    const due = [...inOffers].filter((id) => routes.get(id)?.check_due === true && !checking.has(id) && t - (lastDue.get(id) ?? -Infinity) >= DUE_CHECK_MS);
+    due.sort((a, b) => (lastDue.get(a) ?? 0) - (lastDue.get(b) ?? 0)); // the one that waited longest first
+    for (const id of due.slice(0, Math.max(0, DUE_AT_ONCE - checking.size))) {
+      lastDue.set(id, t);
+      checking.add(id);
+      Promise.resolve().then(() => bounded(() => providers.verify(routes.get(id)))).catch(() => {}).finally(() => checking.delete(id));
+    }
+  }
 
   const usable = (r) => r.status === 'up' && !(r.needs_probe === true && avoidProbe?.has(r.provider));
 
@@ -54,6 +74,7 @@ export function createRouteChoice({ catalog, providers, preference = 'grade_firs
 
   async function run(readRoutes) {
     const routes = observe(await readRoutes());
+    checkDue(routes);
     const due = [...lastDown.keys()].filter((id) => routes.has(id) && usable(routes.get(id)) && now() - (lastCheck.get(id) ?? -Infinity) >= (brief(id) ? Math.min(BRIEF_CHECK_MS, checkMs) : checkMs));
     if (due.length === 0) return;
     await Promise.all(due.map(async (id) => {
@@ -76,11 +97,19 @@ export function createRouteChoice({ catalog, providers, preference = 'grade_firs
     observe,
     /**
      * Why a route that is up takes no new request of this account now: 'not_fast' (R-C3, fast.js) or 'rate_limited' (R-P7: its
-     * key backs off after a 429, or this account waits for its own ones; the offering's next route serves at its own price until that ends), else null.
+     * key backs off after a 429, or this account waits for its own ones; the offering's next route serves at its own price until that ends),
+     * 'key_spent' (the account's key there has used up a limit of its own, provider-tee balance.js), else null.
      */
     blocked(offering, route, account) {
       if (fast && !fast.qualifies(offering, route.id)) return 'not_fast';
+      if (providers.keySpent?.(route, account?.id)) return 'key_spent';
       return providers.rateLimited?.(route, account?.id) ? 'rate_limited' : null;
+    },
+    /** The same for the public status, which is about no account: only what keeps every account out. */
+    blockedForAll(offering, route) {
+      if (fast && !fast.qualifies(offering, route.id)) return 'not_fast';
+      if (providers.keySpent?.(route)) return 'key_spent';
+      return providers.rateLimited?.(route, null, { every: true }) ? 'rate_limited' : null;
     },
     /** Whether this account's own requests keep failing on this route (provider-tee own-failures.js): used only when no other passes. */
     failing: (route, account) => account?.id !== undefined && providers.ownFailures?.(route, account.id) === true,

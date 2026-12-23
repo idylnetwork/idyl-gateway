@@ -54,7 +54,7 @@ export const REFUSAL_TEXT = Object.freeze({
   suspended: 'This account is suspended.',
   no_funds: 'Your balance is too low for this request. The price of the longest possible answer is set aside first; only what is used is charged. A cheaper model may still work.',
   agent_cap: 'This conversation has reached its spending cap. Raise the cap to continue.',
-  no_route: 'This model is not available right now. You were not charged.',
+  no_route: 'This model is not available right now. You were not charged. Pick another model.',
   price_changed: 'The price of this model went up before this message was accepted, so it was not sent on. You were not charged. The new price is shown now: send the message again to use it.',
   provider_check_failed: 'The provider’s secure enclave could not be verified, so nothing was forwarded. You were not charged.',
   provider_refused: 'The model’s provider refused this request.',
@@ -63,15 +63,20 @@ export const REFUSAL_TEXT = Object.freeze({
   anchor_unavailable: 'IDYL cannot take new requests right now. Try again shortly.',
   draining: 'IDYL is restarting its gateway. Try again in a few minutes.',
   in_progress: 'This request is still being answered.',
-  envelope_expired: 'The request took too long to reach IDYL. Send it again.',
+  envelope_expired: 'The request took too long to reach IDYL, or this device’s clock is wrong. Check its date and time, then try again.',
   bad_request: 'The request was not accepted.',
   unknown_op: 'This page is out of date. Reload it to continue.',
   unknown_task: 'This conversation’s budget is no longer open. Send the message again.',
   task_closed: 'This conversation’s budget is no longer open. Send the message again.',
   cap_below_used: 'The cap is below what this conversation has already spent.',
-  session_required: 'Sign in to do this.',
+  session_required: 'Sign in to do this. An API key can’t.',
+  unknown_key: 'This account has no such active key. Reload the page.',
+  key_limit: 'This account has as many API keys as it can have. Revoke one you no longer use.',
+  key_limit_reached: 'This API key has reached its monthly limit.',
   topup_unavailable: 'Adding funds with crypto is not available right now. Try again in a few minutes.',
   topup_address_limit: 'No new address can be made today for this account or this internet connection. An address you already have still works. Try again tomorrow.',
+  terms_not_current: 'The Terms have changed. Reload the page to agree to them.',
+  terms_required: 'Accept the Terms first. Reload the page to see them.',
   unknown_request: 'IDYL no longer has an answer for this request.',
   internal: 'IDYL’s gateway had a problem with this request.',
   bad_envelope: 'IDYL’s gateway could not open this request. Send it again.',
@@ -80,10 +85,48 @@ export const REFUSAL_TEXT = Object.freeze({
   bad_evidence: 'The answer’s evidence did not check out. Treat this answer as unverified.',
   cut: 'The connection broke, so the answer was cut off.',
 });
+/**
+ * Why a model is grey, as the gateway gives it (v0.16 unavailable_reason). Only a check of its privacy that failed is called
+ * that; anything else on our side is 'temporary', and an older gateway, or an account whose own settings leave no route, says nothing.
+ */
+const UNAVAILABLE_TEXT = Object.freeze({
+  verification: 'We can’t verify this model’s privacy right now, so you can’t select it.',
+  temporary: 'Temporarily unavailable.',
+});
+export const unavailableText = (o) => UNAVAILABLE_TEXT[o.unavailable_reason] ?? 'Unavailable.';
+/** The same in a list, a few words long. */
+export const unavailableShort = (o) => (o.unavailable_reason === 'verification' ? 'Privacy can’t be verified right now' : o.unavailable_reason === 'temporary' ? 'Temporarily unavailable' : 'Unavailable');
+export const PICK_ANOTHER = 'Pick another model.';
+
 /** One line beside the message box when a conversation's model costs more than it did there before. */
 export const dearerText = (name, is, was) => `${name} costs more now, per 1M tokens: input ${is[0]}, cached ${is[1]}, output ${is[2]} (was ${was[0]}, ${was[1]}, ${was[2]}).`;
 
 export const refusalText = (code) => REFUSAL_TEXT[code] || GATEWAY_CHECK_TEXT[code] || 'The request was refused.';
+
+/** On the sign-in card, where nothing was asked of a model. */
+export const signInText = (code) => (code === 'rate_limited' ? 'Too many sign-ins right now. Try again later.' : refusalText(code));
+
+/** Why a visit to Google's sign-in page did not sign in (google.js). */
+export const GOOGLE_TEXT = Object.freeze({
+  cancelled: 'Google sign-in was cancelled. You are not signed in.',
+  refused: 'Google sign-in was not accepted. Try again.',
+  unfinished: 'Google sign-in was not finished. If Google does not accept this browser, for example inside another app, open this page in Safari, Chrome or Firefox.',
+  late: 'Google sign-in took too long. Start it again.',
+  away: 'Google sign-in is not working right now. Try again later, or use another way to sign in.',
+  lost: 'Google sign-in came back to a tab that did not start it. Start it again here.',
+  storage: 'Google sign-in needs this browser to keep a few details for this tab, and it does not allow that. Allow site data for this page, or open it outside a private window.',
+});
+export const GOOGLE_AND_EMAIL = 'Google and email make separate accounts, even with the same address. Use the same way each time.';
+export const WALLET_ELSEWHERE = 'Have a Solana wallet? To sign in with it, open this page in the browser that has the wallet.';
+
+const CLOCK_MIN = 4 * 60_000; // the gateway takes requests up to 5 minutes off
+/** Names this device's clock when it is wrong enough to be why the gateway refused; else null. `off`: ms ahead (below 0: behind). */
+export function clockText(off) {
+  if (!Number.isFinite(off) || Math.abs(off) < CLOCK_MIN) return null;
+  const min = Math.abs(off) / 60_000;
+  const [n, unit] = min < 120 ? [min, 'minutes'] : min < 48 * 60 ? [min / 60, 'hours'] : [min / 1440, 'days'];
+  return `This device’s clock is about ${Math.round(n)} ${unit} ${off > 0 ? 'ahead' : 'behind'}. IDYL cannot sign you in until it is right: set the date and time to automatic in the device’s settings, then try again.`;
+}
 
 export const SIGNING_OUT = 'Signing out…';
 export const SIGNED_OUT = 'You are signed out.';

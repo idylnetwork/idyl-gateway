@@ -55,7 +55,7 @@ export function webStore({ storage = globalThis.localStorage, locks = globalThis
 
 /** fetch as idyl-verify's transport. tls is always null: a page cannot see it (R-G4). The body is handed over only by
  * onTls's return value, after the client's own check, as with every transport (transport.js). */
-export function fetchTransport({ fetchFn = globalThis.fetch.bind(globalThis), readIdleMs = 90_000 } = {}) {
+export function fetchTransport({ fetchFn = globalThis.fetch.bind(globalThis), readIdleMs = 90_000, onDate = () => {} } = {}) {
   return {
     async request({ method, url, headers, signal, onTls }) {
       const body = onTls ? onTls(null) : undefined;
@@ -68,6 +68,7 @@ export function fetchTransport({ fetchFn = globalThis.fetch.bind(globalThis), re
       }
       const h = {};
       res.headers.forEach((v, k) => { h[k.toLowerCase()] = v; });
+      onDate(Date.parse(h.date));
       return { status: res.status, headers: h, tls: null, body: chunks(res.body, readIdleMs, signal) };
     },
   };
@@ -96,7 +97,11 @@ async function* chunks(stream, idleMs, signal) {
  *   op(name, payload, { credential, signal }) → the result frame's d (throws { code } on a gateway error)
  *   chat(payload, { credential, signal, requestId }) → idyl-verify's frame iterator (.requestId)
  */
-export function createWebGateway({ config, origin = globalThis.location?.origin, store = webStore(), transport = fetchTransport(), now = Date.now }) {
+export function createWebGateway({ config, origin = globalThis.location?.origin, store = webStore(), transport = null, now = Date.now }) {
+  // How far this device's clock is ahead of the gateway's answers (ms, below 0: behind). Not proven by anything, so it
+  // only words a refusal that happened anyway; no check looks at it.
+  let clockOff = null;
+  const onDate = (at) => { if (Number.isFinite(at)) clockOff = now() - at; };
   const simulated = config.SIMULATED === true;
   const quoteVerifier = simulated
     ? async (quoteHex) => parseFakeQuote(quoteHex)
@@ -107,7 +112,7 @@ export function createWebGateway({ config, origin = globalThis.location?.origin,
     threshold: config.RELEASE_THRESHOLD,
     minListVersion: config.MIN_LIST_VERSION,
     store,
-    transport,
+    transport: transport ?? fetchTransport({ onDate }),
     quoteVerifier,
     now,
     tlsUnobservable: true,
@@ -130,6 +135,7 @@ export function createWebGateway({ config, origin = globalThis.location?.origin,
   return {
     simulated,
     verify,
+    clockOff: () => clockOff,
     get record() { return record; },
     op,
     chat: (payload, { credential, signal, requestId } = {}) => client.call('chat', payload, { credential, signal, ...(requestId ? { requestId } : {}) }),

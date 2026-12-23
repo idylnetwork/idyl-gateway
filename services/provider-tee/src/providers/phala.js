@@ -289,7 +289,7 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
           const out = new Headers();
           for (const [k, v] of Object.entries(wire.headers)) if (typeof v === 'string') out.set(k, v);
           if (r.status !== 200) {
-            await readBody(r.body, 1 << 20).catch(() => {}); // read and drop: never logged (R-G10)
+            wire.said = await readBody(r.body, 1 << 20).catch(() => null); // never logged (R-G10)
             return new Response(null, { status: r.status, headers: out });
           }
           if (wire.headers['x-e2ee-applied'] !== 'true' || wire.headers['x-e2ee-version'] !== '2.1') {
@@ -379,7 +379,7 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
           return;
         }
         // 4xx (incl. 429): refused before inference, nothing billed. 5xx: the provider may have started, usage unknown.
-        if (res.status !== 200) throw httpError(res.status);
+        if (res.status !== 200) throw httpError(res.status, wire.said);
 
         let macError = null;
         const reader = res.body.getReader();
@@ -461,11 +461,11 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
           }
         }
         if (!receipt && !malformed) {
-          yield { type: 'final', usage, provider_request_id: receiptId, proof: PROOF.MISSING, hashes };
+          yield { type: 'final', usage, provider_request_id: receiptId, finish_reason: state.finish, proof: PROOF.MISSING, hashes };
           return;
         }
         const p = malformed ? { proof: PROOF.INVALID } : await receiptProof(receipt, handle, { request: requestDigest, response: `sha256:${responseHex}` });
-        yield { type: 'final', usage, provider_request_id: receiptId, proof: p.proof, ...(p.signer ? { signer: p.signer } : {}), hashes };
+        yield { type: 'final', usage, provider_request_id: receiptId, finish_reason: state.finish, proof: p.proof, ...(p.signer ? { signer: p.signer } : {}), hashes };
       })();
     },
   };

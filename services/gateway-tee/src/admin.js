@@ -2,6 +2,11 @@
 // the ledger that no user op covers:
 //   grant          R-B8 pilot top-up: { event_id, account_id, amount } applied once per event_id
 //                  (`cps:` ids belong to crypto top-ups and are refused here)
+//   accountCredits  what was added to an account (paid, gift or unmarked) and the Terms it accepted; read only
+//   revokeKeys     { account_id, key_id } revokes that API key of the account, { account_id, all: true } every one; they are
+//                  refused from then on. After a rollback a key revoked later than the copy works again
+//   topupDeposits  an account's crypto deposits with the sender's address, as the payment service names it; read only
+//   topupRecent    crypto top-ups of the last 24 hours, largest first, with their transactions; read only
 //   topupHolds     crypto top-ups (topup/topup.js): what waits (queue, recheck) and the incidents, with why
 //   topupPause     { paused } the one switch: true stops all automatic credits and take-backs, false starts them again
 //   topupDismiss   { event_id } closes one without crediting it (or the rest of it), for good; { reason, count } all open ones
@@ -58,17 +63,19 @@ import { HOLD_REASONS } from './topup/topup.js';
 import { PROVIDERS } from '../../provider-tee/src/constants.js';
 
 export const ADMIN_PATH = '/v1/admin';
-export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'clearReview', 'banKey', 'topupHolds', 'topupPause', 'topupDismiss', 'topupAddresses', ...RECOVERY_OPS]);
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
 /** Ledger refusal codes passed back to the operator (anything else is `internal`). */
-export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
+export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_key', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
 /** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
  *  list_version (not newer than the stored list), no_release_keys (none in the measured config). */
 export const ADMIN_LIST_CODES = Object.freeze(['list_signature', 'list_expired', 'list_malformed', 'list_version', 'no_release_keys']);
 /** provider-tee's refusals for provider ops: not_in_review (clearReview on a route not in review, or unknown to provider-tee). */
 export const ADMIN_PROVIDER_CODES = Object.freeze(['not_in_review']);
 /** Crypto top-ups (topup/topup.js): off here, nothing open with that event id or reason, or another number of them than given. */
-export const ADMIN_TOPUP_CODES = Object.freeze(['topup_off', 'no_such_hold', 'amount_differs']);
-export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES]);
+export const ADMIN_TOPUP_CODES = Object.freeze(['topup_off', 'topup_unavailable', 'no_such_hold', 'amount_differs']);
+/** grant: a new event id must say whether the credit was paid for. */
+export const ADMIN_GRANT_CODES = Object.freeze(['event_id_unmarked']);
+export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_GRANT_CODES]);
 
 const str = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/; // The ledger's account ids (randomId: 16 random bytes, hex)
@@ -114,10 +121,32 @@ function plan(op, p) {
   switch (op) {
     case 'grant':
       if (!only('event_id', 'account_id', 'amount') || !keyId(p.event_id) || p.event_id.startsWith('cps:') || !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)) || !int(p.amount, 1)) return null;
-      return (l) => l.grant({ event_id: p.event_id, account_id: p.account_id, amount: p.amount });
+      return async (l) => { // awaited: in maintenance the ledger's stand-in refuses with a promise
+        // `gift:` or `paid:` for a new one, so that every credit says what it was; an older id is a retry and changes nothing
+        if (!/^(gift|paid):./.test(p.event_id) && !(await l.knowsEvent(p.event_id))) throw Object.assign(new Error('event id'), { code: 'event_id_unmarked' });
+        return l.grant({ event_id: p.event_id, account_id: p.account_id, amount: p.amount });
+      };
+    case 'accountCredits':
+      if (!only('account_id') || !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id))) return null;
+      return async (l) => {
+        const r = await l.accountCredits(p.account_id);
+        if (!r) throw Object.assign(new Error('account'), { code: 'unknown_account' });
+        return r;
+      };
+    case 'revokeKeys': { // one or all: said, never meant by leaving something out
+      const one = only('account_id', 'key_id') && typeof p.key_id === 'string' && /^[0-9a-f]{32}$/.test(p.key_id);
+      if (!(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)) || !(one || (only('account_id', 'all') && p.all === true))) return null;
+      return (l) => l.revokeKeys({ account_id: p.account_id, key_id: one ? p.key_id : null });
+    }
+    case 'topupDeposits':
+      if (!only('account_id', 'cursor') || !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)) || (p.cursor !== undefined && !str(p.cursor, 512))) return null;
+      return (_l, x) => topupOf(x).topupDeposits({ account_id: p.account_id, cursor: p.cursor });
     case 'topupHolds':
       if (Object.keys(p).length) return null;
       return (_l, x) => topupOf(x).topupHolds();
+    case 'topupRecent':
+      if (Object.keys(p).length) return null;
+      return (_l, x) => topupOf(x).topupRecent();
     case 'topupAddresses':
       if (!only('from') || (p.from !== undefined && !int(p.from, 0))) return null;
       return (_l, x) => topupOf(x).topupAddresses({ from: p.from });
@@ -223,7 +252,7 @@ export function createAdmin({ ledger, tokenSha256, log = () => {}, now = Date.no
       const result = await run(ledger, extra);
       return answer(op, 200, 'ok', result);
     } catch (e) {
-      const code = ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) || ADMIN_TOPUP_CODES.includes(e?.code) ? e.code : 'internal';
+      const code = ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) || ADMIN_TOPUP_CODES.includes(e?.code) || ADMIN_GRANT_CODES.includes(e?.code) ? e.code : 'internal';
       return answer(op, code === 'internal' ? 500 : 409, code);
     }
   }

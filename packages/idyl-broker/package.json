@@ -1,0 +1,20 @@
+{
+  "name": "@idyl/broker",
+  "version": "0.0.0",
+  "private": true,
+  "description": "IDYL encrypted API: an OpenAI-compatible server on your own machine that checks IDYL's gateway and seals every request to it.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "bin": {
+    "idyl-broker": "./bin/idyl-broker.js"
+  },
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

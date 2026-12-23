@@ -23,7 +23,7 @@ export const SIGN_OUT_WAIT = 10_000;
 /** The catalog's offerings as the Models page shows them (listModels). */
 export const modelsOf = (offerings) => offerings.map((o) => ({
   id: o.id, model: o.model, tier: o.tier, price_in_micro: o.price_in, price_cached_micro: o.price_cached ?? null, tps: speedOf(o), price_out_micro: o.price_out, context_window: o.context_window ?? null,
-  efforts: o.reasoning_efforts ?? [], default_max_tokens: o.default_max_tokens, available: o.available,
+  efforts: o.reasoning_efforts ?? [], default_max_tokens: o.default_max_tokens, available: o.available, unavailable_reason: o.unavailable_reason ?? null,
 }));
 /** The gateway takes one history read per account at a time: waits before asking again (another tab may be reading). */
 const USAGE_RETRY_MS = [250, 500, 1000, 2000, 4000];
@@ -56,7 +56,7 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
 
   const account = async () => {
     const a = await op('account');
-    return { account_id: a.account_id, balance_micro: a.balance_usd_micro, owed_micro: a.owed_usd_micro ?? 0, sign_in_methods: a.login_methods, request_balance_url: betaMailUrl(a.account_id) };
+    return { account_id: a.account_id, balance_micro: a.balance_usd_micro, owed_micro: a.owed_usd_micro ?? 0, sign_in_methods: a.login_methods, request_balance_url: betaMailUrl(a.account_id), terms: a.terms ?? null };
   };
 
   /**
@@ -107,6 +107,16 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     return read;
   };
 
+  /** API key id → its name, for the history's rows. */
+  const names = new Map();
+  let limits = null; // the gateway's fixed numbers, read once: every op counts toward the account's limit
+  async function keys() {
+    const r = await op('keys.list');
+    for (const k of r.keys) names.set(k.id, k.label);
+    return r.keys;
+  }
+  const keyOf = (k) => ({ id: k.id, label: k.label, created_at: k.created_at, revoked: k.revoked, last_used_at: k.last_used_at, limit_micro: k.limit, spent_micro: k.spent });
+
   /** Finished requests, newest first. A short page from the gateway (it stops at a day's end) is filled up here. */
   async function usage({ limit = USAGE_PAGE, cursor = null } = {}) {
     if (!models) await catalog().catch(() => { models = null; });
@@ -118,17 +128,19 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
       next = r.next;
       if (!next || rows.length >= limit) break;
     }
+    if (rows.some((e) => e.api_key_id && !names.has(e.api_key_id))) await keys().catch(() => {}); // only the names are missing then
     return {
       requests: rows.map((e) => ({
         id: e.request_id, at: e.finished_at, model: models?.get(e.offering) ?? e.offering ?? 'Unknown model', tokens_in: e.tokens_in, tokens_cached: e.tokens_cached ?? 0, tokens_out: e.tokens_out,
-        charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending,
+        charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending, api_key_id: e.api_key_id ?? null, ...(e.api_key_id ? { key_name: names.get(e.api_key_id) ?? e.api_key_id.slice(0, 8) } : {}),
       })),
       cursor: next,
     };
   }
 
   return Object.freeze({
-    /** { account_id, balance_micro, owed_micro (below zero by this much: a deposit was taken back), sign_in_methods: ['wallet'|'email'|'google'|'passkey'], request_balance_url } */
+    /** { account_id, balance_micro, owed_micro (below zero by this much: a deposit was taken back), sign_in_methods: ['wallet'|'email'|'google'|'passkey'], request_balance_url,
+     *  terms: { version, sign_in, top_up } (the Terms in force and whether the gateway has this account's acceptance at each place) | null (none in force) } */
     getAccount: run(async () => ok(await account())),
 
     /**
@@ -145,10 +157,22 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
       });
     }),
 
+    /** { keys: [{ id, label, created_at, revoked, last_used_at|null, limit_micro|null, spent_micro (this month) }], active, max_active, api_url|null }, newest first */
+    listKeys: run(async () => {
+      const [list, l] = await Promise.all([keys(), limits ?? op('limits')]);
+      limits = l;
+      return ok({ keys: list.map(keyOf).sort((a, b) => b.created_at - a.created_at), active: list.filter((k) => !k.revoked).length, max_active: l.active_api_keys, api_url: l.api_url ?? null });
+    }),
+    /** { id, label, created_at, key }: `key` is given this once; keep it only while it is on screen. limit: micro-USD a month, null = none. */
+    createKey: run(async (label, limit = null) => ok(await op('keys.create', { label: String(label).trim(), limit }))),
+    updateKey: run(async (id, label, limit) => ok(keyOf(await op('keys.update', { key_id: id, label: String(label).trim(), limit })))),
+    /** { id, revoked: true }: requests with the key are refused from now on. */
+    revokeKey: run(async (id) => ok(await op('keys.revoke', { key_id: id }))),
+
     /**
      * { models: [{ id, model, tier, price_in_micro, price_cached_micro (null when the model has
      *   none of its own), price_out_micro (per 1M tokens), tps|null (measured tokens per second), context_window|null,
-     *   efforts: [level], default_max_tokens, available }], offerings } (offerings: the catalog as the chat uses it)
+     *   efforts: [level], default_max_tokens, available, unavailable_reason|null }], offerings } (offerings: the catalog as the chat uses it)
      */
     listModels: run(async () => {
       const offerings = await catalog();
@@ -171,6 +195,8 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     getTopupAddress: run(async (network) => ok(await op('topup.address', { network }))),
     /** { deposits: [topup.deposits row], next }, newest first; 'empty' when there is none. */
     getDeposits: run(async ({ cursor = null } = {}) => { const d = await op('topup.deposits', cursor ? { cursor } : {}); return ok(d, d.deposits); }),
+    /** { version, where, accepted_at }: the gateway keeps that this account accepted the Terms; where: 'sign_in' | 'top_up'. */
+    acceptTerms: run(async (version, where) => ok(await op('terms.accept', { version, where }))),
     /** { blockhash, last_valid_block_height } for a wallet transfer; refused when the gateway has none to give. */
     getTransferParams: run(async (network) => ok(await op('topup.transfer', { network }))),
 

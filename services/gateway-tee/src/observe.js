@@ -17,10 +17,11 @@ export const D_ALERTS = Object.freeze([
   'provider_rate_limited', 'provider_quota_low', 'provider_request_failed', 'key_unauthorized', 'route_down_slow',
   'route_probe_ok', 'recheck_kept_cached', 'tcb_grace_in_use', 'provider_state_write_failed',
   'usage_record_ambiguous', 'usage_record_fetch_failed', 'usage_record_too_many_rows', 'measurement_admitted_by_rule',
+  'provider_balance_empty', 'provider_balance_low', 'provider_balance_back', 'provider_key_budget_empty',
 ]);
 /** Crypto top-ups (topup/topup.js, main.js); health.js says which of them page. */
 export const TOPUP_ALERTS = Object.freeze([
-  'topup_held', 'topup_holds_full', 'topup_duplicate', 'topup_unknown_token', 'topup_taken_back', 'topup_correction_unmatched', 'topup_dismissals_dropped', 'topup_clock', 'topup_queue_long', 'topup_small_credits_full', 'topup_address_half', 'topup_paused', 'topup_resumed', 'topup_bad_answer', 'topup_service_down', 'topup_poll_failed', 'topup_events_gap', 'topup_events_changed', 'topup_ledger_unknown',
+  'topup_held', 'topup_holds_full', 'topup_duplicate', 'topup_unknown_token', 'topup_taken_back', 'topup_correction_unmatched', 'topup_dismissals_dropped', 'topup_clock', 'topup_queue_long', 'topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_sums_differ', 'topup_sum_unanswered', 'topup_small_credits_full', 'topup_address_half', 'topup_paused', 'topup_resumed', 'topup_bad_answer', 'topup_service_down', 'topup_poll_failed', 'topup_events_gap', 'topup_events_changed', 'topup_ledger_unknown',
   'topup_address_refused', 'topup_address_cap', 'topup_pool_empty', 'topup_assignments_paused', 'topup_state_lost', 'topup_state_write_failed', 'topup_state_refused', 'topup_key_missing',
 ]);
 /** provider-tee's content-free log events (createProviders `log`); their fields pass only through the enums below. */
@@ -66,6 +67,7 @@ const COUNTERS = Object.freeze({
     // R-G3.6: the anchor did not take a release list the gateway accepted (anchor-wiring.js; offered again later)
     'anchor_release_list_offer_failed', 'release_list_checker_refused',
     'mail_send_failed', // email sign-in: the mail service did not take a code (mailer.js); a warning
+    'new_accounts_full', // sign-in: so many new accounts that some were refused (login.js NEW_ACCOUNTS_HOUR, _DAY); once an hour
     'mail_day_cap', // email sign-in: MAIL_PER_DAY codes sent in 24 hours, sends to new addresses refused (login.js); a warning, once per 24 h
     'probe_key_missing', // a provider with pool keys and no probe key (boot)
     'alert_sink_failed', // O4: a page alert could not be pushed (hybrid-only TLS refused, timeout, non-2xx); a warning

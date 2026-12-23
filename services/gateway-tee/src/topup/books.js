@@ -8,7 +8,7 @@
 // The value a transfer was first credited by stands (it is in the ledger's own entries). A service restored from a copy sends the event again
 // with another price, and with its final amount at once instead of the corrections (contract 7.1): both are counted at
 // the first rate, and never come to more than the first value.
-import { AGAIN, DIFFERS, EVENT_ID, GONE, aboutOf, contentOf, creditOf, fixOf, str, transferOf, worth } from './events.js';
+import { ACCOUNT, AGAIN, DIFFERS, EVENT_ID, GONE, aboutOf, contentOf, creditOf, fixOf, str, transferOf, worth } from './events.js';
 
 const DAY = 24 * 3_600_000;
 const FIXES_MAX = 200; // corrections of one transfer; more is not an honest service
@@ -26,6 +26,7 @@ export function createBooks({ rules, limits, finalOnly = false, openMax, dismiss
     after: 0, last: null, // the last event read
     tx: new Map(), // identity → transfer, in the order of the stream
     evts: new Map(), // event id of a credit → identity
+    said: new Map(), // account → the sum of its credits and corrections as the service sent them, whatever became of them here
     notes: new Map(), // event id → what is no transfer: unreadable, by hand, frozen, of another account
     skipped: false, // there was no room for one: read again when there is
   };
@@ -162,11 +163,23 @@ export function createBooks({ rules, limits, finalOnly = false, openMax, dismiss
     return undefined;
   }
 
+  /** The service's own ledger has each credit and each correction once. */
+  const counted = new Set();
+  function sum(ev, id) {
+    const c = ev.data?.correction;
+    const usd = ev.type === 'deposit.credited' ? ev.data?.deposit?.usd?.usd_micros : ev.type === 'deposit.corrected' ? c?.usd_micros : null;
+    const account = ev.data?.customer_external_id;
+    if (counted.has(id) || !str(usd, /^(0|-?[1-9][0-9]{0,30})$/) || !str(account, ACCOUNT)) return;
+    counted.add(id);
+    b.said.set(account, (b.said.get(account) ?? 0n) + BigInt(usd));
+  }
+
   /** One event. `fresh`: it is read for the first time as far as this process knows. `alert(name)`. */
   b.apply = (ev, applied, fresh, alert) => {
     const say = (what, onlyFresh = false) => { if (!onlyFresh || fresh || now() - when(ev) < DAY) alert(what); };
     const known = str(ev.id, EVENT_ID) && !(ev.id in Object.prototype);
     const id = known ? ev.id : `seq-${ev.seq}`;
+    sum(ev, id);
     if (!known) note(ev, id, 'malformed', null, contentOf(ev), applied, say);
     else if (ev.type === 'deposit.credited') credit(ev, id, applied, say);
     else if (ev.type === 'deposit.corrected') corrected(ev, id, applied, say);

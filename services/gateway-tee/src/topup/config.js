@@ -6,10 +6,12 @@
 //   "topup": {
 //     "url": "https://pay.example.com", "key_id": "<the service's API key id>", "environment": "mainnet",
 //     "manifest_keys": [{ "key": "<ed25519 public key, 64 hex>" }],   (a replaced key stays for ever, with "families": { "evm": n, ... }: it proves only indexes below n)
-//     "limits": { "single_usd_micro": n, "account_day_usd_micro": n, "total_day_usd_micro": n, "new_addresses_day": n,
+//     "limits": { "single_usd_micro": n | "none", "account_day_usd_micro": n | "none", "total_day_usd_micro": n | "none" (what is credited in 24 h; "none" is written
+//       out, a missing one refuses boot, and it needs "final_only": true), "take_back_day_usd_micro": n (what is taken back in 24 h; at least single_usd_micro, unless that is "none"), "new_addresses_day": n,
 //       "reserved_addresses_day": n (of them, kept for accounts that have paid or have a balance), "account_addresses_day": n, "peer_addresses_day": n (per network of a connection),
 //       "wide_addresses_day": n (per IPv4 /24 or IPv6 /48; neither of the two counts for accounts that have paid or have a balance),
 //                 "min_usd_micro": n, "dust_usd_micro": n, "account_small_credits_day": n, "small_credits_day": n },
+//     "alarms": { "single_usd_micro": n, "hour_usd_micro": n, "day_usd_micro": n }   (from here on a person is told at once; nothing waits for that)
 //     "stable_deviation_permille": 20,
 //     "final_only": true   (optional: nothing is credited before the service says that the payment is final)
 //     "networks": [{ "network": "base", "name": "Base", "family": "evm", "chain_id": 8453,
@@ -35,6 +37,12 @@ export const ADDRESS_RE = Object.freeze({
 /** A contract as it is compared: hex forms have no case, base58 ones do. */
 export const contractKey = (c) => (c === null ? '' : /^(?:0x|0:|-1:)/.test(c) ? c.toLowerCase() : c);
 
+/** A measured limit that does not limit is written out as this word. */
+export const NO_CAP = 'none';
+const CAPS = ['single_usd_micro', 'account_day_usd_micro', 'total_day_usd_micro'];
+/** The limits as numbers to count with. */
+export const limitsOf = (config) => ({ ...config.limits, ...Object.fromEntries(CAPS.map((k) => [k, config.limits[k] === NO_CAP ? Infinity : config.limits[k]])) });
+
 const plain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const only = (o, ...keys) => plain(o) && Object.keys(o).every((k) => keys.includes(k));
 const int = (v, min, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(v) && v >= min && v <= max;
@@ -45,7 +53,7 @@ export function topupConfigProblem(config) {
   const t = config?.topup;
   if (t === undefined) return null;
   const bad = (what) => `topup_bad: ${what}`;
-  if (!only(t, 'url', 'key_id', 'environment', 'manifest_keys', 'limits', 'stable_deviation_permille', 'final_only', 'networks')) return bad('unknown field, or not an object');
+  if (!only(t, 'url', 'key_id', 'environment', 'manifest_keys', 'limits', 'alarms', 'stable_deviation_permille', 'final_only', 'networks')) return bad('unknown field, or not an object');
   let u = null;
   try {
     u = new URL(t.url);
@@ -59,11 +67,17 @@ export function topupConfigProblem(config) {
   if (keys.filter((k) => !Object.hasOwn(k, 'families')).length !== 1) return bad('manifest_keys: exactly one key without families, the active one');
   if (!keys.every((k) => !Object.hasOwn(k, 'families') || (plain(k.families) && Object.entries(k.families).every(([f, n]) => FAMILIES.includes(f) && int(n, 0))))) return bad('manifest_keys: families of a replaced key: how many of its addresses may be proven, by family');
   const l = t.limits;
-  if (!only(l, 'single_usd_micro', 'account_day_usd_micro', 'total_day_usd_micro', 'new_addresses_day', 'reserved_addresses_day', 'account_addresses_day', 'peer_addresses_day', 'wide_addresses_day', 'min_usd_micro', 'dust_usd_micro', 'account_small_credits_day', 'small_credits_day')) return bad('limits');
-  if (!int(l.single_usd_micro, 1) || !int(l.account_day_usd_micro, l.single_usd_micro) || !int(l.total_day_usd_micro, l.account_day_usd_micro)) return bad('limits: whole micro-USD with 0 < single <= account_day <= total_day');
+  if (!only(l, 'single_usd_micro', 'account_day_usd_micro', 'total_day_usd_micro', 'take_back_day_usd_micro', 'new_addresses_day', 'reserved_addresses_day', 'account_addresses_day', 'peer_addresses_day', 'wide_addresses_day', 'min_usd_micro', 'dust_usd_micro', 'account_small_credits_day', 'small_credits_day')) return bad('limits');
+  const caps = CAPS.map((k) => (l[k] === NO_CAP ? Infinity : int(l[k], 1) ? l[k] : NaN));
+  if (!(caps[0] <= caps[1] && caps[1] <= caps[2])) return bad('limits: single, account_day and total_day are each whole micro-USD or "none", with 0 < single <= account_day <= total_day');
+  if (caps.includes(Infinity) && t.final_only !== true) return bad('limits: "none" needs final_only: true, so that nothing is credited without a bound before it is final');
+  // a credit larger than this could never be taken back. With "none" nothing is credited before it is final (above), so nothing is taken back
+  if (!int(l.take_back_day_usd_micro, caps[0] === Infinity ? 1 : caps[0])) return bad('limits.take_back_day_usd_micro: whole micro-USD, at least single_usd_micro');
+  const al = t.alarms;
+  if (!only(al, 'single_usd_micro', 'hour_usd_micro', 'day_usd_micro') || !int(al.single_usd_micro, 1) || !int(al.hour_usd_micro, 1) || !int(al.day_usd_micro, al.hour_usd_micro)) return bad('alarms: whole micro-USD, single, and 0 < hour <= day');
   if (!int(l.new_addresses_day, 1, 1_000_000)) return bad('limits.new_addresses_day');
   if (!int(l.reserved_addresses_day, 0, l.new_addresses_day - 1) || !int(l.account_addresses_day, 1) || !int(l.peer_addresses_day, 1) || !int(l.wide_addresses_day, l.peer_addresses_day)) return bad('limits: 0 <= reserved_addresses_day < new_addresses_day, account_addresses_day at least 1, and 1 <= peer_addresses_day <= wide_addresses_day');
-  if (!int(l.dust_usd_micro, 1) || !int(l.min_usd_micro, l.dust_usd_micro) || l.min_usd_micro > l.single_usd_micro) return bad('limits: whole micro-USD with 0 < dust <= min <= single');
+  if (!int(l.dust_usd_micro, 1) || !int(l.min_usd_micro, l.dust_usd_micro) || l.min_usd_micro > caps[0]) return bad('limits: whole micro-USD with 0 < dust <= min <= single');
   if (!int(l.account_small_credits_day, 1) || !int(l.small_credits_day, l.account_small_credits_day, 100_000)) return bad('limits: 0 < account_small_credits_day <= small_credits_day <= 100000');
   if (!int(t.stable_deviation_permille, 1, 100)) return bad('stable_deviation_permille must be 1-100');
   if (t.final_only !== undefined && typeof t.final_only !== 'boolean') return bad('final_only must be true or false');

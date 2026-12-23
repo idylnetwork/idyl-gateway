@@ -14,14 +14,16 @@
 //   - a credit is given only when the event is well formed, names an account and a token of the measured config, its value
 //     agrees with its amount and price, a stablecoin is not above 1 USD, and the address is the one this account was
 //     given. What does not agree is not credited; it is checked again by itself.
-//   - credits are given within the measured limits (limits.js): one deposit, one account and all accounts in 24 h, small
-//     ones also by number; accounts take turns. The rest follows in parts, by itself.
+//   - credits are given within the measured limits (limits.js): one deposit, one account and all accounts in 24 h, each a
+//     sum or "none", small ones also by number; accounts take turns. Above a sum the rest follows in parts, by itself.
+//   - a large payment, much in an hour or a day, or other sums at the service than its events have: a person is told at
+//     once (alarms). That holds nothing up.
 //   - dust (less than the measured dust_usd_micro) is not accepted, so entries of the ledger cost real money.
 //   - an address is shown only with a proof under the owner's pinned key, and only the first one an account was given.
 //   - "credited" and the amount shown to a person come from the ledger (I15), never from the service.
 //   - it can have a credit taken back only if that credit was given before its payment was final (the ledger wrote that down
 //     when it applied it, and nothing the service says later can set it), the service says itself that it was not, was asked back within 7 days, and within the
-//     same total in 24 h.
+//     a total of its own in 24 h.
 //
 // Nobody approves anything in ordinary operation. What is still open has a reason:
 //   limit            in the queue
@@ -36,7 +38,7 @@
 //
 // G5: only fixed alert names leave this file through logs and counters: no account, amount, address or event id.
 
-import { ADDRESS_RE, contractKey } from './config.js';
+import { ADDRESS_RE, NO_CAP, contractKey, limitsOf } from './config.js';
 import { addressProven } from './proof.js';
 import { TopupError } from './client.js';
 import { DAY, creditsNow, creditTimes } from './limits.js';
@@ -66,7 +68,9 @@ export const TOPUP = Object.freeze({
   LIST_MAX: 1_000, // an operator's list; the totals are of all
   CLOSED_MAX: 10_000, // closed by the operator and still known; above it the ones closed first are forgotten
   TICK_MS: 20_000, // one reading ends after this long and goes on at the next: operator calls and the shutdown wait less
-  PEOPLE_CALLS: 16, // calls to the service for people at one time; more are told "unavailable"
+  PEOPLE_CALLS: 16, // calls to the service for people at one time; more wait their turn, in the order they came
+  PEOPLE_LINE: 500, // waiting at one time; more are told "unavailable"
+  PEOPLE_WAIT_MS: 10_000, // for this long at most (the page waits 25 s for an address)
   DOWN_AFTER: 3, // failed polls in a row
   RECHECK_MS: 60_000, // the first look again; then twice as long each time
   RECHECK_MAX_MS: 3_600_000,
@@ -76,6 +80,12 @@ export const TOPUP = Object.freeze({
   TAKE_STEPS: 20, // one credit is taken back in so many steps at most; the ledger holds to it too
   NEARLY: 0.8, // this much of the day's small credits given: said
   PEERS_MAX: 20_000, // networks remembered for the day's new addresses
+  CREDITS_AT_ONCE: 50, // handed to the ledger together
+  SUMS_PER_TICK: 20, // accounts whose sum is compared with the service's in one reading
+  SUMS_LOOKS: 3, // differing this many readings in a row, or without an answer so many times (a minute, then two apart): said
+  SUMS_UNANSWERED: 3, // so many without an answer end the comparison for this reading: each may take a whole call's time
+  SILENT_MAX: 1_000, // accounts without an answer that are remembered across a restart
+  RECENT_MAX: 500, // an operator's list of the last day's credits, largest first
   QUEUE_ALERT: 25, // this many deposits in the queue, or more money than one day's limit: said every few hours
   QUEUE_ALERT_MS: 6 * 3_600_000,
 });
@@ -120,7 +130,8 @@ const ledgerIdOf = (t, n) => {
  */
 export function createTopup({ config, client, ledger, store, alert = () => {}, now = Date.now, mono = () => performance.now(), timing = {} }) {
   const t = { ...TOPUP, ...timing };
-  const { limits } = config;
+  const limits = limitsOf(config);
+  const { alarms } = config;
   const networks = new Map(config.networks.map((n) => [n.network, n]));
   const rules = valueRules(config);
   const { assetsOf } = rules;
@@ -361,7 +372,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       let some = false;
       for (const [p, amount] of e.takes) {
         if (enough()) break;
-        if (applied.taken + amount > limits.total_day_usd_micro) {
+        if (applied.taken + amount > limits.take_back_day_usd_micro) {
           over.add(e.t.identity); // more than an honest day: a person should look; the rest follows by itself as the 24 hours free up
           break;
         }
@@ -376,14 +387,27 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       if (some) alert('topup_taken_back');
       if (enough()) return undefined;
     }
-    for (const p of creditsNow(queueOf(openOf(live, applied)), applied.recent, now(), limits)) {
-      if (enough()) return undefined;
+    // many at once: the ledger anchors all that wait in one version, so a hundred payments take no longer than a few
+    const credit = async (p) => {
       const x = live.tx.get(p.id);
       const event_id = ledgerIdOf(x, applied.of.get(x.identity)?.next ?? 0);
       const before_final = !x.final;
       const looked = (reason) => checks.set(`t:${x.identity}`, { reason: reason ?? 'usd_mismatch', since: mono(), tries: 0, next: mono() + t.RECHECK_MS });
-      if (!await step(x.identity, () => ledger.grant({ event_id, account_id: x.account, amount: p.amount, before_final }), looked)) continue;
+      if (!await step(x.identity, () => ledger.grant({ event_id, account_id: x.account, amount: p.amount, before_final }), looked)) return;
+      toCompare.set(x.account, toCompare.get(x.account) ?? { differs: 0, silent: 0, next: 0 });
       applied.add({ event_id, account_id: x.account, amount: p.amount, applied_at: now(), before_final, asked_back: false, taken_back: 0, takes: [] });
+    };
+    let rest = creditsNow(queueOf(openOf(live, applied)), applied.recent, now(), limits);
+    while (rest.length && !enough()) {
+      const [batch, later, ids] = [[], [], new Set()];
+      for (const p of rest) { // two parts of one payment are numbered one after the other, never at the same time
+        if (batch.length < t.CREDITS_AT_ONCE && !ids.has(p.id)) batch.push(p);
+        else later.push(p);
+        ids.add(p.id);
+      }
+      rest = later;
+      const failed = (await Promise.allSettled(batch.map(credit))).find((r) => r.status === 'rejected');
+      if (failed) throw failed.reason; // after all of them: what was credited is counted
     }
     return undefined;
   }
@@ -440,16 +464,84 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     return null;
   }
 
-  let day = { credited: null, taken: null }; // of the last 24 hours, by the ledger
+  let day = { credited: null, taken: null, hour: null, largest: null }; // of the last 24 hours, by the ledger
+  let recent = []; // the credits of the last 24 hours
   let seen = null; // what is open, as of the last reading: { open, by, queue, recent, times }
+  /** The last 24 hours by the ledger alone, with their alarms: also at the start, and while the service does not answer. */
+  function stock(applied) {
+    const at = now();
+    const each = new Map(); // transfer → what it was given in these 24 hours
+    for (const e of applied.recent) each.set(e.identity, (each.get(e.identity) ?? 0) + e.amount);
+    day = {
+      credited: applied.recent.reduce((n, e) => n + e.amount, 0), taken: applied.taken,
+      hour: applied.recent.reduce((n, e) => n + (e.applied_at >= at - 3_600_000 ? e.amount : 0), 0), largest: 0,
+    };
+    for (const n of each.values()) day.largest = Math.max(day.largest, n);
+    recent = applied.recent;
+    alarm(each);
+  }
   /** Takes stock for the pages and the alerts: no person's request goes through all of it. */
   function look(applied = appliedNow()) {
-    day = { credited: applied.recent.reduce((n, e) => n + e.amount, 0), taken: applied.taken };
+    stock(applied);
     if (!live) return;
     const open = openOf(live, applied);
     const by = new Map();
     for (const list of [open.credits, open.takes, open.incidents]) for (const e of list) if (e.t) by.set(e.t.identity, e);
     seen = { open, by, queue: queueOf(open), recent: applied.recent, times: null, after: live.after };
+  }
+  // What a hacked service could invent has no bound but the limits, so what is unusual is told at once: every large payment, and a sum each
+  // time it passes one more multiple of its alarm value. Counted from the ledger, so a restart repeats a day's at most and misses none.
+  const large = new Set();
+  const passed = { hour: 0, day: 0 };
+  function alarm(each) {
+    for (const id of large) if (!each.has(id)) large.delete(id);
+    for (const [id, n] of each) {
+      if (n < alarms.single_usd_micro || large.has(id)) continue;
+      large.add(id);
+      alert('topup_large_payment');
+    }
+    for (const [what, sum, most, name] of [['hour', day.hour, alarms.hour_usd_micro, 'topup_hour_high'], ['day', day.credited, alarms.day_usd_micro, 'topup_day_high']]) {
+      const times = Math.floor(sum / most);
+      if (times > passed[what]) alert(name);
+      passed[what] = times === 0 ? 0 : Math.max(times, Math.min(passed[what], times + 1)); // around one multiple it is said once
+    }
+  }
+  // The service's own sum of a customer (its contract, 4.4) beside the sum of its events here. An honest one has the same ledger behind both.
+  // After a start everybody credited in the last 24 hours is compared again, and who had no answer before it.
+  const toCompare = new Map(); // account → { differs, silent: how often in a row the two differed, or it had no answer; next: not asked again before }
+  for (const e of appliedNow().recent) toCompare.set(e.account_id, { differs: 0, silent: 0, next: 0 });
+  for (const account of state.silent ?? []) toCompare.set(account, { differs: 0, silent: t.SUMS_LOOKS, next: 0 });
+  /** Who has had no answer for long, on the disk: only written when that changes. */
+  function keepSilent() {
+    const list = [...toCompare].filter(([, c]) => c.silent >= t.SUMS_LOOKS).map(([account]) => account).slice(0, t.SILENT_MAX).sort();
+    if (list.join() === (state.silent ?? []).join()) return;
+    state.silent = list;
+    save();
+  }
+  async function compareSums() {
+    let unanswered = 0;
+    for (const [account, c] of [...toCompare].filter(([, x]) => x.next <= mono()).slice(0, t.SUMS_PER_TICK)) {
+      if (enough() || unanswered >= t.SUMS_UNANSWERED) break;
+      let said;
+      try {
+        said = (await client.balance(account)).usd_micros;
+      } catch (e) {
+        if (closing || e.reason === 'rate_limited') break; // nothing about this account
+        if (e.code === 'refused' && e.reason === 'not_found') said = null; // events for a customer it does not have
+        else { // no answer about this one: later again, and later each time; the others go on
+          unanswered++;
+          toCompare.delete(account);
+          toCompare.set(account, { ...c, silent: c.silent + 1, next: mono() + Math.min(t.RECHECK_MAX_MS, t.RECHECK_MS * 2 ** Math.min(c.silent, 20)) });
+          if (c.silent + 1 >= t.SUMS_LOOKS) once('topup_sum_unanswered');
+          continue;
+        }
+      }
+      toCompare.delete(account);
+      if (said === String(live.said.get(account) ?? 0n)) continue;
+      if (c.differs + 1 < t.SUMS_LOOKS) toCompare.set(account, { differs: c.differs + 1, silent: 0, next: 0 }); // an event may have come in between
+      else once('topup_sums_differ');
+    }
+    keepSilent();
   }
   const told = new Set(); // incidents that were alerted and are still open
   /** Said at the end of a reading: incidents, once each, and a queue that grows. */
@@ -479,6 +571,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     deadline = performance.now() + t.TICK_MS;
     try {
       const applied = appliedNow();
+      stock(applied);
       let came = null;
       if (live) came = await read(live, applied);
       if (came === 'again') {
@@ -507,6 +600,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
           const failed = await recheck(applied);
           await move(applied);
           settled = true;
+          await compareSums();
           if (failed) throw failed;
         } finally {
           look();
@@ -632,6 +726,10 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       undo?.();
       if (e.reason === 'address_pool_empty') once('topup_pool_empty');
       if (e.reason === 'assignments_paused') once('topup_assignments_paused');
+      if (e.reason === 'rate_limited' && e.retryAfter > 60) { // its own count of a day's addresses is used up: not a fault, and asking again soon does not help
+        once('topup_address_cap');
+        throw refuse('topup_address_limit');
+      }
       throw e;
     } finally {
       if (first) {
@@ -754,21 +852,104 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     }
   };
 
-  /** A call to the service for one person; only so many at once, so nobody's page can fill the memory with answers. */
+  /** A call to the service for one person; only so many at once, so nobody's page can fill the memory with answers. The others wait in line. */
   let calls = 0;
+  const line = []; // { go, until }
+  let lineTimer = null;
+  function serveLine() {
+    clearTimeout(lineTimer);
+    lineTimer = null;
+    const at = mono();
+    while (line.length && (at < quietUntil || line[0].until <= at)) line.shift().go(false);
+    while (line.length && calls < t.PEOPLE_CALLS) {
+      calls++;
+      line.shift().go(true);
+    }
+    if (line.length) lineTimer = setTimeout(serveLine, 50).unref();
+  }
   const forPerson = async (fn) => {
-    if (mono() < quietUntil || calls >= t.PEOPLE_CALLS) throw refuse('topup_unavailable');
-    calls++;
+    if (mono() < quietUntil || line.length >= t.PEOPLE_LINE) throw refuse('topup_unavailable');
+    const mine = new Promise((go) => { line.push({ go, until: mono() + t.PEOPLE_WAIT_MS }); });
+    serveLine();
+    if (!await mine) throw refuse('topup_unavailable');
     try {
       return await fn();
     } finally {
       calls--;
+      serveLine();
     }
   };
 
+  /** The account's deposits, newest first. `sender`: with the address each came from as the service names it, for the operator only. */
+  async function depositsOf(account, cursor, { sender = false } = {}) {
+    let d;
+    try {
+      const ask = () => client.deposits(account, { limit: 25, cursor });
+      d = await (sender ? ask() : forPerson(ask));
+    } catch (e) {
+      if (e.reason === 'not_found' && cursor === null) return { deposits: [], next: null }; // no address yet, so no customer
+      if (e.reason === 'invalid_request' && cursor !== null) throw refuse('bad_request');
+      throw e;
+    }
+    if (!Array.isArray(d.deposits) || d.deposits.length > 25 || !(d.next_cursor == null || str(d.next_cursor, /^[\x21-\x7e]{1,512}$/))) throw new TopupError('bad_answer');
+    const mine = new Map(); // identity → what the ledger has of it, anchored
+    for (const e of ledger.paymentEvents(LEDGER_PREFIX, account)) {
+      if (!e.anchored) continue;
+      const { identity } = parseLedgerId(e.event_id);
+      const m = mine.get(identity) ?? { sum: 0, taken: 0, at: 0 };
+      mine.set(identity, { sum: m.sum + e.amount, taken: m.taken + e.taken_back, at: Math.max(m.at, e.applied_at) });
+    }
+    const out = [];
+    let waiting = false;
+    for (const x of d.deposits) {
+      // a row that is not this account's, or not the contract's, is not shown
+      if (!plain(x) || x.customer_external_id !== account || !str(x.id, DEPOSIT_ID) || !str(x.network, NETWORK) || !str(x.txid, TXID) || !str(x.event_key, KEY) || !str(x.amount_atomic, DIGITS) || !Object.hasOwn(STATUS, String(x.status))) {
+        once('topup_bad_answer');
+        continue;
+      }
+      const identity = identityOf(x);
+      const asset = x.token_contract === null || typeof x.token_contract === 'string' ? assetsOf.get(x.network)?.get(contractKey(x.token_contract)) : undefined;
+      const got = mine.get(identity);
+      const e = seen?.by.get(identity) ?? null; // still open here
+      const v = { status: STATUS[x.status], reason: null, at: null };
+      const net = got ? got.sum - got.taken : 0;
+      const more = e && e.due > net; // else the ledger is ahead of the last look
+      const dollars = plain(x.usd) && str(x.usd.usd_micros, DIGITS) ? Number(x.usd.usd_micros) : null;
+      const kind = e && kindOf(e);
+      if (got && !more && (kind !== 'queue' || net === 0) && (e?.reason !== 'changed_event' || net > 0)) Object.assign(v, net > 0 ? { status: 'credited' } : { status: 'taken_back', reason: 'not_on_chain' });
+      else if (e && kind === 'queue' && e.reason === 'limit') Object.assign(v, paused() !== null ? { status: 'queued', reason: 'paused' } : { status: 'queued', reason: 'limit', at: creditedAt(identity) });
+      else if (e?.reason === 'final' && kind === 'queue') Object.assign(v, { status: 'confirming' });
+      else if (e) Object.assign(v, { status: 'checking', reason: kind === 'incident' || (e.reason === 'doubted' && seen.open.incidents.some((o) => o.n && o.n.deposit === e.t.deposit)) ? 'person' : 'verification' });
+      else if (Object.hasOwn(state.dismissed, `t:${identity}`)) Object.assign(v, { status: 'not_accepted', reason: 'refused' });
+      else if (!asset) Object.assign(v, { status: 'not_accepted', reason: 'token_not_accepted' });
+      else if (x.status === 'credited' && x.reversed !== true && dollars !== null && dollars < limits.dust_usd_micro) Object.assign(v, { status: 'not_accepted', reason: 'below_minimum' });
+      else if (x.status === 'credited' && x.reversed === true) Object.assign(v, { status: 'taken_back', reason: 'not_on_chain' });
+      else {
+        const why = Object.hasOwn(REASON, String(x.status_reason)) ? REASON[x.status_reason] : null;
+        if (FITS[v.status]?.includes(why)) v.reason = why;
+        if (v.reason !== null && x.status_reason === 'waiting_for_second_provider') { // asked again every minute; its own words are not passed on
+          const next = timeOf(x.next_check_at);
+          if (next !== null && Math.abs(next - now()) < DAY) v.at = Math.max(next, now());
+        }
+        if (x.status === 'credited') waiting = true;
+      }
+      const steps = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
+      out.push({
+        id: x.id, network: x.network, asset: asset?.asset ?? null, amount: asset ? decimalOf(x.amount_atomic, asset.decimals) : null,
+        txid: /^[A-Za-z0-9:_-]{1,128}$/.test(x.txid) ? x.txid : null,
+        status: v.status, reason: v.reason, expected_at: v.at, expected_seconds: v.status === 'seen' || v.status === 'confirming' ? steps(x.credit_expected_seconds) : null,
+        confirmations: steps(x.confirmations), confirmations_required: steps(x.credit_after_blocks) ?? steps(x.confirmations_required), seen_at: timeOf(x.detected_at),
+        credited_usd_micro: got ? net || got.sum : null, credited_at: got?.at ?? null, total_usd_micro: (e?.t && e.due > net ? e.due : got ? net || got.sum : 0) || null,
+        ...(sender ? { from_address: str(x.from_address, TXID) ? x.from_address : null } : {}),
+      });
+    }
+    if (waiting) nudge();
+    return { deposits: out, next: d.next_cursor ?? null };
+  }
+
   const ops = {
     'topup.networks': async () => {
-      const own = { paused: paused() !== null, at_once_usd_micro: limits.single_usd_micro, min_usd_micro: limits.min_usd_micro, dust_usd_micro: limits.dust_usd_micro };
+      const own = { paused: paused() !== null, at_once_usd_micro: config.limits.single_usd_micro === NO_CAP ? null : limits.single_usd_micro, min_usd_micro: limits.min_usd_micro, dust_usd_micro: limits.dust_usd_micro };
       try {
         return { enabled: true, up: true, ...own, networks: await soon(networksNow(), t.NETWORKS_WAIT_MS) };
       } catch {
@@ -789,65 +970,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
         throw e;
       }
     }),
-    'topup.deposits': guarded(async (account, { cursor = null }) => {
-      let d;
-      try {
-        d = await forPerson(() => client.deposits(account, { limit: 25, cursor }));
-      } catch (e) {
-        if (e.reason === 'not_found' && cursor === null) return { deposits: [], next: null }; // no address yet, so no customer
-        if (e.reason === 'invalid_request' && cursor !== null) throw refuse('bad_request');
-        throw e;
-      }
-      if (!Array.isArray(d.deposits) || d.deposits.length > 25 || !(d.next_cursor == null || str(d.next_cursor, /^[\x21-\x7e]{1,512}$/))) throw new TopupError('bad_answer');
-      const mine = new Map(); // identity → what the ledger has of it, anchored
-      for (const e of ledger.paymentEvents(LEDGER_PREFIX, account)) {
-        if (!e.anchored) continue;
-        const { identity } = parseLedgerId(e.event_id);
-        const m = mine.get(identity) ?? { sum: 0, taken: 0, at: 0 };
-        mine.set(identity, { sum: m.sum + e.amount, taken: m.taken + e.taken_back, at: Math.max(m.at, e.applied_at) });
-      }
-      const out = [];
-      let waiting = false;
-      for (const x of d.deposits) {
-        // a row that is not this account's, or not the contract's, is not shown
-        if (!plain(x) || x.customer_external_id !== account || !str(x.id, DEPOSIT_ID) || !str(x.network, NETWORK) || !str(x.txid, TXID) || !str(x.event_key, KEY) || !str(x.amount_atomic, DIGITS) || !Object.hasOwn(STATUS, String(x.status))) {
-          once('topup_bad_answer');
-          continue;
-        }
-        const identity = identityOf(x);
-        const asset = x.token_contract === null || typeof x.token_contract === 'string' ? assetsOf.get(x.network)?.get(contractKey(x.token_contract)) : undefined;
-        const got = mine.get(identity);
-        const e = seen?.by.get(identity) ?? null; // still open here
-        const v = { status: STATUS[x.status], reason: null, at: null };
-        const net = got ? got.sum - got.taken : 0;
-        const more = e && e.due > net; // else the ledger is ahead of the last look
-        const dollars = plain(x.usd) && str(x.usd.usd_micros, DIGITS) ? Number(x.usd.usd_micros) : null;
-        const kind = e && kindOf(e);
-        if (got && !more && (kind !== 'queue' || net === 0) && (e?.reason !== 'changed_event' || net > 0)) Object.assign(v, net > 0 ? { status: 'credited' } : { status: 'taken_back', reason: 'not_on_chain' });
-        else if (e && kind === 'queue' && e.reason === 'limit') Object.assign(v, paused() !== null ? { status: 'queued', reason: 'paused' } : { status: 'queued', reason: 'limit', at: creditedAt(identity) });
-        else if (e?.reason === 'final' && kind === 'queue') Object.assign(v, { status: 'confirming' });
-        else if (e) Object.assign(v, { status: 'checking', reason: kind === 'incident' || (e.reason === 'doubted' && seen.open.incidents.some((o) => o.n && o.n.deposit === e.t.deposit)) ? 'person' : 'verification' });
-        else if (Object.hasOwn(state.dismissed, `t:${identity}`)) Object.assign(v, { status: 'not_accepted', reason: 'refused' });
-        else if (!asset) Object.assign(v, { status: 'not_accepted', reason: 'token_not_accepted' });
-        else if (x.status === 'credited' && x.reversed !== true && dollars !== null && dollars < limits.dust_usd_micro) Object.assign(v, { status: 'not_accepted', reason: 'below_minimum' });
-        else if (x.status === 'credited' && x.reversed === true) Object.assign(v, { status: 'taken_back', reason: 'not_on_chain' });
-        else {
-          const why = Object.hasOwn(REASON, String(x.status_reason)) ? REASON[x.status_reason] : null;
-          if (FITS[v.status]?.includes(why)) v.reason = why;
-          if (x.status === 'credited') waiting = true;
-        }
-        const steps = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
-        out.push({
-          id: x.id, network: x.network, asset: asset?.asset ?? null, amount: asset ? decimalOf(x.amount_atomic, asset.decimals) : null,
-          txid: /^[A-Za-z0-9:_-]{1,128}$/.test(x.txid) ? x.txid : null,
-          status: v.status, reason: v.reason, expected_at: v.at, expected_seconds: v.status === 'seen' || v.status === 'confirming' ? steps(x.credit_expected_seconds) : null,
-          confirmations: steps(x.confirmations), confirmations_required: steps(x.credit_after_blocks) ?? steps(x.confirmations_required), seen_at: timeOf(x.detected_at),
-          credited_usd_micro: got ? net || got.sum : null, credited_at: got?.at ?? null, total_usd_micro: (e?.t && e.due > net ? e.due : got ? net || got.sum : 0) || null,
-        });
-      }
-      if (waiting) nudge();
-      return { deposits: out, next: d.next_cursor ?? null };
-    }),
+    'topup.deposits': guarded((account, { cursor = null }) => depositsOf(account, cursor)),
     'topup.transfer': guarded(async (_account, { network }) => {
       if (!networks.has(network)) throw refuse('bad_request');
       if (config.environment !== 'mainnet') throw refuse('topup_unavailable'); // the page asks wallets for mainnet only
@@ -912,6 +1035,18 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       const next = from + assignments.length;
       return { list: { format: 'cps-assignments-v1', environment: config.environment, project: null, assignments }, total: all.length, next: next < all.length ? next : null };
     },
+    /** What was credited in the last 24 hours, largest first, with what is needed to look a payment up on its chain. */
+    topupRecent: async () => {
+      const list = recent.filter((e) => e.applied_at >= now() - DAY).sort((a, b) => b.amount - a.amount);
+      const credits = list.slice(0, t.RECENT_MAX).map((e) => {
+        const x = live?.tx.get(e.identity);
+        const asset = x && rules.assetOf(x);
+        return { at: e.applied_at, account_id: e.account_id, amount: e.amount, network: x?.network ?? null, txid: x?.txid ?? null, to_address: x?.to ?? null, asset: asset?.asset ?? null, token_contract: x?.contract ?? null, token_amount: asset ? decimalOf(String(x.atomic), x.decimals) : null, deposit_id: x?.deposit ?? null };
+      });
+      return { credits, total: list.length, credited_hour: day.hour, credited_day: day.credited };
+    },
+    /** One account's deposits with the sender's address, 25 at a time: `next` is the `cursor` for older ones. */
+    topupDeposits: guarded(({ account_id, cursor = null }) => depositsOf(account_id, cursor, { sender: true })),
     /** The one switch, kept in the ledger: while it is on nothing is credited and nothing is taken back (it is also on after the ledger was restored from an older copy). Events are still read and queued. */
     topupPause: ({ paused: on }) => operator(async () => {
       const was = paused();
@@ -947,6 +1082,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     tick,
     start() {
       stopped = false;
+      stock(appliedNow()); // before the service has said a word
       plan(0);
     },
     async stop() {
@@ -956,6 +1092,6 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       client.close?.(); // a call under way ends now; a credit being anchored is waited for
       await chain;
     },
-    health: () => ({ state: badSince !== null ? 'bad_answer' : failures >= t.DOWN_AFTER ? 'down' : lastOk === null ? 'starting' : 'ok', since: badSince ?? (failures >= t.DOWN_AFTER ? downSince : null), last_ok_at: lastOk, full_since: next ? nextSince : null, credited_day: day.credited, taken_back_day: day.taken, day_limit: limits.total_day_usd_micro, ...counts() }),
+    health: () => ({ state: badSince !== null ? 'bad_answer' : failures >= t.DOWN_AFTER ? 'down' : lastOk === null ? 'starting' : 'ok', since: badSince ?? (failures >= t.DOWN_AFTER ? downSince : null), last_ok_at: lastOk, full_since: next ? nextSince : null, credited_day: day.credited, credited_hour: day.hour, largest_day: day.largest, taken_back_day: day.taken, day_limit: config.limits.total_day_usd_micro === NO_CAP ? null : limits.total_day_usd_micro, take_back_limit: limits.take_back_day_usd_micro, ...counts() }),
   };
 }

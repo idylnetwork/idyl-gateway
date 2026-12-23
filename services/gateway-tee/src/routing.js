@@ -194,6 +194,8 @@ export const toolsModeOf = (r) => (r?.tools === 'native' || r?.tools === 'text' 
  * passes (the gateway's probe brings it back); a half-open route of a provider without a probe key is not avoided, or
  * nothing would ever probe it. G3 itself (with its relay clause) always sees the real statuses.
  *
+ * `params`: request fields the route must take (provider-tee's refused_params names the ones it refuses).
+ *
  * `effort` (the request sets reasoning_effort): among routes of the same grade, one that takes it (effortOf true) is
  * preferred over availability and cost; a route that does not take it is still picked when no such route passes (the
  * effort is then dropped, never refused for that). The grade order (e2e first) is never traded for it, and the choice
@@ -208,9 +210,9 @@ export const toolsModeOf = (r) => (r?.tools === 'native' || r?.tools === 'text' 
  * `ceiling`: a price; only routes that are not dearer for any kind of token qualify (a request never costs more than the
  * price shown, whatever it asks for).
  */
-export function pickRoute(offering, allRoutes, account, { nativeTools = false, avoidProbe = null, effort = false, preference = 'grade_first', settled: isSettled = null, blocked = null, failing = null, ceiling = null } = {}) {
+export function pickRoute(offering, allRoutes, account, { nativeTools = false, params = [], avoidProbe = null, effort = false, preference = 'grade_first', settled: isSettled = null, blocked = null, failing = null, ceiling = null } = {}) {
   const own = offering.routes.map((id) => allRoutes.get(id)).filter(Boolean);
-  let ok = own.filter((r) => passesG3(r, offering, account, own, preference) && (!nativeTools || toolsModeOf(r) === 'native') && !blocked?.(offering, r, account) && (!ceiling || !dearer(priceOf(offering, r.id), ceiling)));
+  let ok = own.filter((r) => passesG3(r, offering, account, own, preference) && (!nativeTools || toolsModeOf(r) === 'native') && !params.some((p) => r.refused_params?.includes(p)) && !blocked?.(offering, r, account) && (!ceiling || !dearer(priceOf(offering, r.id), ceiling)));
   if (failing) {
     const good = ok.filter((r) => !failing(r, account));
     if (good.length > 0) ok = good;
@@ -313,6 +315,12 @@ export function offeringContextWindow(routes) {
  * the whole catalog.
  */
 export const PROTOCOL_HAS_CONTEXT_WINDOW = (P.RESULT_FIELDS_SINCE?.catalog ?? []).some((f) => f.path.join('/') === 'offerings/*/context_window');
+/**
+ * The OpenAI request fields that depend on the route (`stop`, `response_format`) and that a request for this offering may
+ * use now: those one usable route takes at the price shown.
+ */
+const supportedRouteParams = (now) => P.ROUTE_PARAMS.filter((p) => now.some((r) => !r.refused_params?.includes(p)));
+
 /** The offering's routes routing may choose from now for this account at the price shown (G3, never a dearer one). */
 function usable(o, allRoutes, account, choice, price) {
   const own = o.routes.map((id) => allRoutes.get(id)).filter(Boolean);
@@ -326,9 +334,14 @@ function usable(o, allRoutes, account, choice, price) {
  * was signed in, else an account with no blocks. A client before MAX_PRICE_SINCE: dearestPrice instead. `choice`: { preference, settled, avoidProbe } as routing uses them.
  */
 export function publicCatalog(catalog, allRoutes, { proto = P.PROTO_ASSUMED_WHEN_ABSENT, serveRoutes = SERVE_ROUTES, speedOf = () => null, account = NEUTRAL_ACCOUNT, choice = {} } = {}) {
+  // A route whose one failed check is not confirmed yet takes no request, but its models are not shown as unavailable: the
+  // second check may pass (provider-tee shownOut). One that is confirmed stays out here until a check passed.
+  const held = new Map([...allRoutes].map(([id, r]) => [id, r.shown_out ? { ...r, status: 'down' } : r.shown_up ? { ...r, status: 'up' } : r]));
   const offerings = [...catalog.values()].map((o) => {
     const price = shownPrice(o, allRoutes, account, choice);
-    const now = usable(o, allRoutes, account, choice, price);
+    let now = usable(o, allRoutes, account, choice, price).filter((r) => !r.shown_out);
+    if (now.length === 0) now = usable(o, held, account, choice, price);
+    const reason = now.length > 0 ? undefined : unavailableReason(o, allRoutes, account, choice);
     const shown = proto >= MAX_PRICE_SINCE ? price : dearestPrice(o, allRoutes, account, price);
     const m = bestMode(now);
     const effort = offeringEffort(now);
@@ -344,6 +357,7 @@ export function publicCatalog(catalog, allRoutes, { proto = P.PROTO_ASSUMED_WHEN
       default_max_tokens: o.default_max_tokens,
       min_grade: o.min_grade,
       available: now.length > 0, // G3 for this account (status up, grade ≥ min_grade, relay rule)
+      ...(reason ? { unavailable_reason: reason } : {}), // v0.16
       // R-A4 (provider-tee), v0.4: the best tool mode among the routes G3 would use now (native > text > none); `tools`
       // = tools_mode === 'native' (what v0.3 clients get). A native-tools request on a text offering would
       // get no_route; no released offering is one (route-price.test.js).
@@ -351,6 +365,7 @@ export function publicCatalog(catalog, allRoutes, { proto = P.PROTO_ASSUMED_WHEN
       tools_mode: m,
       ...(effort !== undefined ? { reasoning_effort: effort } : {}), // v0.5: false greys out the app's effort control
       ...(efforts !== undefined ? { reasoning_efforts: efforts } : {}), // v0.8: the levels the app offers
+      ...(now.length ? { route_params: supportedRouteParams(now) } : {}), // v0.14
       ...(contextWindow !== undefined ? { context_window: contextWindow } : {}), // the smallest window the offering may be served with
       // v0.4: the routes that may serve it (grade ≥ min_grade, G3), opaque ids and their grade (SERVE_ROUTES above)
       ...(serveRoutes ? { routes: routesFor(o, allRoutes, speedOf) } : {}),
@@ -358,6 +373,21 @@ export function publicCatalog(catalog, allRoutes, { proto = P.PROTO_ASSUMED_WHEN
   });
   return P.resultFor('catalog', { offerings }, proto).offerings;
 }
+
+/**
+ * Why no route of the offering serves now (v0.16): 'verification' only when every route this account may use is out because
+ * its privacy could not be verified; 'temporary' when any is out for something else (P.UNAVAILABLE_REASONS). Undefined when
+ * the account's own settings leave it no route: neither would be true.
+ */
+function unavailableReason(o, allRoutes, account, choice) {
+  const own = o.routes.map((id) => allRoutes.get(id)).filter(Boolean).map((r) => ({ ...r, status: 'up' }));
+  const may = own.filter((r) => passesG3(r, o, account, own, 'price_first'));
+  if (may.length === 0) return undefined;
+  return may.every((r) => r.shown_out === 'verification') ? 'verification' : 'temporary';
+}
+
+/** The public status of a catalog: a model's name, its kind and whether it can be used now. Nothing else. */
+export const publicStatusOf = (offerings) => offerings.map((o) => ({ id: o.id, model: o.model, tier: o.tier, available: o.available, ...(o.available ? {} : { reason: o.unavailable_reason ?? 'temporary' }) }));
 
 /** An offering's routes as v0.4 shows them: static G3 (grade ≥ min_grade), known grades, one per id, ≤ 64; no provider. */
 function routesFor(o, allRoutes, speedOf = () => null) {

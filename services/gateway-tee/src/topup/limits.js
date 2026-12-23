@@ -2,7 +2,8 @@
 // will be. topup.js credits by it and tells people the time from it, so both always agree.
 //
 // Three limits over the last 24 hours, not a calendar day (which would allow twice the limit around midnight): one
-// deposit, one account, all accounts. A deposit above what is free now is credited in parts.
+// deposit, one account, all accounts. Each may be Infinity (the config's "none"): then a deposit is credited whole, at once.
+// With a number, a deposit above what is free now is credited in parts.
 //
 // Accounts take turns: next is the one that was given least in these 24 hours, among equals the one whose deposit came first;
 // each account's own deposits go in order of arrival. So nobody's many or large deposits hold up somebody else's.

@@ -2,7 +2,8 @@
 // answer or a key never enters an Error (G5, R-G10: upstream error bodies are mapped to codes, never passed on).
 
 /**
- * What chat() throws (interface with B, gateway.js PROVIDER_CODES): code ∈ 'rejected' | 'rate_limited' | 'error'.
+ * What chat() throws (interface with B, gateway.js PROVIDER_CODES): code ∈ 'rejected' | 'rate_limited' | 'error' |
+ * 'unavailable' (the provider refuses everybody's requests now, balance.js; nothing billed).
  * usage = what the provider billed, when known ({input_tokens, output_tokens}; {0,0} = billed nothing).
  */
 export class ProviderError extends Error {

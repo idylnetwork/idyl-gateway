@@ -117,7 +117,7 @@ export function emptyState() {
 
 /** R-B7 settlement content; shape of idyl-protocol v0 frames.js SETTLEMENT_FIELDS. */
 function settlementOf(rec) {
-  const out = { request_id: rec.request_id, charge: rec.amount, quota_after: 0, balance_after: rec.balance_after, proof: rec.proof, usage: { tokens_in: rec.tokens_in, tokens_out: rec.tokens_out, source: rec.usage_source } };
+  const out = { request_id: rec.request_id, charge: rec.amount, quota_after: 0, balance_after: rec.balance_after, proof: rec.proof, usage: { tokens_in: rec.tokens_in, tokens_out: rec.tokens_out, source: rec.usage_source, ...(rec.tokens_cached > 0 ? { tokens_cached: rec.tokens_cached } : {}) } };
   if (rec.task_after) out.task = { ...rec.task_after }; // the agent task after this charge (R-A2)
   return out;
 }
@@ -126,6 +126,27 @@ function settlementOf(rec) {
 const cachedField = (usage) => { const n = usage ? cachedOf(usage) : 0; return n > 0 ? { tokens_cached: n } : {}; };
 /** A lower price for cached input, kept with the reservation (and its recovery) like the other two; absent = price_in. */
 const cachedPriceField = (p) => { const c = cachedPriceOf(p); return c < p.price_in ? { price_cached: c } : {}; };
+
+/**
+ * API key money (protocol v0.14): { month, spent } on the key, only once it is first used. `spent` counts the calendar
+ * month `month` (UTC) in which charges settled; `limit` (absent = none) bounds spent + held in a month. What is held is
+ * read from the open reservations, never stored: a released ledger that ran in between (rollback) cannot leave it wrong.
+ */
+const monthOf = (ms) => new Date(ms).toISOString().slice(0, 7);
+const apiKeyOf = (s, account_id, id) => (id ? s.accounts[account_id]?.api_keys.find((k) => k.id === id) : undefined);
+const keySpent = (k, now) => (k.month === monthOf(now) ? k.spent : 0);
+const keyHeld = (s, k) => Object.values(s.reservations).reduce((n, r) => (r.api_key_id === k.id ? n + r.max_cost : n), 0);
+/** A charge on the key, in the month of `now`. */
+function keyCharge(k, charge, now) {
+  if (!k) return;
+  k.spent = keySpent(k, now) + charge;
+  k.month = monthOf(now);
+}
+/** Give back part of a charge made at `at` (R-B4 refund): only while the key still counts that month. */
+function keyRefund(k, refund, at) {
+  if (k && k.month === monthOf(at)) k.spent = Math.max(0, k.spent - refund);
+}
+const keyView = (s, k, now) => ({ id: k.id, label: k.label, created_at: k.created_at, revoked: k.revoked, last_used_at: k.last_used_at ?? null, limit: k.limit ?? null, spent: keySpent(k, now), held: keyHeld(s, k) });
 
 const taskSnapshot = (t) => (t ? { task_id: t.task_id, budget_cap: t.budget_cap, spent: t.spent, held: t.held } : undefined);
 
@@ -177,6 +198,8 @@ export class Ledger {
     this.waiters = [];
     this.timers = new Set();
     this.checkpointing = false;
+    this.checkpointTimes = []; // the last CHECKPOINT_TIMES_KEPT checkpoints: this machine's own work in ms (load())
+    this.stateBytes = 0; // length of the last committed state text
     this.nonces = new Map(); // wallet sign-in nonces, memory only
     this.googleNonces = new Map(); // Google sign-in nonces (protocol v0.9), memory only: nonce → exp
     this.emailChallenges = new Map(); // memory only: emailHash → Map(client group key → { code_hash, exp, attempts })
@@ -190,17 +213,18 @@ export class Ledger {
     };
     this.login = {
       walletChallenge: (w, opts) => this.#walletChallenge(w, opts),
-      wallet: (a) => this.#walletLogin(a),
+      // admitNew: called just before a sign-in would make an account, nothing used up yet; it throws a LedgerError to refuse
+      wallet: (a, { admitNew } = {}) => this.#walletLogin(a, null, admitNew),
       linkWallet: (account_id, a) => this.#walletLogin(a, account_id),
       googleChallenge: (binding) => this.#googleChallenge(binding),
-      google: (a) => this.#googleLogin(a),
+      google: (a, { admitNew } = {}) => this.#googleLogin(a, null, admitNew),
       emailStart: (e, group) => this.#emailStart(e, group),
       /** Whether an email address already signs in to an account (the gateway's day cap lets these through). */
       emailHasAccount: (e) => {
         const n = A.normalizeEmail(e);
         return n !== null && this.byMethod.has(`email:${A.emailHash(n)}`);
       },
-      emailFinish: (a, group) => this.#emailFinish(a, null, group),
+      emailFinish: (a, group, { admitNew } = {}) => this.#emailFinish(a, null, group, admitNew),
       linkEmail: (account_id, a, group) => this.#emailFinish(a, account_id, group),
     };
     // history reads (usage): one runs at a time, one per account; see #usageNext
@@ -210,7 +234,8 @@ export class Ledger {
     this.usageRunning = false;
     this.usageStopped = false; // draining: none is taken, the running one ends
     this.apiKeys = {
-      create: (account_id, label) => this.#apiKeyCreate(account_id, label),
+      create: (account_id, label, limit) => this.#apiKeyCreate(account_id, label, limit),
+      update: (account_id, key_id, change) => this.#apiKeyUpdate(account_id, key_id, change),
       list: (account_id) => this.#apiKeyList(account_id),
       revoke: (account_id, key_id) => this.#apiKeyRevoke(account_id, key_id),
     };
@@ -313,6 +338,7 @@ export class Ledger {
     }
     this.n = head.n;
     this.committedHash = head.hash;
+    this.stateBytes = text.length;
     this.working = hardenState(JSON.parse(text));
     this.committed = hardenState(JSON.parse(text));
     this.#rebuildIndexes();
@@ -552,9 +578,21 @@ export class Ledger {
     }, ms);
   }
 
+  /**
+   * How heavy the ledger is, for the operator's health report: counts and times only. `checkpoint_ms` is the median and
+   * `checkpoint_max_ms` the longest of the last checkpoints, without the time the anchor takes to answer (null: none yet).
+   */
+  load() {
+    const t = [...this.checkpointTimes].sort((a, b) => a - b);
+    let accounts = 0;
+    for (const _ in this.committed?.accounts) accounts++;
+    return { accounts, state_kb: Math.round(this.stateBytes / 1024), checkpoints: t.length, checkpoint_ms: t.length ? Math.round(t[t.length >> 1]) : null, checkpoint_max_ms: t.length ? Math.round(t[t.length - 1]) : null };
+  }
+
   async #checkpoint() {
     if (this.checkpointing || this.halted || this.fenced || this.closed) return;
     this.checkpointing = true;
+    let from = performance.now(); // monotonic: a clock set back never gives a negative time
     try {
       if (!this.inflight) {
         if (this.seq === this.committedSeq) return;
@@ -595,6 +633,7 @@ export class Ledger {
         this.snapshotDown = false;
         this.#fault('after_snapshot_put');
       }
+      const work = performance.now() - from;
       try {
         // writer_pub (not signed, the anchor ignores it): the attested client binds it in its hello (R-G3.6)
         const ans = await this.anchor.checkpoint({ epoch: this.epoch, n, hash, writer_pub: this.writer.pub, sig: sign(this.writer.seed, checkpointMessage({ epoch: this.epoch, n, hash })) });
@@ -606,6 +645,7 @@ export class Ledger {
         return;
       }
       if (this.halted) return;
+      from = performance.now() - work; // the anchor's time is not ours
       this.#fault('after_anchor_recorded');
       this.disk.commitPending();
       this.#fault('after_commit');
@@ -618,6 +658,9 @@ export class Ledger {
       if (this.anchorDown) this.#emit({ type: 'anchor_back' });
       this.anchorDown = false;
       this.waiters = this.waiters.filter((w) => (w.seq <= seq ? (w.resolve(), false) : true));
+      this.stateBytes = text.length;
+      this.checkpointTimes.push(performance.now() - from);
+      if (this.checkpointTimes.length > C.CHECKPOINT_TIMES_KEPT) this.checkpointTimes.shift();
     } catch (e) {
       if (e instanceof SimulatedCrash) return this.#halt();
       this.#emit({ type: 'checkpoint_failed', error: e.message }); // e.g. disk error: retry
@@ -704,11 +747,12 @@ export class Ledger {
     let account_id;
     let api_key_id = null;
     if (kind === 'api_key' && typeof value === 'string' && value.startsWith(A.API_KEY_PREFIX)) {
-      const hit = this.byKey.get(A.secretHash(value));
+      const sha = A.secretHash(value);
+      const hit = this.byKey.get(sha);
       if (!hit) fail();
       for (const view of [this.working, this.committed]) {
         const k = view.accounts[hit.account_id]?.api_keys.find((x) => x.id === hit.key_id);
-        if (!k) fail(); // not anchored yet
+        if (!k || !A.safeEqualHex(k.sha256, sha)) fail(); // not anchored yet
         if (k.revoked) fail('revoked');
       }
       ({ account_id } = hit);
@@ -738,6 +782,7 @@ export class Ledger {
       login_methods: [...new Set(a.login_methods.map((m) => m.type))], // types, once each (several wallets are one 'wallet')
       api_keys: a.api_keys.map(({ id, label, created_at, revoked }) => ({ id, label, created_at, revoked })),
       prefs: { ...a.prefs },
+      terms: (a.terms ?? []).map((x) => ({ ...x })), // the Terms it accepted: { version, where, at }
     };
   }
 
@@ -808,6 +853,10 @@ export class Ledger {
       // G6, same tick as G2; a task with no limit (budget_cap null, R-A2 2026-12-16) is bound by G2 only, so a top-up
       // counts at the next request
       else if (task && task.budget_cap !== null && task.spent + task.held + cost > task.budget_cap) code = 'cap_reached';
+      // v0.14: the API key's own monthly limit, same tick, so parallel requests cannot pass it together
+      const key = apiKeyOf(s, account_id, api_key_id);
+      if (!code && key?.limit != null && keySpent(key, this.now()) + keyHeld(s, key) + cost > key.limit) code = 'key_limit_reached';
+      if (key) key.last_used_at = this.now();
       if (code) {
         const t = this.now();
         // kept only for the replay window (R-G8 refuses older envelopes), so refusals cannot grow the state
@@ -1001,6 +1050,7 @@ export class Ledger {
         task.held -= res.max_cost;
         task.spent += c.charge;
       }
+      keyCharge(apiKeyOf(s, res.account_id, res.api_key_id), c.charge, this.now());
       if (c.loss > 0) this.#recordLoss(s, { request_id, offering_id: res.offering_id, loss: c.loss, loss_exact: c.loss_exact, margin_permille: res.margin_permille, price_in: res.price_in, input_tokens: res.input_tokens });
       const prid = provider_request_id ?? j?.provider_request_id ?? null;
       const rec = {
@@ -1307,6 +1357,7 @@ export class Ledger {
           task.held -= res.max_cost;
           task.spent += res.max_cost;
         }
+        keyCharge(apiKeyOf(s, res.account_id, res.api_key_id), res.max_cost, this.now());
         const rec = {
           request_id: res.request_id,
           account_id: res.account_id,
@@ -1394,6 +1445,7 @@ export class Ledger {
     acct.balance_usd_micro += refund;
     const task = rec.agent_task_id ? s.tasks[rec.agent_task_id] : null;
     if (task) task.spent -= refund;
+    keyRefund(apiKeyOf(s, rec.account_id, rec.api_key_id), refund, rec.finished_at);
     rec.amount = charge;
     rec.paid_balance = charge;
     rec.balance_after = acct.balance_usd_micro;
@@ -1560,6 +1612,29 @@ export class Ledger {
       s.accounts[account_id].status = status;
     });
     await this.#anchored(seq);
+  }
+
+  /**
+   * The person accepted the Terms of this version (their effective date), at `where`. The first time per version and place is
+   * kept with the account, for ever; said again, that one is the answer.
+   */
+  async acceptTerms({ account_id, version, where } = {}) {
+    id32(account_id, 'account_id');
+    const day = typeof version === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(version) ? Date.parse(`${version}T00:00:00Z`) : NaN;
+    if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== version || day > this.now() + 24 * 3600 * 1000) throw new LedgerError('bad_request', 'version');
+    if (where !== 'sign_in' && where !== 'top_up') throw new LedgerError('bad_request', 'where');
+    const of = (s) => (s.accounts[account_id]?.terms ?? []).find((x) => x.version === version && x.where === where);
+    if (!of(this.committed)) this.#admitting(); // as a new key: never one that waits on an anchor that is away
+    if (!of(this.working)) {
+      const { seq } = this.#mutate((s) => {
+        const acct = s.accounts[account_id];
+        if (!acct) throw new LedgerError('unknown_account');
+        if ((acct.terms ?? []).length >= C.TERMS_KEPT_MAX) throw new LedgerError('bad_request', 'terms');
+        acct.terms = [...(acct.terms ?? []), { version, where, at: this.now() }];
+      });
+      await this.#anchored(seq);
+    } else if (!of(this.committed)) await this.#anchored(this.seq); // said by another call, not durable yet
+    return { version, where, accepted_at: of(this.committed).at };
   }
 
   /** R-B6: raise a route's R-B4 (c) tail after a reconciliation alert (factor in permille, capped). */
@@ -1738,7 +1813,7 @@ export class Ledger {
   }
 
   /** { wallet | address, nonce | challenge (the exact message), signature (base58) } */
-  async #walletLogin({ wallet, address, nonce, challenge, signature } = {}, linkTo = null) {
+  async #walletLogin({ wallet, address, nonce, challenge, signature } = {}, linkTo = null, admitNew = null) {
     wallet ??= address;
     nonce ??= typeof challenge === 'string' ? /^Nonce: ([0-9a-f]{32})$/m.exec(challenge)?.[1] : undefined;
     const n = this.nonces.get(nonce);
@@ -1746,6 +1821,7 @@ export class Ledger {
     const pub = A.b58decode(wallet, 32);
     const sig = A.b58decode(signature, 64);
     if (!n || n.wallet !== wallet || n.exp <= this.now() || !pub || !sig || !A.verifyEd25519(pub, n.message, sig)) throw new LedgerError('unauthenticated');
+    this.#mayEnter({ type: 'wallet', id: wallet }, linkTo, admitNew);
     this.nonces.delete(nonce);
     return this.#signIn({ type: 'wallet', id: wallet }, linkTo);
   }
@@ -1772,10 +1848,11 @@ export class Ledger {
    * time) and read these two claims from it; k is the app's secret behind the challenge's binding. A wrong k leaves
    * the nonce in place (the app that asked can still finish); the right one uses it up, so one token signs in once.
    */
-  async #googleLogin({ sub, nonce, k } = {}, linkTo = null) {
+  async #googleLogin({ sub, nonce, k } = {}, linkTo = null, admitNew = null) {
     const n = typeof nonce === 'string' ? this.googleNonces.get(nonce) : undefined;
     if (!n || n.exp <= this.now() || typeof sub !== 'string' || !A.GOOGLE_SUB_RE.test(sub)) throw new LedgerError('unauthenticated');
     if (typeof k !== 'string' || !/^[0-9a-f]{64}$/.test(k) || !A.safeEqualHex(sha256hex(Buffer.from(k, 'hex')), n.binding)) throw new LedgerError('unauthenticated');
+    this.#mayEnter({ type: 'google', id: A.googleIdHash(sub) }, linkTo, admitNew);
     this.googleNonces.delete(nonce);
     return this.#signIn({ type: 'google', id: A.googleIdHash(sub) }, linkTo);
   }
@@ -1872,7 +1949,7 @@ export class Ledger {
   }
 
   /** { email, code } (protocol v0) or { challenge_id, code } */
-  async #emailFinish({ challenge_id, email, code } = {}, linkTo = null, group = null) {
+  async #emailFinish({ challenge_id, email, code } = {}, linkTo = null, group = null, admitNew = null) {
     if (challenge_id === undefined && email !== undefined) {
       const e = A.normalizeEmail(email);
       challenge_id = e ? A.emailHash(e) : undefined;
@@ -1913,8 +1990,22 @@ export class Ledger {
       gb.fails += 1;
       throw new LedgerError('unauthenticated');
     }
+    try {
+      this.#mayEnter({ type: 'email', id: challenge_id }, linkTo, admitNew);
+    } catch (e) {
+      if (own) own.attempts -= 1; // the right code, refused for now: it stays good for its ten minutes
+      throw e;
+    }
     this.emailChallenges.delete(challenge_id); // signed in: every live code of the address ends
     return this.#signIn({ type: 'email', id: challenge_id }, linkTo);
+  }
+
+  /**
+   * Whether this proven sign-in may go on: one that finds its account always, one that would make an account when the gateway
+   * admits it. Asked before the nonce or code is used up, so the person can try again with the same one.
+   */
+  #mayEnter(method, linkTo, admitNew) {
+    if (linkTo === null && admitNew && !this.byMethod.has(`${method.type}:${method.id}`)) admitNew();
   }
 
   /** R-U1: any login method signs in; an unknown method makes a new account, or is linked to linkTo. */
@@ -1952,37 +2043,91 @@ export class Ledger {
     return { account_id: result.account_id, created: result.created, session_token: token, session: token, expires_at: result.expires_at }; // not read back: endSessions may have ended it in the same commit
   }
 
-  async #apiKeyCreate(account_id, label = '') {
+  /** R-U3. limit: the most the key may spend in a calendar month (UTC), micro-USD, or null for none. */
+  async #apiKeyCreate(account_id, label = '', limit = null) {
     id32(account_id, 'account_id');
-    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    if (limit !== null && !isAmount(limit)) throw new LedgerError('bad_request', 'limit');
+    this.#admitting(); // never a key that waits on an anchor that is away
     const key = A.newSecret(A.API_KEY_PREFIX);
     const id = A.randomId();
     const sha = A.secretHash(key);
     const { seq } = this.#mutate((s) => {
       const a = s.accounts[account_id];
       if (!a) throw new LedgerError('unknown_account');
-      a.api_keys.push({ id, sha256: sha, label: String(label).slice(0, 64), created_at: this.now(), revoked: false });
+      if (a.status !== 'active') throw new LedgerError('suspended');
+      if (a.api_keys.filter((k) => !k.revoked).length >= C.API_KEYS_ACTIVE_MAX) throw new LedgerError('key_limit');
+      while (a.api_keys.length >= C.API_KEYS_TOTAL_MAX) {
+        // the revoked key unused longest makes room (its charges stay, the history then shows its id for its name), but
+        // none whose request is still open or being recovered: a charge or refund may yet come to it
+        const busy = new Set([...Object.values(s.reservations), ...Object.keys(s.recoveries).map((id) => s.records[id])].map((r) => r?.api_key_id));
+        const old = a.api_keys.filter((k) => k.revoked && !busy.has(k.id)).sort((x, y) => (x.last_used_at ?? x.created_at) - (y.last_used_at ?? y.created_at))[0];
+        if (!old) throw new LedgerError('key_limit');
+        a.api_keys.splice(a.api_keys.indexOf(old), 1);
+        this.byKey.delete(old.sha256);
+      }
+      a.api_keys.push({ id, sha256: sha, label: String(label).slice(0, 64), created_at: this.now(), revoked: false, ...(limit !== null ? { limit } : {}) });
       this.byKey.set(sha, { account_id, key_id: id });
     });
     await this.#anchored(seq);
-    return { id, key }; // R-U3: shown once; only the hash is stored
+    const k = this.committed.accounts[account_id].api_keys.find((x) => x.id === id);
+    return { id, key, label: k.label, created_at: k.created_at, limit }; // R-U3: shown once; only the hash is stored
   }
 
+  /** The account's keys, revoked ones too, never the key or its hash. */
   #apiKeyList(account_id) {
-    // account() returns null for a malformed id
-    return this.account(account_id)?.api_keys ?? [];
+    if (typeof account_id !== 'string' || !HEX32.test(account_id)) return [];
+    const t = this.now();
+    return (this.committed.accounts[account_id]?.api_keys ?? []).map((k) => keyView(this.committed, k, t));
+  }
+
+  /** Rename an active key or change its monthly limit (null = none). A limit below what is spent stops the key until next month. */
+  async #apiKeyUpdate(account_id, key_id, { label, limit } = {}) {
+    id32(account_id, 'account_id');
+    id32(key_id, 'key_id');
+    if (limit != null && !isAmount(limit)) throw new LedgerError('bad_request', 'limit');
+    this.#admitting();
+    const { seq } = this.#mutate((s) => {
+      const k = apiKeyOf(s, account_id, key_id);
+      if (!k || k.revoked) throw new LedgerError('unknown_key');
+      if (label !== undefined) k.label = String(label).slice(0, 64);
+      if (limit === null) delete k.limit;
+      else if (limit !== undefined) k.limit = limit;
+    });
+    await this.#anchored(seq);
+    return keyView(this.committed, apiKeyOf(this.committed, account_id, key_id), this.now());
   }
 
   async #apiKeyRevoke(account_id, key_id) {
     id32(account_id, 'account_id');
     id32(key_id, 'key_id');
     const { seq } = this.#mutate((s) => {
-      const k = s.accounts[account_id]?.api_keys.find((x) => x.id === key_id);
+      const k = apiKeyOf(s, account_id, key_id);
       if (!k) throw new LedgerError('unknown_key');
       k.revoked = true;
     });
     await this.#anchored(seq);
     return { id: key_id, revoked: true };
+  }
+
+  /**
+   * For the operator: revoke one key of an account, or with key_id null all of them. After a rollback a key that was
+   * revoked later than the copy works again, and its owner may not know. → { revoked: [ids it ended], active: keys left }.
+   */
+  async revokeKeys({ account_id, key_id = null } = {}) {
+    id32(account_id, 'account_id');
+    if (key_id !== null) id32(key_id, 'key_id');
+    const revoked = [];
+    const { seq } = this.#mutate((s) => {
+      if (!s.accounts[account_id]) throw new LedgerError('unknown_account');
+      if (key_id !== null && !apiKeyOf(s, account_id, key_id)) throw new LedgerError('unknown_key');
+      for (const k of s.accounts[account_id].api_keys) {
+        if (k.revoked || (key_id !== null && k.id !== key_id)) continue;
+        k.revoked = true;
+        revoked.push(k.id);
+      }
+    });
+    await this.#anchored(seq);
+    return { revoked, active: this.committed.accounts[account_id].api_keys.filter((k) => !k.revoked).length };
   }
 
   // ---------------------------------------------------------------- the account's own view (read only, committed state)
@@ -2099,7 +2244,7 @@ export class Ledger {
     return {
       entries: page.map((r) => ({
         request_id: r.request_id, offering_id: r.offering_id ?? null, started_at: r.started_at, finished_at: r.finished_at,
-        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, amount: r.amount, outcome: r.outcome,
+        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
         refund_pending: r.refund_rule === 'pending',
       })),
       next,
@@ -2111,6 +2256,28 @@ export class Ledger {
     id32(account_id, 'account_id');
     const all = Object.values(this.committed.payment_events).filter((e) => e.account_id === account_id).sort((a, b) => b.applied_at - a.applied_at);
     return { credits: all.slice(0, limit).map((e) => ({ amount: e.amount, at: e.applied_at, ...(e.taken_back ? { taken_back: e.taken_back.reduce((n, x) => n + x.amount, 0) } : {}) })), more: all.length > limit };
+  }
+
+  /**
+   * For the operator: what was added to the account, newest first, each with its event id and whether it was paid for, and
+   * the Terms it accepted. `kind`: by the start of the id, `cps:` (crypto) and `paid:` are paid, `gift:` is a gift; an
+   * older id without one is `unmarked`. Null for an unknown account.
+   */
+  accountCredits(account_id, { limit = 500 } = {}) {
+    id32(account_id, 'account_id');
+    const acct = this.committed.accounts[account_id];
+    if (!acct) return null;
+    const all = Object.entries(this.committed.payment_events).filter(([, e]) => e.account_id === account_id).sort(([, a], [, b]) => b.applied_at - a.applied_at);
+    const kind = (id) => (/^(cps|paid):/.test(id) ? 'paid' : id.startsWith('gift:') ? 'gift' : 'unmarked');
+    return {
+      account_id, status: acct.status, balance_usd_micro: acct.balance_usd_micro, terms: (acct.terms ?? []).map((x) => ({ ...x })),
+      credits: all.slice(0, limit).map(([event_id, e]) => ({ event_id, kind: kind(event_id), amount: e.amount, at: e.applied_at, taken_back: (e.taken_back ?? []).reduce((n, x) => n + x.amount, 0) })), more: all.length > limit,
+    };
+  }
+
+  /** Whether this event id was applied before (or is being applied now). */
+  knowsEvent(event_id) {
+    return typeof event_id === 'string' && Object.hasOwn(this.working.payment_events, event_id);
   }
 
   /**

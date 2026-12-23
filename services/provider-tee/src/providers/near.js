@@ -271,9 +271,9 @@ export function createModule({
       }
       reportResponse(onResponse, res); // (R-P7: the API reads rate-limit headers per key)
       if (res.status !== 200) {
-        await readBody(res.body, 1 << 20).catch(() => {}); // read and drop: never logged (R-G10)
+        const said = await readBody(res.body, 1 << 20).catch(() => null); // never logged (R-G10)
         // 4xx (incl. 429): refused before inference, nothing billed. 5xx: usage unknown.
-        throw httpError(res.status);
+        throw httpError(res.status, said);
       }
 
       // Keep the raw (encrypted) bytes exactly as received: the model signs their hash. The SDK gets them through a
@@ -403,7 +403,7 @@ export function createModule({
       }
       if (!done) throw new ProviderError('error', state.usage ?? undefined);
       const p = await proofFor(handle, state.id, key, requestBody, responseBody, signal);
-      yield { type: 'final', usage: state.usage ?? undefined, provider_request_id: state.id, proof: p.proof, ...(p.signer ? { signer: p.signer } : {}), hashes };
+      yield { type: 'final', usage: state.usage ?? undefined, provider_request_id: state.id, finish_reason: state.finish, proof: p.proof, ...(p.signer ? { signer: p.signer } : {}), hashes };
     })();
   }
 

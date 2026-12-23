@@ -11,8 +11,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import { ERR } from './protocol.js';
 import { addressKey } from './address.js';
 import { normalizeEmail } from '../../ledger/src/accounts.js';
+import { LedgerError } from '../../ledger/src/errors.js';
 import { RateLimiter } from './ratelimit.js';
-import { LOGIN_PER_PEER_PER_MINUTE, LOGIN_PER_WIDE_GROUP_PER_MINUTE, LOGIN_PER_ADDRESS_PER_MINUTE, LOGIN_PER_MINUTE, MAILER_CALL_MAX_MS, MAIL_PER_ADDRESS_PER_NETWORK_PER_HOUR, MAIL_PER_ADDRESS_PER_HOUR, MAIL_PER_NETWORK_PER_HOUR, MAIL_PER_NETWORK_PER_DAY, MAIL_PER_DAY } from './constants.js';
+import { NEW_ACCOUNTS_HOUR, NEW_ACCOUNTS_DAY, LOGIN_PER_NETWORK_AT_ONCE, LOGIN_PER_NETWORK_PER_DAY, LOGIN_METHODS_PER_PEER_PER_MINUTE, LOGIN_PER_PEER_PER_MINUTE, LOGIN_PER_WIDE_GROUP_PER_MINUTE, LOGIN_PER_ADDRESS_PER_MINUTE, LOGIN_PER_MINUTE, MAILER_CALL_MAX_MS, MAIL_PER_ADDRESS_PER_NETWORK_PER_HOUR, MAIL_PER_ADDRESS_PER_HOUR, MAIL_PER_NETWORK_PER_HOUR, MAIL_PER_NETWORK_PER_DAY, MAIL_PER_DAY } from './constants.js';
 
 /** LedgerError codes from login calls → protocol error codes. Anything else: auth_failed. */
 const LOGIN_LEDGER = Object.freeze({
@@ -48,7 +49,7 @@ function loginAddress(op, payload) {
 export const LOGIN_FRESH_RESERVE = 0.1;
 const LOGIN_WINDOW_MS = 60_000;
 /** U3: the overall ceiling of second steps (verify), apart from the fair budget of first steps. */
-export const LOGIN_VERIFY_PER_MINUTE = 1200;
+export const LOGIN_VERIFY_PER_MINUTE = 3600;
 /** U3: first login steps (they create a challenge or a code); the fair budget is charged only for these. */
 export const LOGIN_FIRST_STEPS = Object.freeze(['login.wallet.challenge', 'login.email.start', 'login.google.challenge']);
 
@@ -58,9 +59,9 @@ export const LOGIN_FIRST_STEPS = Object.freeze(['login.wallet.challenge', 'login
  *   - the last LOGIN_FRESH_RESERVE (10%) is kept: once the shared part (90%) of the minute is used, a wide group with no
  *     first step in that minute (a fresh user) still gets in, up to the full budget;
  *   - beyond the shared part, a group that already started is refused above its fair share, LOGIN_PER_MINUTE divided
- *     by the groups active in the minute (600/n, refuse only above it); at or below it, it may use only the first
+ *     by the groups active in the minute (1800/n, refuse only above it); at or below it, it may use only the first
  *     half of the reserve, so the other half stays for fresh groups (an addition to the proposal: without it the
- *     last groups of a flood, each below 600/n, take the whole reserve; to be confirmed separately).
+ *     last groups of a flood, each below 1800/n, take the whole reserve; to be confirmed separately).
  *   - second steps (verify) pass while the minute holds fewer than LOGIN_PER_MINUTE first steps and are not counted
  *     here: a fresh user whose challenge came from the reserve is not refused its verify while the minute stays below
  *     LOGIN_PER_MINUTE first steps (it can be, at the ~90-group lockout cost below); verifies are bounded by the
@@ -97,7 +98,7 @@ export function createFairLoginBudget({ now = Date.now, limit = LOGIN_PER_MINUTE
       if (!first) return true; // verify: the hard cap only, not counted
       const mine = count.get(group) ?? 0;
       if (total >= shared && mine > 0) {
-        const fair = limit / Math.max(1, count.size); // The ledger: 600 / active groups
+        const fair = limit / Math.max(1, count.size); // 1800 / active groups
         if (mine + 1 > fair || total >= halfReserveAt) return false; // this step would take it above its share
       }
       log.push([t, group]);
@@ -119,6 +120,62 @@ export function wideNetworkOf(group) {
   if (group.startsWith('4:')) return group.split('.').slice(0, 3).join('.');
   if (group.startsWith('6:')) return group.split(':').slice(0, 4).join(':');
   return group;
+}
+
+/** The network new accounts are shared out by: an IPv4 /24 ("4:a.b.c") or an IPv6 /40 ("6:a:b:c0"), what one customer of a hoster can have. */
+export function newcomerNetworkOf(group) {
+  const wide = wideNetworkOf(group);
+  if (!wide.startsWith('6:')) return wide;
+  const [, a, b, c] = wide.split(':');
+  return `6:${a}:${b}:${(parseInt(c, 16) & 0xff00).toString(16)}`;
+}
+
+/**
+ * How many NEW accounts are made (a sign-in that finds its account never comes here). An account is free and stays in the
+ * ledger for good, and the ledger gets slow with their number. Counted by network (newcomerNetworkOf) in the last hour and the last 24:
+ *   - an hour with few new accounts: a network may have hundreds of them, as an office, an event or a phone company does;
+ *   - an hour that fills up: a network that has more than its share waits, one that has made only a few still gets in;
+ *   - a flood that goes on all day: a network with many of the day's accounts waits, the others notice nothing.
+ * The values: NEW_ACCOUNTS_HOUR, NEW_ACCOUNTS_DAY. In memory only, keyed by salted hashes; a refusal counts for nothing.
+ * `take(group)` → null (counted), 'network' (this network alone is over) or 'all' (refused because so many are being made).
+ */
+export function createNewAccountLimit({ now = Date.now, hash = (x) => x, hour = NEW_ACCOUNTS_HOUR, day = NEW_ACCOUNTS_DAY } = {}) {
+  const log = []; // [time, network] of the accounts made in the last 24 hours, oldest first
+  const windows = [HOUR_MS, DAY_MS].map((ms) => ({ ms, from: 0, count: new Map() })); // from: its first entry in the log
+  let last = -Infinity;
+  function prune(t) {
+    for (const w of windows) {
+      for (; w.from < log.length && log[w.from][0] <= t - w.ms; w.from++) {
+        const network = log[w.from][1];
+        const n = w.count.get(network) - 1;
+        if (n > 0) w.count.set(network, n);
+        else w.count.delete(network);
+      }
+    }
+    const gone = windows[1].from; // the longest window
+    if (gone > 1024 && gone * 2 > log.length) {
+      log.splice(0, gone);
+      for (const w of windows) w.from -= gone;
+    }
+  }
+  const [inHour, inDay] = windows;
+  return {
+    take(group) {
+      const t = (last = Math.max(now(), last)); // a clock set back opens nothing
+      prune(t);
+      const network = hash(newcomerNetworkOf(group));
+      const total = log.length - inHour.from;
+      const mine = inHour.count.get(network) ?? 0;
+      if (total >= hour.all) return 'all';
+      if (total >= hour.shared && mine >= hour.few) return 'all';
+      if (total >= hour.calm && mine >= Math.max(hour.few, Math.floor(hour.shared / inHour.count.size))) return 'all';
+      if (log.length - inDay.from >= day.calm && (inDay.count.get(network) ?? 0) >= day.network) return 'all';
+      if (mine >= hour.network) return 'network';
+      log.push([t, network]);
+      for (const w of windows) w.count.set(network, (w.count.get(network) ?? 0) + 1);
+      return null;
+    },
+  };
 }
 
 /**
@@ -191,12 +248,13 @@ export function createMailCaps({ now = Date.now, perAddressNet = MAIL_PER_ADDRES
  * @param {Function} [o.now]
  * @param {object} [o.timing] { mailer } ms, tests only
  * @param {object} [o.mailCaps] createMailCaps options, tests only
+ * @param {Function} [o.onNewAccountsFull] called at every new account refused because so many are being made
  * @param {Function} [o.onMailCap] called with 'day' when the all-addresses day cap first refuses a send in a 24-hour
  *                             window (one alert per window, never per refusal; no address)
  */
 // webSigninDomain: the gateway's own public name (string, or a function giving it), named in the wallet message asked
 // with `surface: 'web'` (the web chat it serves); none → that field is refused (bad_request), nothing else changes.
-export function createLogin({ ledger, mailer = null, google = null, now = Date.now, timing = {}, mailCaps = {}, onMailCap = () => {}, webSigninDomain = null }) {
+export function createLogin({ ledger, mailer = null, google = null, now = Date.now, timing = {}, mailCaps = {}, onMailCap = () => {}, onNewAccountsFull = () => {}, webSigninDomain = null, termsVersion = null }) {
   const salt = randomBytes(32);
   const h = (...parts) => {
     const x = createHash('sha256').update(salt);
@@ -204,17 +262,27 @@ export function createLogin({ ledger, mailer = null, google = null, now = Date.n
     return x.digest('hex');
   };
   const perPeer = RateLimiter.perMinute(LOGIN_PER_PEER_PER_MINUTE, LOGIN_PER_PEER_PER_MINUTE, { now });
+  const methodReads = RateLimiter.perMinute(LOGIN_METHODS_PER_PEER_PER_MINUTE, LOGIN_METHODS_PER_PEER_PER_MINUTE, { now });
   const perWide = RateLimiter.perMinute(LOGIN_PER_WIDE_GROUP_PER_MINUTE, LOGIN_PER_WIDE_GROUP_PER_MINUTE, { now });
+  const perDay = new RateLimiter({ capacity: LOGIN_PER_NETWORK_AT_ONCE, refillPerSec: LOGIN_PER_NETWORK_PER_DAY / 86_400, now });
   const perAddress = RateLimiter.perMinute(LOGIN_PER_ADDRESS_PER_MINUTE, LOGIN_PER_ADDRESS_PER_MINUTE, { now });
   const overall = createFairLoginBudget({ now });
   const verifies = RateLimiter.perMinute(LOGIN_VERIFY_PER_MINUTE, LOGIN_VERIFY_PER_MINUTE, { now }); // U3: verify's own ceiling
   const mailerMs = timing.mailer ?? MAILER_CALL_MAX_MS;
   const caps = createMailCaps({ now, ...mailCaps });
+  const newAccounts = createNewAccountLimit({ now, hash: (network) => h('n', network) });
+  /** For the ledger, just before it would make an account. Decided after the sign-in was proven: an answer never tells a stranger who has an account. */
+  const admitNew = (group) => () => {
+    const over = newAccounts.take(group);
+    if (over === 'all') onNewAccountsFull();
+    if (over) throw new LedgerError('rate_limited');
+  };
 
   /**
    * The gateway's limits, checked before the ledger sees the op. Returns an error code or null. Abuse bounds of
    * the gateway (no rule id in the system logic; values [to set]):
    *   - per client address group (IPv4 address, IPv6 /64) and per wider group (IPv6 /48: one site's addresses);
+   *   - the first steps of one wider group in a day: every account they make stays in the ledger;
    *   - per login address (email or wallet) AND client group, so nobody can lock another person's login by
    *     spending that address's budget from elsewhere (the ledger keeps its own per-email budget);
    *   - overall, spent last: attempts refused by the caller's own limits do not use it up for others. U3
@@ -224,11 +292,12 @@ export function createLogin({ ledger, mailer = null, google = null, now = Date.n
   function limit(op, payload, peer) {
     const group = addressKey(peer ?? 'invalid');
     const wide = group.startsWith('6:') ? group.split(':').slice(0, 4).join(':') : group; // "6:a:b:c" = /48
+    if (op === 'login.methods') return methodReads.take(h('m', group)).ok ? null : ERR.RATE_LIMITED; // creates nothing: a limit of its own, apart from the sign-in's
     if (!perPeer.take(h('p', group)).ok) return ERR.RATE_LIMITED;
-    if (op === 'login.methods') return null; // creates nothing: the per-peer limit only
     if (wide !== group && !perWide.take(h('w', wide)).ok) return ERR.RATE_LIMITED;
     if (!perAddress.take(h('a', loginAddress(op, payload), group)).ok) return ERR.RATE_LIMITED;
     const first = LOGIN_FIRST_STEPS.includes(op);
+    if (first && !perDay.take(h('d', wide)).ok) return ERR.RATE_LIMITED;
     if (!overall.take(h('w', wide), { first })) return ERR.RATE_LIMITED; // U3: per wide group
     if (!first && !verifies.take('all').ok) return ERR.RATE_LIMITED; // U3: verifies have their own overall ceiling
     return null;
@@ -264,11 +333,11 @@ export function createLogin({ ledger, mailer = null, google = null, now = Date.n
           return { d: { challenge: r.challenge, expires_at: r.expires_at } };
         }
         case 'login.wallet.verify': {
-          const r = await call(() => ledger.login.wallet({ address: payload.address, challenge: payload.challenge, signature: payload.signature }));
+          const r = await call(() => ledger.login.wallet({ address: payload.address, challenge: payload.challenge, signature: payload.signature }, { admitNew: admitNew(group) }));
           return { d: session(r) };
         }
         case 'login.methods':
-          return { d: { methods: ['wallet', ...(mailer ? ['email'] : []), ...(google ? ['google'] : [])], google_client_id: google ? google.clientId : null } };
+          return { d: { methods: ['wallet', ...(mailer ? ['email'] : []), ...(google ? ['google'] : [])], google_client_id: google ? google.clientId : null, ...(termsVersion ? { terms_version: termsVersion } : {}) } };
         case 'login.google.challenge': {
           if (!google) return { code: ERR.UNKNOWN_OP };
           const r = await call(() => ledger.login.googleChallenge(payload.binding));
@@ -279,10 +348,11 @@ export function createLogin({ ledger, mailer = null, google = null, now = Date.n
           let claims;
           try {
             claims = await google.verify(payload.id_token);
-          } catch {
+          } catch (e) {
+            if (e?.reason === 'keys_unavailable') return { code: ERR.INTERNAL }; // Google's keys cannot be fetched now: nothing was refused, the nonce stays
             return { code: ERR.AUTH }; // which check failed is not told (G5)
           }
-          const r = await call(() => ledger.login.google({ ...claims, k: payload.k }));
+          const r = await call(() => ledger.login.google({ ...claims, k: payload.k }, { admitNew: admitNew(group) }));
           return { d: session(r) };
         }
         case 'login.email.start': {
@@ -313,7 +383,7 @@ export function createLogin({ ledger, mailer = null, google = null, now = Date.n
           return { d: { sent: true } };
         }
         case 'login.email.verify': {
-          const r = await call(() => ledger.login.emailFinish({ email: payload.email, code: payload.code }, group));
+          const r = await call(() => ledger.login.emailFinish({ email: payload.email, code: payload.code }, group, { admitNew: admitNew(group) }));
           return { d: session(r) };
         }
         default:

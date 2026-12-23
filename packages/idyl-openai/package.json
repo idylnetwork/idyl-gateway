@@ -1,0 +1,17 @@
+{
+  "name": "@idyl/openai",
+  "version": "0.0.0",
+  "private": true,
+  "description": "OpenAI chat-completions requests and answers over the IDYL protocol: used by the gateway's OpenAI-compatible API and by the local broker. Zero dependencies.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

@@ -2,10 +2,10 @@
 // styles/account.css (classes ac-*). Each screen: "Loading…", then its content, or the message with "Try again".
 import { h, fmtMicro, scoreBadge } from './dom.js';
 import { createTopupView } from './topup-view.js';
-import { withdrawLink } from './legal.js';
 import { CAP_CHOICES, DEFAULT_CAP, NO_LIMIT } from './chat.js';
 import { modelsOf } from './account-api.js';
 import * as T from './text.js';
+import { keysScreen } from './keys-view.js';
 import { INDEX_NAME, SPEED_NOTE, contextText, groupModels, modelName, speedText } from './model-info.js';
 
 export const SECTIONS = Object.freeze([
@@ -13,10 +13,9 @@ export const SECTIONS = Object.freeze([
   { id: 'limits', name: 'Limits' }, { id: 'billing', name: 'Billing', detail: { id: 'activity', name: 'Activity' } }, { id: 'settings', name: 'Settings' },
 ]);
 /** The section an address #part names; Home for none or an unknown one. */
-export function sectionOf(hash) {
-  const id = String(hash || '').replace(/^#/, '');
-  return SECTIONS.find((s) => s.id === id || (s.detail && id === s.id + '/' + s.detail.id))?.id ?? 'home';
-}
+const named = (hash) => { const id = String(hash || '').replace(/^#/, ''); return SECTIONS.find((s) => s.id === id || (s.detail && id === s.id + '/' + s.detail.id)); };
+export const isSection = (hash) => Boolean(named(hash));
+export const sectionOf = (hash) => named(hash)?.id ?? 'home';
 
 const METHOD = { wallet: 'Solana wallet', email: 'Email', google: 'Google', passkey: 'Passkey' };
 const OUTCOME = { settled: 'Answered', unverified: 'Answered, unverified', refused: 'Refused', restart: 'Interrupted' };
@@ -137,7 +136,7 @@ function catalogView(models, useModel, onCatalog) {
         m.tps ? h('span', { dataset: { tip: SPEED_NOTE }, text: speedText(m.tps) }) : '—',
         m.context_window ? h('span', { dataset: { tip: num(m.context_window) + ' tokens, input and output together' }, text: contextText(m.context_window) }) : '—',
         effortRange(m.efforts),
-        h('span', { class: m.available ? 'ac-ok' : 'muted', text: m.available ? 'Available' : 'Unavailable' }),
+        m.available ? h('span', { class: 'ac-ok', text: 'Available' }) : h('span', { class: 'ac-off', text: T.unavailableText(m) }),
         m.available ? h('button', { type: 'button', class: 'btn-ghost btn-sm', 'aria-label': 'Chat with ' + modelName(m), onclick: () => useModel(m.id), text: 'Chat' }) : '—',
       ])))) : [h('p', { class: 'ac-results ac-empty', role: 'status', text: 'No matching models. Try another name or change the filter.' })]));
   };
@@ -200,7 +199,7 @@ export function createAccountView({ api, actions, gatewayState }) {
   }
 
   const usageTable = (rows) => table('Requests and charges', ['When', 'Model', 'Tokens in / out', 'Result', 'Charged'], rows.map((r) => [
-    when(r.at), r.model, h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
+    when(r.at), r.api_key_id ? h('span', {}, r.model, h('small', { class: 'ac-cached muted', text: `API key: ${r.key_name}` })) : r.model, h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
     h('span', { class: r.outcome === 'settled' ? 'ac-ok' : 'ac-warn', text: OUTCOME[r.outcome] ?? r.outcome }), `${fmtMicro(r.charge_micro)}${r.refund_pending ? ' (may be reduced)' : ''}`,
   ]));
   /** `add`: how balance is added: null = by email request (no crypto top-ups here), 'link' = to Billing, 'here' = in the card below. */
@@ -289,11 +288,12 @@ export function createAccountView({ api, actions, gatewayState }) {
       render: (page) => [chargeChart(page.requests), card('Request history', note('Token counts and charges are shown without your messages or replies.'), usageList(page))],
     },
     keys: {
-      load: () => api.getAccount(),
-      render: (a) => {
-        setAccount(a);
-        return [card('Coming soon', horizon(), note('API keys aren’t available yet. For now, use your balance in web chat or IDYL Desktop.'),
-          h('a', { class: 'btn-ghost', href: 'https://idylnetwork.com/docs.html#api', target: '_blank', rel: 'noopener noreferrer', text: 'API documentation ↗' }))];
+      load: () => api.listKeys(),
+      render: (d, refresh) => {
+        const mine = turn;
+        // for the page's own later calls: true when it was left meanwhile, or the sign-in is over
+        const guard = (r) => mine !== turn || (signedOut(r) && (actions.signedOut(), true));
+        return keysScreen({ api, ui: { card, note, table, copyButton, when, problem, guard } }, d, refresh);
       },
     },
     limits: {
@@ -303,13 +303,13 @@ export function createAccountView({ api, actions, gatewayState }) {
           ['Requests per minute', num(l.requests_per_minute)], ['Account operations per minute', num(l.account_ops_per_minute)], ['Requests at the same time', num(l.concurrent_requests)],
           ['Longest wait for the first word', duration(l.first_token_timeout_ms)], ['Longest answer', duration(l.total_timeout_ms)],
           ['Largest request', `${num(l.max_request_bytes / (1024 * 1024))} MB`],
-        ]), note('For the whole account: this page and IDYL Desktop together.')),
+        ]), note(`For the whole account: this page, IDYL Desktop and all API keys together.${l.api_keys_requests_per_minute ? ` API keys can use up to ${num(l.api_keys_requests_per_minute)} of the requests a minute and ${num(l.api_keys_concurrent_requests)} at the same time, so there is always room for you.` : ''}`)),
         card('Spending', facts([
           ['Cap of a new web chat', fmtMicro(DEFAULT_CAP)],
           ['Caps to choose from', CAP_CHOICES.map((c) => (c === NO_LIMIT ? 'no limit' : fmtMicro(c))).join(', ')],
           ['Whole account', 'Never more than your balance'],
-        ]), note('Change a conversation’s cap below the message box in Chat.')),
-        card('Account', facts([['A sign-in lasts', `up to ${num(Math.round(l.session_ttl_ms / 86_400_000))} days`]])),
+        ]), note('Change a conversation’s cap below the message box in Chat, and a key’s monthly limit under API keys.')),
+        card('Account', facts([['Active API keys', `up to ${num(l.active_api_keys)}`], ['A sign-in lasts', `up to ${num(Math.round(l.session_ttl_ms / 86_400_000))} days`]])),
       ],
     },
     billing: {
@@ -322,7 +322,7 @@ export function createAccountView({ api, actions, gatewayState }) {
         let balance = balanceCard(a, add);
         let added = addedCard(credits, more, add === 'here');
         const crypto = createTopupView({
-          api, account: a.account_id, table, again, alive: () => mine === turn, signedOut: () => actions.signedOut(),
+          api, terms: a.terms, table, again, alive: () => mine === turn, signedOut: () => actions.signedOut(),
           onCredited: async () => {
             const r = await api.getBilling();
             if (mine !== turn || !r.data) return;
@@ -339,8 +339,7 @@ export function createAccountView({ api, actions, gatewayState }) {
           ...crypto.cards(topup),
           added,
           card('Charges', note('Each row shows a request and its cost. IDYL keeps no prompt or answer.'), usageList()),
-          withdrawLink(),
-        ].filter(Boolean);
+        ];
       },
     },
     settings: {

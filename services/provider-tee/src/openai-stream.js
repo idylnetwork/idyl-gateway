@@ -6,6 +6,7 @@
 // chunk, R-B2), and keeps max_tokens (R-B1: always sent upstream).
 import { createSseReader } from './sse.js';
 import { ProviderError } from './errors.js';
+import { balanceRefusal, refusalCode } from './balance.js';
 
 const FORWARD = ['messages', 'max_tokens', 'temperature', 'top_p', 'stop', 'tools', 'tool_choice', 'response_format', 'seed', 'presence_penalty', 'frequency_penalty'];
 
@@ -22,9 +23,13 @@ export function upstreamBody(request, upstreamModel, extra = {}) {
 
 /**
  * The error for an upstream HTTP status (never its body): 4xx refused before inference (nothing billed), 5xx usage
- * unknown. `.http` = the status, for the API's route and key handling (R-P4, R-P7, section 7).
+ * unknown. `.http` = the status, for the API's route and key handling (R-P4, R-P7, section 7). `body` is read for one word
+ * only: whether the provider refuses for lack of our balance (`.balance`, balance.js). That is no fault of the request:
+ * 'unavailable'.
  */
-export function httpError(status) {
+export function httpError(status, body = null) {
+  const balance = balanceRefusal(status, status === 402 || status === 429 ? refusalCode(body) : null);
+  if (balance) return Object.assign(new ProviderError('unavailable', { input_tokens: 0, output_tokens: 0 }), { http: status, balance });
   const e = status < 500 ? new ProviderError(statusCode(status), { input_tokens: 0, output_tokens: 0 }) : new ProviderError(statusCode(status));
   e.http = status;
   return e;

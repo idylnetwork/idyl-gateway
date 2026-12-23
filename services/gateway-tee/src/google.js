@@ -110,10 +110,12 @@ export function createGoogleVerifier({ clientId, fetchJwks, now = Date.now }) {
   let expires = 0;
   let lastFetch = -Infinity;
   let pending = null;
+  let failed = false; // the last fetch brought no keys
 
   async function refresh() {
     if (pending) return pending;
     lastFetch = now();
+    failed = true;
     pending = (async () => {
       try {
         const { text, ttlMs } = await fetchJwks();
@@ -121,6 +123,7 @@ export function createGoogleVerifier({ clientId, fetchJwks, now = Date.now }) {
         if (k.size) {
           keys = k;
           expires = now() + ttlMs;
+          failed = false;
         }
       } finally {
         pending = null;
@@ -156,7 +159,7 @@ export function createGoogleVerifier({ clientId, fetchJwks, now = Date.now }) {
       if (!header || typeof header !== 'object' || !claims || typeof claims !== 'object' || Array.isArray(claims)) throw new GoogleTokenError('malformed');
       if (header.alg !== 'RS256' || typeof header.kid !== 'string' || header.crit !== undefined) throw new GoogleTokenError('alg');
       const key = await keyFor(header.kid);
-      if (!key) throw new GoogleTokenError('key');
+      if (!key) throw new GoogleTokenError(failed ? 'keys_unavailable' : 'key'); // not checked at all, or checked and unknown
       const ok = crypto.verify('RSA-SHA256', Buffer.from(`${parts[0]}.${parts[1]}`, 'ascii'), key, Buffer.from(parts[2], 'base64url'));
       if (!ok) throw new GoogleTokenError('signature');
       if (!GOOGLE_ISSUERS.includes(claims.iss)) throw new GoogleTokenError('issuer');

@@ -1,0 +1,109 @@
+// The HTTP side both servers share: paths, the key header, body limits, JSON answers. The server gives the work:
+//   models(key | null) → offerings;  authorize(key) → throws ApiError;  chat({ key, payload, … responder parts }).
+// Nothing here logs. No CORS headers: a key must not sit in a web page, and the broker must not answer one.
+import { ApiError, errorOf, errorHeaders } from './errors.js';
+import { chatPayload } from './request.js';
+import { createResponder } from './respond.js';
+import { modelList, modelObject } from './models.js';
+
+const KEY = /^idyl_sk_[A-Za-z0-9_-]{43}$/;
+const MAX_BODY_BYTES = 8 * 1024 * 1024 - 64 * 1024; // the protocol's request limit, with room for its own fields
+const PREFIX = '/v1/';
+const NOT_OFFERED = new Set(['responses', 'completions', 'embeddings', 'images', 'audio', 'moderations', 'files', 'batches', 'assistants', 'threads', 'fine_tuning', 'realtime', 'uploads', 'vector_stores']);
+
+export function sendJson(res, status, headers, body) {
+  if (res.headersSent || res.destroyed) return;
+  const b = Buffer.from(JSON.stringify(body));
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': b.length, 'cache-control': 'no-store', ...headers });
+  res.end(b);
+}
+const sendError = (res, e, headers = {}) => sendJson(res, e.status, { ...headers, ...errorHeaders(e, { retryAfterSec: e.status === 429 ? headers['retry-after'] ?? 5 : null }) }, e.body());
+
+/** The IDYL key of `Authorization: Bearer …`, or null when there is none. A header that is not an IDYL key: 401. */
+export function bearerKey(req) {
+  const h = req.headers.authorization;
+  if (h === undefined) return null;
+  const m = /^Bearer +(\S+)$/i.exec(h);
+  if (!m || !KEY.test(m[1])) throw errorOf('auth_failed');
+  return m[1];
+}
+
+/** The JSON body, or ApiError 413/400/415. */
+export function readJson(req, limit = MAX_BODY_BYTES) {
+  const type = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+  if (type !== 'application/json') return Promise.reject(new ApiError(415, 'unsupported_media_type', 'Send JSON with Content-Type: application/json.', { retry: false }));
+  if ((req.headers['content-encoding'] ?? 'identity') !== 'identity') return Promise.reject(new ApiError(415, 'unsupported_media_type', 'Send the body without compression.', { retry: false }));
+  const large = () => new ApiError(413, 'request_too_large', 'The request is larger than 8 MB.', { retry: false });
+  return new Promise((resolve, reject) => {
+    if (Number(req.headers['content-length']) > limit) return reject(large());
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { req.pause(); req.removeAllListeners('data'); return reject(large()); }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))));
+      } catch {
+        reject(new ApiError(400, 'invalid_json', 'The request body is not valid JSON.', { retry: false }));
+      }
+    });
+    req.on('error', () => reject(new ApiError(400, 'request_incomplete', 'The request was not received completely.', { retry: false })));
+    req.on('close', () => reject(new ApiError(400, 'request_incomplete', 'The request was not received completely.', { retry: false })));
+  });
+}
+
+/** → handle(req, res, url) → true when the path is part of the API (and is answered), else false. */
+export function createApi({ models, authorize, chat, now = Date.now }) {
+  return async function handle(req, res, url) {
+    if (!url.pathname.startsWith(PREFIX)) return false;
+    const path = url.pathname.slice(PREFIX.length).replace(/\/$/, '');
+    const isModels = path === 'models' || path.startsWith('models/');
+    const isChat = path === 'chat/completions';
+    if (!isModels && !isChat && !NOT_OFFERED.has(path.split('/')[0])) return false;
+    try {
+      if (!isModels && !isChat) throw new ApiError(404, 'not_offered', `/v1/${path.split('/')[0]} is not offered. Use /v1/chat/completions.`, { retry: false });
+      const want = isModels ? 'GET' : 'POST';
+      if (req.method !== want) throw new ApiError(405, 'method_not_allowed', `Use ${want} for this address.`, { retry: false });
+      const key = bearerKey(req);
+      if (isModels) {
+        if (key) await authorize(key);
+        const offerings = await models(key);
+        if (path === 'models') return sendJson(res, 200, {}, modelList(offerings)), true;
+        let id = null;
+        try { id = decodeURIComponent(path.slice('models/'.length)); } catch { /* not a model id */ }
+        const o = offerings.find((x) => x.id === id);
+        if (!o) throw modelNotFound();
+        return sendJson(res, 200, {}, modelObject(o)), true;
+      }
+      if (!key) throw errorOf('auth_failed');
+      await authorize(key); // before the body: a caller with no valid key makes no work
+      const idempotencyKey = req.headers['idempotency-key'] ?? null;
+      if (idempotencyKey !== null && !/^[\x20-\x7e]{1,255}$/.test(idempotencyKey)) throw new ApiError(400, 'invalid_value', 'Idempotency-Key is up to 255 plain characters.', { param: 'Idempotency-Key', retry: false });
+      const { payload, model, stream, includeUsage, toolsFromHistory } = chatPayload(await readJson(req));
+      await chat({
+        key, payload, req, res, idempotencyKey, toolsFromHistory,
+        responder: (more) => createResponder({ out: outOf(res), model, stream, includeUsage, maxTokens: payload.max_tokens ?? null, now, ...more }),
+      });
+    } catch (e) {
+      const err = e instanceof ApiError ? e : errorOf('internal');
+      if (res.headersSent) res.destroy();
+      else sendError(res, err, err.status === 413 ? { connection: 'close' } : {});
+    }
+    return true;
+  };
+}
+
+export const modelNotFound = () => new ApiError(404, 'model_not_found', 'There is no model with this id. See GET /v1/models.', { param: 'model', retry: false });
+
+function outOf(res) {
+  const open = () => !res.destroyed && !res.writableEnded;
+  return {
+    json: (status, headers, body) => sendJson(res, status, headers, body),
+    begin: (headers) => { if (open()) res.writeHead(200, headers); },
+    event: (text) => { if (open()) res.write(text); },
+    end: () => { if (open()) res.end(); },
+  };
+}

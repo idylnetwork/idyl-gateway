@@ -11,6 +11,9 @@ COPY packages/idyl-protocol/src /app/packages/idyl-protocol/src
 # src imports ../vendor (ML-KEM-768, ML-DSA-65; found missing by spike S2)
 COPY packages/idyl-protocol/vendor /app/packages/idyl-protocol/vendor
 COPY packages/idyl-protocol/package.json /app/packages/idyl-protocol/package.json
+# The OpenAI-compatible API's translation (services/gateway-tee/src/plain-api.js).
+COPY packages/idyl-openai/src /app/packages/idyl-openai/src
+COPY packages/idyl-openai/package.json /app/packages/idyl-openai/package.json
 COPY deploy/gateway-tee/config/gateway.json /app/config/gateway.json
 # The ledger and provider modules at the paths main.js imports.
 COPY services/ledger/src /app/services/ledger/src

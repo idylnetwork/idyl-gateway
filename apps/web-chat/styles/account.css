@@ -24,7 +24,7 @@
 .ac-card h2 { width: 100%; font: 550 16px/1.4 var(--font-ui); letter-spacing: -.015em; margin: 0; }
 .ac-card .muted { font-size: 13px; }
 .ac-overview { display: grid; grid-template-columns: 1.18fr 1fr; gap: 18px; }
-.ac-balance, [data-section=keys] .ac-card {
+.ac-balance {
   isolation: isolate; position: relative; overflow: hidden;
   background: radial-gradient(ellipse at 78% 50%, #fabb5f0e, transparent 66%), var(--ink-900);
 }
@@ -54,10 +54,20 @@
 [data-section=settings] .wc-keep { font-size: 14px; margin: 0; }
 [data-section=settings] .wc-link { color: #ffac96; }
 [data-section=settings] .ac-card:first-child .muted { border-left: 2px solid var(--gold); padding-left: 12px; color: var(--gold-2); }
-[data-section=keys] .ac-card { padding: clamp(22px, 5cqw, 64px); gap: 18px; }
-[data-section=keys] .ac-card h2 { font: italic 40px/1.1 var(--font-display); color: var(--gold-2); }
-[data-section=keys] .ac-card .muted { max-width: min(38ch, 52%); font-size: 15px; color: var(--bone-2); }
-[data-section=keys] .ac-horizon { width: 58%; }
+.ac-form { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 18px; width: 100%; align-items: start; }
+.ac-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.ac-field label { font-size: 13px; color: var(--bone-2); }
+.ac-field input { min-width: 0; height: 40px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--ink-850); color: var(--bone); font: inherit; }
+.ac-form > .ac-actions, .ac-form > [role=alert] { grid-column: 1 / -1; }
+.ac-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.ac-table td .ac-actions { justify-content: flex-end; }
+[data-section=keys] .ac-card > div:empty, .ac-form > :empty { display: none; }
+.ac-newkey { width: 100%; padding: 14px; border: 1px solid var(--gold); border-radius: 12px; }
+.ac-code { display: flex; width: 100%; align-items: flex-start; gap: 10px; }
+.ac-code pre { flex: 1; min-width: 0; margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--ink-800); font: 12.5px/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.ac-revoked { width: 100%; }
+.ac-revoked summary { cursor: pointer; color: var(--mute); font-size: 13px; }
+@container (max-width: 560px) { .ac-form { grid-template-columns: 1fr; } .ac-code { flex-direction: column; } .ac-code pre { width: 100%; box-sizing: border-box; } }
 .ac-chart { flex-direction: row; align-items: center; justify-content: space-between; }
 .ac-chart .ac-big { margin: 14px 0 5px; font-size: clamp(22px, 3.5cqw, 36px); }
 .ac-chart figure { width: 56%; }
@@ -91,6 +101,8 @@
 .ac-table td:last-child { border-radius: 0 10px 10px 0; }
 .ac-ok, .ac-warn { font-size: 12.5px; color: var(--meadow); }
 .ac-warn { color: var(--gold-2); }
+.ac-off { font-size: 12.5px; color: var(--mute); }
+.ac-table tr:has(.ac-off) .ac-model > span:first-child { color: var(--mute); }
 .ac-ok::before, .ac-warn::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 7px; vertical-align: 2px; background: currentColor; border-radius: 50%; }
 @container (min-width: 861px) {
   .ac-results .ac-table { table-layout: fixed; }

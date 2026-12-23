@@ -44,6 +44,8 @@ import { createHandler, createTlsServer, createMetricsServer, createAdminHandler
 import { selfSignedCert, certNames } from './x509.js';
 import { createAcmeClient, createCertManager, loadOrCreateKey, writeDurable } from './acme.js';
 import { mainName, extraNames, webName, createExtraCerts } from './extra-names.js';
+import { plainApiOf, createPlainApi } from './plain-api.js';
+import { termsVersionOf } from './terms.js';
 
 const STARTED_AT = Date.now(); // health: alert counters restart from 0 with the process
 
@@ -140,6 +142,18 @@ async function boot() {
     also = extraNames(config.tls);
   } catch {
     throw new BootRefused('tls.domain or tls.also in the measured config is not a DNS name'); // printed: fixed text (rehearsal)
+  }
+  let plain; // the OpenAI-compatible API: null = off
+  try {
+    plain = plainApiOf(config);
+  } catch {
+    throw new BootRefused('plain_api in the measured config is not valid');
+  }
+  let termsVersion; // the Terms in force: null = none
+  try {
+    termsVersion = termsVersionOf(config);
+  } catch {
+    throw new BootRefused('terms_version in the measured config is not valid');
   }
   if (typeof config.tls?.acme_directory !== 'string' || !config.tls.acme_directory.startsWith('https://')) throw new BootRefused('no ACME directory in the measured config');
   const certPath = join(DATA_DIR, 'tls', 'cert.pem');
@@ -304,7 +318,7 @@ async function boot() {
       log('alert', { alert: what });
     },
   });
-  const gateway = createGateway({ topup, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds });
+  const gateway = createGateway({ topup, termsVersion, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
   // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
   const probeTimer = setInterval(() => {
     try {
@@ -358,6 +372,7 @@ async function boot() {
     admin: adminListen ? null : admin, // K8: on its own port when configured; the public port then answers 404
     codeSha256, // GET /v1/attestation?code=1 (report_data v2)
     web,
+    plainApi: plain && { name: plain.name, hybridOnly: plain.hybridOnly, handle: createPlainApi({ gateway }) },
     acmeAccount: () => acmeAccount, // GET /v1/acme-account: for the CAA accounturi record (web chat design)
   });
   // Measured config: true when the app-compose port policy sends PROXY v2 on the gateway port (spike S1).
@@ -377,6 +392,7 @@ async function boot() {
     // only names of the measured config ever have a challenge (the map is filled by the two kinds of manager below)
     acme: { challenge: (sni) => challenges.get(sni) ?? null },
     namedCerts: extra.certs,
+    namedGroups: plain ? new Map([[plain.name, plain.groups]]) : null,
   });
   server.listen(PORT, () => log('listening', { port: PORT }));
   topup?.start();

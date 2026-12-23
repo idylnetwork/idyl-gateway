@@ -7,10 +7,13 @@
 //   POST /v1/admin → operator actions on the ledger (admin.js), bearer token from a CVM secret; 404 when none is set
 //   GET /v1/acme-account → { account_url, directory }: the in-enclave ACME account (for a CAA accounturi record), once known
 //   GET|HEAD /, /apps/web-chat/…, /packages/…, /v1/web-manifest → the web chat's files from the image (web.js), when on
+//   POST /signin/google → Google's answer for the web chat, passed to the tab that asked for it (google-return.js)
+//   GET /v1/models, POST /v1/chat/completions → the OpenAI-compatible API (plain-api.js), on its own name only, when on
 //   GET  /metrics → section 10 counters, served only on the internal listener (createMetricsServer), never here
 // Everything else is an op inside the envelope. No URL, header, address or body is ever logged (G5).
 //
-// R-G4: TLS ends here, inside the enclave, and offers only hybrid post-quantum groups.
+// R-G4: TLS ends here, inside the enclave, and offers only hybrid post-quantum groups, except on the name the measured
+// config gives the OpenAI-compatible API, when it lists another group there.
 
 import https from 'node:https';
 import http from 'node:http';
@@ -20,7 +23,9 @@ import { Duplex } from 'node:stream';
 import { MAX_ENVELOPE_BYTES } from './constants.js';
 import { TLS_GROUPS, TLS_MIN_VERSION, attestation } from './tee.js';
 import { P, ERR, plainError } from './protocol.js';
+import { keyExchangeOf } from './key-exchange.js';
 import { ADMIN_PATH } from './admin.js';
+import { GOOGLE_RETURN_PATH, googleReturn } from './google-return.js';
 import { versionParam } from './accepted-archive.js';
 
 const NONCE_RE = /^[0-9a-f]{64}$/; // hex32 (idyl-protocol: AttestationResponse.nonce)
@@ -95,6 +100,9 @@ function responseSink(res) {
   return sink;
 }
 
+/** GET: which models can be used now ({ v, at, models: [{ id, model, tier, available, reason? }] }). */
+export const STATUS_PATH = '/v1/status';
+
 /**
  * @param {object} o
  * @param {object} o.gateway       createGateway() result
@@ -108,11 +116,13 @@ function responseSink(res) {
  *   routes and before the 404; none → those paths answer 404 as before
  * @param {() => object|null} [o.acmeAccount] { account_url, directory } of the ACME account whose key the enclave made
  *   (public values: what a CAA `accounturi` names, RFC 8657); null until known → 404
+ * @param {{ name, hybridOnly, handle }} [o.plainApi] the OpenAI-compatible API (plain-api.js), answered only on connections
+ *   to its name; a name that accepts more than hybrid TLS serves nothing else but the public GET documents
  * @param {string} [o.codeSha256]  the running code's hash (code-hash.js, main.js at boot; always set there): GET
  *   /v1/attestation?code=1. Without it code=1 is ignored and the answer is v1, which is what G0 expects from a compose
  *   without a code label; a labelled compose then fails G0 (g0_code) and the release check (code_sha256 missing).
  */
-export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acceptedList, acceptedVersion = () => null, admin = null, codeSha256: given = null, web = null, acmeAccount = () => null }) {
+export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acceptedList, acceptedVersion = () => null, admin = null, codeSha256: given = null, web = null, acmeAccount = () => null, plainApi = null }) {
   // A simulated quoter (tests, dev) without a given hash: the code hash its compose names. Never for a real quoter:
   // production (main.js) always passes the hash of its own /app.
   const codeSha256 = given ?? (quoter?.simulated === true ? quoter.simulatedCodeSha256 ?? null : null);
@@ -120,9 +130,30 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
     const d = get?.();
     return d ? json(res, 200, d) : json(res, 503, { code: ERR.INTERNAL });
   };
+  // For the site's model list: readable from any page (no cookies, no credentials are ever read), kept by caches for a moment
+  async function publicStatus(req, res) {
+    let body = null;
+    try {
+      body = await gateway.publicStatus();
+    } catch { /* 503 below: the page then shows its own list */ }
+    const b = Buffer.from(JSON.stringify(body ?? { code: ERR.INTERNAL }));
+    res.writeHead(body ? 200 : 503, { 'content-type': 'application/json', 'content-length': b.length, 'cache-control': body ? 'public, max-age=15' : 'no-store', 'access-control-allow-origin': '*', 'x-content-type-options': 'nosniff' });
+    res.end(req.method === 'HEAD' ? undefined : b);
+  }
   return async function handle(req, res) {
     try {
       const url = new URL(req.url, 'https://gateway.invalid');
+      // By the name the TLS connection was made to, never by the Host header: a connection to another name cannot ask for
+      // this API, and one to this name cannot reach the rest.
+      const onPlain = plainApi !== null && req.socket?.idylName === plainApi.name;
+      if (onPlain) {
+        // which key exchange this connection used, so that a customer can see whether it was post-quantum
+        const kx = (req.socket.idylKeyExchange ??= keyExchangeOf(req.socket));
+        if (kx) res.setHeader('x-idyl-key-exchange', kx);
+      }
+      if (onPlain && (await plainApi.handle(req, res, url))) return;
+      const publicOnly = onPlain && !plainApi.hybridOnly;
+      if (publicOnly && req.method !== 'GET') return json(res, 404, { code: 'not_found' });
       if (req.method === 'GET' && url.pathname === P.HTTP.ATTESTATION) {
         const nonce = url.searchParams.get('nonce');
         if (nonce !== null && !NONCE_RE.test(nonce)) return json(res, 400, { code: ERR.BAD_REQUEST });
@@ -140,10 +171,12 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
         const old = acceptedVersion(v);
         return old ? json(res, 200, old) : json(res, 404, { code: 'not_found' });
       }
+      if (url.pathname === STATUS_PATH && (req.method === 'GET' || req.method === 'HEAD') && gateway.publicStatus) return await publicStatus(req, res);
       if (req.method === 'GET' && url.pathname === '/v1/acme-account') {
         const a = acmeAccount();
         return a ? json(res, 200, { account_url: a.account_url, directory: a.directory }) : json(res, 404, { code: 'not_found' });
       }
+      if (publicOnly) return json(res, 404, { code: 'not_found' });
       if (req.method === 'POST' && url.pathname === P.HTTP.SEALED) {
         const body = await readBody(req, MAX_ENVELOPE_BYTES);
         if (!body) {
@@ -159,6 +192,7 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
         const r = await admin.handle(req, body);
         return json(res, r.status, r.body);
       }
+      if (web && !onPlain && url.pathname === GOOGLE_RETURN_PATH) return await googleReturn(req, res, readBody);
       if (web?.(req, res, url)) return;
       return json(res, 404, { code: 'not_found' });
     } catch {
@@ -189,6 +223,7 @@ export function createMetricsServer(gateway) {
  *                  name with a pending TLS-ALPN-01 challenge gets the challenge certificate and is closed after the
  *                  handshake (RFC 8737; acme.js). Same hybrid-only groups: the validator must speak them.
  *   namedCerts     Map of SNI name → certificate PEM over the same key (only with acme, which reads the ClientHello)
+ *   namedGroups    Map of SNI name → its TLS groups when they differ from the hybrid-only ones (plain-api.js)
  * The returned server has updateCert(certPem): new connections use the new certificate (ACME renewal; same key).
  */
 /**
@@ -223,7 +258,7 @@ export function createAdminTlsServer({ key, cert, handler }) {
   return s;
 }
 
-export function createTlsServer({ key, cert, handler, proxyProtocol = false, acme = null, namedCerts = null, handshakeTimeoutMs, headerTimeoutMs, maxConnections, headersTimeoutMs } = {}) {
+export function createTlsServer({ key, cert, handler, proxyProtocol = false, acme = null, namedCerts = null, namedGroups = null, handshakeTimeoutMs, headerTimeoutMs, maxConnections, headersTimeoutMs } = {}) {
   if (!proxyProtocol && !acme) {
     const s = https.createServer({ key, cert, minVersion: TLS_MIN_VERSION, ecdhCurve: TLS_GROUPS }, handler);
     s.updateCert = (c) => s.setSecureContext({ key, cert: c, minVersion: TLS_MIN_VERSION, ecdhCurve: TLS_GROUPS });
@@ -236,6 +271,7 @@ export function createTlsServer({ key, cert, handler, proxyProtocol = false, acm
     proxyProtocol,
     acme,
     namedCerts,
+    namedGroups,
     handshakeTimeoutMs: handshakeTimeoutMs ?? TLS_HANDSHAKE_TIMEOUT_MS,
     headerTimeoutMs: headerTimeoutMs ?? PROXY_HEADER_TIMEOUT_MS,
     maxConnections: maxConnections ?? MAX_CONNECTIONS,
@@ -360,11 +396,12 @@ function clientHelloSni(buf) {
  * header (when proxyProtocol) and peeks at the ClientHello (when acme), then hands a TLS socket that carries
  * `idylPeer` to the HTTP server, or answers a TLS-ALPN-01 challenge. Returns a net.Server (listen/close as usual).
  */
-function createFrontedTlsServer({ key, cert, handler, proxyProtocol, acme, namedCerts, handshakeTimeoutMs, headerTimeoutMs, maxConnections, headersTimeoutMs }) {
-  const ctx = (c) => tls.createSecureContext({ key, cert: c, minVersion: TLS_MIN_VERSION, ecdhCurve: TLS_GROUPS });
+function createFrontedTlsServer({ key, cert, handler, proxyProtocol, acme, namedCerts, namedGroups, handshakeTimeoutMs, headerTimeoutMs, maxConnections, headersTimeoutMs }) {
+  // namedGroups: only the OpenAI-compatible API's name can have more than the hybrid groups (plain-api.js plainApiOf)
+  const ctx = (c, name = null) => tls.createSecureContext({ key, cert: c, minVersion: TLS_MIN_VERSION, ecdhCurve: (name !== null && namedGroups?.get(name)) || TLS_GROUPS });
   let secureContext = ctx(cert);
   // extra names (extra-names.js): SNI → context over the same key and the same hybrid-only settings; others: `cert`
-  const named = new Map([...(namedCerts ?? [])].map(([n, c]) => [n, ctx(c)]));
+  const named = new Map([...(namedCerts ?? [])].map(([n, c]) => [n, ctx(c, n)]));
   const challengeContexts = new WeakMap(); // challenge object → its TLS context
   const httpServer = http.createServer({ headersTimeout: headersTimeoutMs, requestTimeout: Math.max(300_000, headersTimeoutMs), connectionsCheckingInterval: Math.min(30_000, Math.max(100, headersTimeoutMs / 2)) }, handler);
   // Node checks headersTimeout/requestTimeout only for a server that emitted 'listening'; this one never listens
@@ -445,6 +482,7 @@ function createFrontedTlsServer({ key, cert, handler, proxyProtocol, acme, named
     }
     const socket = new tls.TLSSocket(stream, { isServer: true, secureContext: context, requestCert: false, ALPNProtocols: challenge ? ['acme-tls/1'] : undefined });
     if (peer !== undefined) socket.idylPeer = peer;
+    socket.idylName = named.has(sni) ? sni : null; // which certificate and groups this connection got
     socket.on('error', () => socket.destroy());
     // A hand-built TLSSocket has no handshake timeout (https.Server's 120 s does not apply): bound it here (review).
     const hs = setTimeout(() => socket.destroy(), handshakeTimeoutMs);
@@ -467,7 +505,7 @@ function createFrontedTlsServer({ key, cert, handler, proxyProtocol, acme, named
     secureContext = ctx(c);
   };
   server.updateNamedCert = (name, c) => {
-    named.set(name, ctx(c));
+    named.set(name, ctx(c, name));
   };
   // close(): stop the HTTP side first (idle keep-alive sockets closed now, timeout-check interval cleared), then
   // stop accepting; plain https.Server.close() behaves the same.

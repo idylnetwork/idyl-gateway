@@ -35,7 +35,7 @@
 // (route, enclave key), ≤ 1 h; a failure forces a full check; an answer signed outside the entries → invalid + drop),
 // R-P3 (AcceptedList at runtime; quarantine per machine; route quarantined only when no accepted machine is left),
 // R-P4 (key pool), R-K1 (proof values and route review), I2 (forward only to a key with a valid entry).
-import { GRADE, TOOLS_MODES, TOOLS_DEFAULT, EFFORT_FORWARDED, EFFORTS, TOOL_COVERAGE, PROVIDERS, routeIdOf, CACHE_AGE_MS, CACHE_MAX_AGE_MS, DOWN_RETRY_MS, QUARANTINE_RETRY_MS, MISSING_REVIEW, PROOF, MEASUREMENT_KINDS } from './constants.js';
+import { GRADE, TOOLS_MODES, TOOLS_DEFAULT, EFFORT_FORWARDED, EFFORTS, TOOL_COVERAGE, REFUSED_PARAMS, PROVIDERS, routeIdOf, CACHE_AGE_MS, CACHE_MAX_AGE_MS, DOWN_RETRY_MS, CONFIRM_MS, UNREACHED, QUARANTINE_RETRY_MS, MISSING_REVIEW, PROOF, MEASUREMENT_KINDS } from './constants.js';
 import { ProviderError, CheckFailed } from './errors.js';
 import { createAcceptedList } from './accepted-list.js';
 import { MEASURED_ROUTE_PARAMS } from './route-params.js';
@@ -47,6 +47,7 @@ import { createSlowRoutes, PROBE_SOURCE, SLOW_COOLDOWN_MS } from './slow-routes.
 import { createOwnFailures } from './own-failures.js';
 import { createKeyLimits } from './rate-limits.js';
 import { createCacheSalts } from './cache-salt.js';
+import { createBalances } from './balance.js';
 import { createHash } from 'node:crypto';
 
 const NOTHING_BILLED = Object.freeze({ input_tokens: 0, output_tokens: 0 });
@@ -131,7 +132,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
 
   // ---- per-route state ----
   const state = new Map(); // id → { status: 'up'|'down'|'quarantined'|'review', until, missing: [] }
-  for (const id of routes.keys()) state.set(id, { status: 'up', until: 0, missing: [] });
+  for (const id of routes.keys()) state.set(id, { status: 'up', until: 0, missing: [], check: null });
   const cache = new Map(); // route id → Map(enclave_key → entry)
   const quarantine = new Map(); // `${provider}|${machine}` → { route, measurement, since }
   const inflight = new Map(); // route id → Promise (single-flight full check)
@@ -300,6 +301,31 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     probeKeys.set(p, { id: keyIdOf(k), key: k });
   }
 
+  // Our own balance at each provider (balance.js)
+  let probeTurn = 0;
+  const balances = createBalances({ now, onAlert: alert, probed: (p) => probeKeys.has(p) });
+
+  // ---- what customers are shown (greyed models), apart from what a request may use ----
+  // A request is refused whenever a check failed. A model is shown as unavailable only once that is confirmed: by a second
+  // failed check, or CONFIRM_MS after the first without one that passed (the route takes no request for DOWN_RETRY_MS, then
+  // the gateway's route tick checks it again). It is shown again only after a check passed. Values outside the
+  // AcceptedList and a route in review need no second look.
+  function noteCheck(id, passed, term = null, sure = false) {
+    const s = state.get(id);
+    if (passed) return void (s.check = null);
+    s.check = { fails: (s.check?.fails ?? 0) + 1, since: s.check?.since ?? now(), why: UNREACHED.has(term) ? 'temporary' : 'verification', sure: sure || s.check?.sure === true };
+  }
+  /** Why the route is shown as out: 'verification' (its privacy could not be verified) | 'temporary' (anything else) | null. */
+  function shownOut(id) {
+    const s = state.get(id);
+    const r = routes.get(id);
+    if (!s || !r) return 'temporary';
+    if (s.status === 'review') return 'verification';
+    if (!modules[r.provider] || keyPools.get(r.provider).size === 0 || (balances.state(r.provider) && !balances.customersTurn(r.provider)) || slow.mode(id) === 'down') return 'temporary';
+    const c = s.check;
+    return c && (c.sure || c.fails > 1 || now() - c.since >= CONFIRM_MS) ? c.why : null;
+  }
+
   function statusOf(id) {
     const s = state.get(id);
     const r = routes.get(id);
@@ -309,6 +335,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     if ((s.status === 'down' || s.status === 'quarantined') && now() >= s.until) Object.assign(s, { status: 'up', until: 0 });
     // E5: a slow route is down while it cools down and while its one probe runs (slow-routes.js)
     if (s.status === 'up' && slow.status(id) === 'down') return 'down';
+    if (s.status === 'up' && balances.state(r.provider) === 'out') return 'down';
     return s.status;
   }
 
@@ -322,6 +349,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     if (keyPools.get(r.provider).size === 0) return 'no_key';
     if (s.status === 'down' || s.status === 'quarantined') return s.status;
     if (slow.status(id) === 'down') return 'slow';
+    if (balances.state(r.provider) === 'out') return 'no_balance';
     return 'down';
   }
 
@@ -409,6 +437,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     const listVersion = list.version();
     if (listVersion == null || policyVersion == null) {
       checkFailed(route.id, 'measurement', 'no_accepted_list');
+      noteCheck(route.id, false, 'measurement');
       return [];
     }
     let result;
@@ -419,6 +448,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       const reason = e instanceof CheckFailed ? e.reason : e?.code || 'error';
       checkFailed(route.id, term, reason);
       dropRoute(route.id, 'check_failed'); // a failure is never answered from an older result (R-P2)
+      noteCheck(route.id, false, term);
       markDown(state.get(route.id), 'down', now() + DOWN_RETRY_MS, route.id, 'check_failed');
       return [];
     }
@@ -521,7 +551,9 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       if (failures.length === 0) recordFailure(route.id, 'check', 'no_machine_passed'); // no machine, or only keys shared with a failed one
       if (soft && failed > 0 && allService && quarantined === 0 && softKept(route, serviceKeys)) return [];
       dropRoute(route.id, 'no_machine_passed'); // a failure is never answered from an older result (R-P2)
-      if (quarantined > 0 && quarantined === (result?.machines?.length ?? 0)) {
+      const outside = quarantined > 0 && quarantined === (result?.machines?.length ?? 0);
+      noteCheck(route.id, false, failures.length > 0 ? lastFailure.get(route.id).term : 'check', outside);
+      if (outside) {
         markDown(s, 'quarantined', t + QUARANTINE_RETRY_MS, route.id, 'quarantined');
         alert('route_quarantined', { route: route.id });
       } else markDown(s, 'down', t + DOWN_RETRY_MS, route.id, 'no_machine_passed');
@@ -542,6 +574,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       return [];
     }
     cache.set(route.id, m);
+    noteCheck(route.id, true);
     lastDrop.delete(route.id);
     return [...m.values()];
   }
@@ -667,6 +700,12 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       // E5: a half-open route lets one request through as its probe; the others are refused before forwarding
       const claim = slow.claim(route.id, opts.probe === true ? PROBE_SOURCE : sourceOf(opts.account_id));
       if (!claim) throw Object.assign(new ProviderError('rejected', NOTHING_BILLED), { key_id: key.id });
+      // Our balance there ran out: one request at a time tries again (balance.js)
+      const pay = balances.claim(route.provider, key.id, { probe: opts.probe === true });
+      if (!pay.ok) {
+        slow.release(claim, { forwarded: false });
+        throw Object.assign(new ProviderError('unavailable', NOTHING_BILLED), { key_id: key.id });
+      }
       const rec = { claim, settled: false }; // the gateway reports a first-token timeout by this request's signal
       const verdict = () => {
         if (rec.settled) return;
@@ -697,6 +736,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         };
         try {
           for await (const ev of mod.chat(entry.handle, request, signal, { route, key: key.key, now, onResponse, cacheSalt: cacheSalt(route.provider, opts.probe === true ? PROBE_SOURCE : `a:${opts.account_id}`) })) {
+            balances.answered(pay); // it took the request
             if (ev?.type === 'final') {
               final = ev;
               continue;
@@ -709,6 +749,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         } catch (e) {
           // A 5xx or a cut stream counts against the route; not our own abort, a refusal, a failed binding, or an
           // unreachable provider (its forced re-check below marks the route down).
+          if (e?.balance) balances.refused(e.balance, route.provider, key.id, pay, claim.source);
           const failing = !signal?.aborted && e?.binding !== true && e?.unreachable !== true && (Number.isInteger(e?.http) ? e.http >= 500 : e?.code === 'error');
           if (failing) {
             rec.settled = true;
@@ -731,7 +772,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           // A key the provider no longer accepts (R-P4): see keyAuthFailed.
           if (e?.http === 401 && opts.probe !== true) keyAuthFailed(route.provider, key.id, opts.account_id);
           // R-P7: a 429 from a module that did not hand over its headers still starts the key's back-off
-          if (e?.http === 429 && !responded) keyLimits.observe(route.provider, key.id, { status: 429, headers: {} }, { route: route.id, sentAt: sent.at });
+          if (e?.http === 429 && !responded && !e.balance) keyLimits.observe(route.provider, key.id, { status: 429, headers: {} }, { route: route.id, sentAt: sent.at });
           const pe = e instanceof ProviderError ? e : new ProviderError('error'); // usage unknown: the body may have been sent
           pe.key_id = key.id;
           throw pe;
@@ -771,6 +812,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           provider_request_id: typeof final.provider_request_id === 'string' ? final.provider_request_id : null,
           key_id: key.id,
           ...(usesNativeTools(request) ? { tool_coverage: TOOL_COVERAGE[route.provider] } : {}),
+          ...(typeof final.finish_reason === 'string' ? { finish_reason: final.finish_reason } : {}), // as the provider gave it; the gateway passes only known words
           proof,
           hashes: final.hashes ?? {},
         };
@@ -781,6 +823,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           // a malformed signal: nothing to remove
         }
         if (!rec.settled) ((rec.settled = true), slow.release(claim, { forwarded: true }));
+        balances.release(pay);
       }
     })();
   }
@@ -952,12 +995,15 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         upstream_model: r.upstream_model,
         grade: r.grade,
         status: statusOf(r.id),
-        ...(slow.mode(r.id) === 'half_open' && statusOf(r.id) === 'up' ? { needs_probe: true } : {}), // E5: the next request is the route's one probe
+        ...((slow.mode(r.id) === 'half_open' || balances.state(r.provider) === 'retry') && statusOf(r.id) === 'up' ? { needs_probe: true } : {}), // E5, balance.js: the next request is the route's one probe
+        ...(shownOut(r.id) ? { shown_out: shownOut(r.id) } : statusOf(r.id) === 'down' ? { shown_up: true } : {}), // what customers see: out, and why; or not yet out
+        ...(statusOf(r.id) === 'up' && validEntries(r).length === 0 ? { check_due: true } : {}), // the next request would wait for a full check
         ...(slow.mode(r.id) === 'probing' ? { probing: true } : {}), // status is down only while that one request runs
         ...(slow.probeFailedAt(r.id) !== null ? { probe_failed_at: slow.probeFailedAt(r.id) } : {}),
         tools: r.tools,
         reasoning_effort: r.reasoning_effort, // the upstream model honours the request's reasoning_effort (constants.js)
         reasoning_efforts: r.reasoning_efforts, // the levels it takes; [] when none
+        ...(REFUSED_PARAMS[r.provider] ? { refused_params: REFUSED_PARAMS[r.provider] } : {}), // request fields it refuses
         ...(r.context_window !== undefined ? { context_window: r.context_window } : {}), // tokens, from the route config (provider's figure)
         ...(r.availability !== undefined ? { availability: r.availability } : {}),
         ...(r.cost !== undefined ? { cost: r.cost } : {}),
@@ -966,6 +1012,14 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     },
     verify: verifyRecorded,
     chat,
+    /** Whether the key of this account (none given: every key in use) has nothing left of a limit of its own (balance.js). */
+    keySpent(routeArg, accountId) {
+      const r = routes.get(routeArg?.id);
+      const pool = r && keyPools.get(r.provider);
+      if (!pool) return false;
+      const ids = typeof accountId === 'string' ? [pool.keyIdFor(accountId)] : pool.describe().key_ids.filter((k) => k.in_use && !k.banned && !k.gone).map((k) => k.id);
+      return ids.length > 0 && ids.every((id) => id && balances.keyState(r.provider, id) === 'out');
+    },
     async countInput(_route, request) {
       return countInputUpperBound(request);
     },
@@ -973,11 +1027,12 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
      * R-P7: whether new requests of this account should take another route now, because its key for this one backs off
      * after a 429, or it waits there for its own ones (rate-limits.js; nobody else is moved). No account (the open catalog): whether any key in use does, so nobody pays more than it shows.
      */
-    rateLimited(routeArg, accountId) {
+    rateLimited(routeArg, accountId, { every = false } = {}) {
       const r = routes.get(routeArg?.id);
       const pool = r && keyPools.get(r.provider);
       if (!pool) return false;
       const ids = typeof accountId === 'string' ? [pool.keyIdFor(accountId)] : pool.describe().key_ids.filter((k) => k.in_use && !k.banned && !k.gone).map((k) => k.id);
+      if (every) return ids.length > 0 && ids.every((id) => keyLimits.blockedUntil(r.provider, id, r.id) > 0); // the public status: is anybody served?
       return ids.some((id) => id && (keyLimits.blockedUntil(r.provider, id, r.id) > 0 || (typeof accountId === 'string' && keyLimits.ownWaitUntil(r.provider, id, r.id, accountId) > 0)));
     },
     /** Whether this account's own requests keep failing on this route (own-failures.js): it takes another one, if one passes. */
@@ -1078,7 +1133,16 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     },
     /** E5 for the gateway's probes (chat with { probe: true }): routes to test now → [{ id, mode: 'closed'|'half_open' }]. */
     // a provider without a probe key is never probed (a probe could not run; it must never count against the route)
-    probeCandidates: () => slow.probeCandidates().filter((c) => routes.has(c.id) && statusOf(c.id) === 'up' && probeKeys.has(routes.get(c.id).provider)),
+    probeCandidates() {
+      const due = slow.probeCandidates().filter((c) => routes.has(c.id) && statusOf(c.id) === 'up' && probeKeys.has(routes.get(c.id).provider) && !balances.state(routes.get(c.id).provider));
+      // an empty balance: one route of the provider per try, the next one each time (one whose own check fails cannot tell)
+      for (const p of probeKeys.keys()) {
+        if (!balances.probeDue(p)) continue;
+        const mine = [...routes.values()].filter((r) => r.provider === p && statusOf(r.id) === 'up' && slow.mode(r.id) === null);
+        if (mine.length > 0) due.push({ id: mine[probeTurn++ % mine.length].id, mode: 'balance' });
+      }
+      return due;
+    },
     describe() {
       return {
         accepted_list_version: list.version(),
@@ -1089,6 +1153,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         quarantined_machines: quarantine.size,
         admitted_by_rule: [...ruleAdmitted.values()].map((x) => ({ ...x })), // R-P3: accepted by a release rule, not listed
         slow_routes: slow.describe(),
+        no_balance: balances.describe(),
         // R-P7: what each provider last said about each key (B sets its per-account limits below these), and back-offs
         key_pools: PROVIDERS.map((p) => {
           const d = keyPools.get(p).describe();

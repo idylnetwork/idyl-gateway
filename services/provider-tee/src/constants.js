@@ -49,6 +49,12 @@ export const EFFORT_FORWARDED = Object.freeze({ tinfoil: true, near: true, phala
 export const TOOL_COVERAGE = Object.freeze({ near: 'e2e', tinfoil: 'channel', phala: 'relay_e2ee_args_channel_defs' });
 
 /**
+ * OpenAI request fields a provider's module refuses because its encryption does not cover them (phala.js
+ * normalizeRequest). Published per route as `refused_params`, so the gateway neither offers them nor sends them there.
+ */
+export const REFUSED_PARAMS = Object.freeze({ phala: Object.freeze(['stop', 'response_format']) });
+
+/**
  * R-P2 / G4: a provider check is reused at most 1 hour per (route, enclave key). Per-provider ages below that bound
  * follow product R15 (review I1: 10 / 10 / 60 min). Never above CACHE_MAX_AGE_MS.
  */
@@ -60,6 +66,10 @@ export const CACHE_AGE_MS = Object.freeze({ tinfoil: 10 * MIN, near: 60 * MIN, p
  * offered again after this pause, so the next request triggers a fresh full check (fail closed until it passes).
  */
 export const DOWN_RETRY_MS = 30_000;
+/** A model is shown as unavailable at the latest this long after its first failed check, unless one passed since (api.js shownOut). */
+export const CONFIRM_MS = 50_000;
+/** Check terms that failed before there was anything to verify: the provider was not reached, or we could not run the check. */
+export const UNREACHED = new Set(['fetch', 'internal', 'check']);
 // E5 (slow provider): the rule and its constants live in slow-routes.js.
 export { SLOW_TIMEOUTS, SLOW_WINDOW_MS, SLOW_COOLDOWN_MS, SLOW_COOLDOWN_MAX_MS, SLOW_MIN_SOURCES } from './slow-routes.js';
 /** A quarantined route (no accepted machine left, R-P3) is checked again after this pause, or at once on a new

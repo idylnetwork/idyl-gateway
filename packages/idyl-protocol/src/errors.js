@@ -58,6 +58,14 @@ export const ERROR_CODES = Object.freeze({
   topup_address_limit: { where: 'gateway', retry: 'later', rule: 'R-B8 (crypto top-ups)' },
   // v0.13: the offering now costs more than the request's max_price; before admission, content-free.
   price_changed: { where: 'gateway', retry: 'ask', rule: 'R-C1 (read the catalog again)' },
+  // v0.14: API keys, content-free.
+  unknown_key: { where: 'gateway', retry: 'no', rule: 'R-U3 (no such API key for this account; a foreign key is unknown)' },
+  key_limit: { where: 'gateway', retry: 'no', rule: 'R-U3 (the account holds the most API keys it may; revoke one)' },
+  key_limit_reached: { where: 'gateway', retry: 'ask', rule: 'the API key\'s own monthly spending limit (after admission, charge 0)' },
+  // v0.15: the Terms. terms_not_current: accepted was another version than the one in force, or none is; terms_required:
+  // no deposit address before the account accepted the version in force for top-ups.
+  terms_not_current: { where: 'gateway', retry: 'ask', rule: 'read `account` again for the version in force' },
+  terms_required: { where: 'gateway', retry: 'ask', rule: 'terms.accept with where top_up, then ask again' },
   internal: { where: 'gateway', retry: 'new_id', rule: 'protocol' },
   // Client-side stream checks.
   cut: { where: 'client', retry: 'new_id', rule: 'R-G8' },
@@ -78,6 +86,11 @@ export const ERROR_CODES_SINCE = Object.freeze({
   topup_unavailable: { since: 12, fallback: 'internal' },
   topup_address_limit: { since: 12, fallback: 'internal' },
   price_changed: { since: 13, fallback: 'bad_request' },
+  unknown_key: { since: 14, fallback: 'bad_request' },
+  key_limit: { since: 14, fallback: 'bad_request' },
+  key_limit_reached: { since: 14, fallback: 'no_funds' }, // a post-admission code an older client knows
+  terms_not_current: { since: 15, fallback: 'bad_request' },
+  terms_required: { since: 15, fallback: 'topup_unavailable' }, // only topup.address answers it, which v0.12 brought
 });
 /** The code a client of protocol minor version `proto` is sent for `code` (itself, or the fallback it knows). */
 export const errorCodeFor = (code, proto) => {
