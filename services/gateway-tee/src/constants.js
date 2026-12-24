@@ -20,6 +20,8 @@ export const ABORT_READ_MAX_MS = 30_000;
  * 10 min total of R-B3 also runs from admission, so these calls count toward it.
  */
 export const PROVIDER_CALL_MAX_MS = 60_000;
+/** A request waits at most this long for a route between two attested sessions (provider-tee verify waitMs), then it is refused, free. */
+export const RENEWAL_WAIT_MS = 30_000;
 
 /**
  * Section 4 Draining: in-flight requests finish within the 10 min limit (pilot pause up to 10 min, policy).

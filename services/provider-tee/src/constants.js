@@ -66,6 +66,19 @@ export const CACHE_AGE_MS = Object.freeze({ tinfoil: 10 * MIN, near: 60 * MIN, p
  * offered again after this pause, so the next request triggers a fresh full check (fail closed until it passes).
  */
 export const DOWN_RETRY_MS = 30_000;
+/**
+ * A provider whose attested session ends at a fixed time and is followed by a new one only then (Phala: one hour, and the next
+ * is made when somebody asks after the end). Nothing is sent without a valid check; these only say when to look again.
+ * A session checked for the last time with RENEW_CHECK_MS or less to go is not checked again before its end (its result may be
+ * 10 min old, CACHE_AGE_MS), and that last check runs while more than RENEW_CHECK_MIN_MS are left, as a check needs 120 s.
+ */
+export const RENEW_CHECK_MS = 5 * MIN;
+export const RENEW_CHECK_MIN_MS = 150_000;
+export const RENEW_CHECK_EVERY_MS = 60_000; // a last check that left everything as it was is not repeated sooner
+export const RENEW_BEFORE_MS = 120_000; // from here on a check finds no session with enough time left (SESSION_MIN_LEFT_S)
+export const RENEW_AFTER_MS = 60_000; // no new session this long after the end of the old one: a failed check like any other
+export const RENEW_SLACK_MS = 1_000; // the first look after the end
+export const RENEW_LOOK_MS = 3_000; // between two looks, however many requests wait
 /** A model is shown as unavailable at the latest this long after its first failed check, unless one passed since (api.js shownOut). */
 export const CONFIRM_MS = 50_000;
 /** Check terms that failed before there was anything to verify: the provider was not reached, or we could not run the check. */

@@ -22,6 +22,22 @@
 .tu-tile[aria-pressed=true] .tu-mark { color: var(--bone); }
 .tu-second .muted { margin-top: 2px; }
 
+/* how much */
+.tu-tiles.is-sums { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.is-sums .tu-tile { justify-content: center; padding: 8px 4px; font-size: 16px; font-variant-numeric: tabular-nums; text-align: center; }
+.tu-rest { display: flex; flex-direction: column; gap: 20px; }
+.tu-rest > :empty { display: none; }
+.tu-ownsum { display: grid; gap: 6px; margin-top: 14px; }
+.tu-ownsum[hidden] { display: none; }
+.tu-ownsum label { color: var(--bone-2); font-size: 13px; }
+.tu-ownrow { display: flex; gap: 10px; }
+.tu-ownrow .btn-ghost { height: 44px; }
+.tu-dollar { position: relative; flex: 0 1 220px; min-width: 0; }
+.tu-dollar::before { content: '$'; position: absolute; left: 14px; top: 0; line-height: 44px; color: var(--mute); font-size: 16px; }
+.tu-dollar input { width: 100%; height: 44px; padding: 0 12px 0 28px; color: var(--bone); border: 1px solid var(--line-strong); border-radius: 10px; background: var(--ink-950); font: inherit; font-size: 16px; }
+.tu-dollar input[aria-invalid] { border-color: #ffac96; }
+.tu-less { margin-top: 12px; }
+
 /* where to send */
 .tu-bar-top { display: flex; align-items: center; gap: 12px; }
 .tu-bar-top .tu-mark { width: 30px; height: 30px; }
@@ -37,6 +53,14 @@
 .tu-qr path { fill: #000; }
 .tu-own { display: flex; flex-direction: column; align-items: start; gap: 12px; min-width: 0; }
 .tu-own:only-child { grid-column: 1 / -1; }
+.tu-sum { display: grid; gap: 4px; width: 100%; padding-bottom: 16px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
+.tu-sumrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.tu-sumrow .tu-value { margin-right: 12px; font-size: 20px; line-height: 1.4; user-select: auto; }
+.tu-sumrow .tu-value b { user-select: all; }
+.tu-sumrow .btn-ghost[hidden] { display: none; }
+.tu-under { font-size: 12.5px; }
+.tu-fits { display: grid; gap: 10px; justify-items: start; margin-top: 8px; font-size: 13.5px; }
+.tu-fits:empty { display: none; }
 .tu-value { min-height: 1.6em; font-size: 16px; line-height: 1.6; color: var(--bone-2); user-select: all; overflow-wrap: anywhere; }
 .tu-value b { white-space: nowrap; font-weight: 600; color: var(--bone); }
 .tu-own .btn-gold, .tu-ghost { min-width: 176px; height: 44px; }
@@ -73,7 +97,6 @@
 .tu-cells dt { color: var(--mute); font-size: 12.5px; }
 .tu-cells dd { margin: 2px 0 0; font-weight: 500; }
 .tu-cells small { display: block; color: var(--mute); font-size: 12.5px; font-weight: 400; line-height: 1.45; }
-.tu-times { display: grid; }
 .tu-all > summary, .tu-folded > summary { width: fit-content; cursor: pointer; }
 .tu-all > summary { color: var(--bone-2); font-size: 13px; }
 .tu-all > :nth-child(2) { margin-top: 10px; }
@@ -91,6 +114,7 @@ div.tu-note { display: grid; gap: 10px; justify-items: start; }
 .tu-pay { display: flex; flex-direction: column; align-items: start; gap: 14px; padding-top: 18px; border-top: 1px solid var(--line); }
 .tu-pay dd .tu-code { display: block; }
 .tu-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 12px; align-items: end; width: 100%; }
+.tu-fields.is-known { grid-template-columns: minmax(0, 320px) auto; justify-content: start; }
 .tu-fields label { display: grid; gap: 6px; color: var(--bone-2); font-size: 13px; }
 .tu-fields :is(input, select) { height: 44px; min-width: 0; width: 100%; padding: 0 12px; color: var(--bone); border: 1px solid var(--line-strong); border-radius: 10px; background: var(--ink-950); font: inherit; font-size: 16px; }
 .tu-fields [aria-invalid] { border-color: #ffac96; }
@@ -116,7 +140,12 @@ div.tu-note { display: grid; gap: 10px; justify-items: start; }
   .tu-panel { gap: 16px; }
   .tu-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .tu-tiles.is-networks { grid-template-columns: minmax(0, 1fr); }
+  .tu-tiles.is-sums { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .tu-dollar { flex: 1; }
+  .tu-rest { gap: 16px; }
   .tu-tiles:not(.is-networks) .tu-tile { flex-direction: column; justify-content: center; gap: 6px; min-height: 76px; padding: 10px 4px; text-align: center; }
+  .tu-tiles.is-sums:not(.is-networks) .tu-tile { min-height: 56px; }
+  .tu-sumrow .tu-value { margin-right: auto; }
   .tu-panel .tu-title { font-size: 18px; }
   /* on a phone: address, what happens with the payment, what to expect, then the QR code (for a second device) */
   .tu-place, .tu-address { display: contents; }
@@ -126,11 +155,11 @@ div.tu-note { display: grid; gap: 10px; justify-items: start; }
   .tu-qrbox { order: 3; }
   .tu-paybox, .tu-facts ~ * { order: 4; }
   .tu-own .btn-gold, .tu-ghost { width: 100%; }
-  .tu-value { min-height: 3.2em; }
+  .tu-own > .tu-value { min-height: 3.2em; }
   .tu-cells { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 16px; }
-  .tu-cells > :has(.tu-times) { grid-column: 1 / -1; }
+  .tu-cells > :last-child:nth-child(3) { grid-column: 1 / -1; }
   .tu-qrbox { margin: 0 auto; }
-  .tu-fields { grid-template-columns: minmax(0, 1fr); }
+  .tu-fields, .tu-fields.is-known { grid-template-columns: minmax(0, 1fr); }
   .tu-live.is-ok { flex-wrap: wrap; }
   .tu-live.is-ok > div { flex-basis: 180px; }
   .tu-live.is-ok .btn-ghost { margin-left: 42px; }
@@ -143,3 +172,10 @@ div.tu-note { display: grid; gap: 10px; justify-items: start; }
 .tu-agree { display: flex; flex-direction: column; align-items: start; gap: 14px; }
 .tu-tick { display: flex; align-items: start; gap: 12px; font-size: 14px; line-height: 1.55; }
 .tu-tick input { flex: none; width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--gold); }
+@container (max-width: 460px) {
+  .tu-bar-top { flex-wrap: wrap; }
+  .tu-bar-top .tu-title { order: 1; width: 100%; }
+}
+@container (max-width: 330px) {
+  .tu-sumrow .tu-value { flex-basis: 100%; }
+}

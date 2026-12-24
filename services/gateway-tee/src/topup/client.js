@@ -1,13 +1,16 @@
 // The payment service's client (its contract v1): signed requests over hybrid post-quantum TLS, one fixed
 // host from the measured config, a time limit and a size limit on every answer. The service calls nothing here: no
 // webhook, no inbound address, no gateway secret ever goes to it. What it learns of an account is its id (32 hex).
+// Every answer is signed by the service with a key made on its machine, whose public half is in our signed config
+// (answer_key): a certificate only says who holds the DNS name. The signature covers the request it answers, one-time
+// nonce included, so an answer is good once, for that question, from that service. Without it an answer is nothing.
 // G5: nothing of a request or an answer reaches a log line or an Error message.
 
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, createPublicKey, randomBytes, verify } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pqRequest, readBody } from '../../../provider-tee/src/pq-transport.js';
 
-/** code: `down` (no usable answer), `refused` (an error answer: `status`, `reason`), `bad_answer` (not the contract). */
+/** code: `down` (no usable answer; reason `unsigned`: one came, but not signed by the service), `refused` (an error answer: `status`, `reason`), `bad_answer` (not the contract). */
 export class TopupError extends Error {
   constructor(code, { status = null, reason = null, retryAfter = null } = {}) {
     super(`topup: ${code}`);
@@ -19,17 +22,26 @@ export class TopupError extends Error {
 }
 /** The service takes 100 requests a second from one key. We start fewer, spread, and wait when it says so all the same. */
 export const PER_SECOND = 80;
-const SOON_S = 10; // 429: a Retry-After up to this is waited out here; a longer one is a used-up quota, not a rate
+const SOON_S = 10; // 429: a Retry-After up to this is waited out here, a longer one is not. That header is not signed: it decides how long to wait and nothing else
 const BUSY_S = 2; // 503: the same when it has too many calls open; a longer one is about that one question (no chain source, no addresses)
 const TRIES = 4;
 const KB = 1024; // the largest answer taken, per kind (default for the small ones)
 const MAX_BODY = 64 * KB;
-const ERROR_CODES = new Set(['unauthorized', 'replayed_request', 'forbidden_scope', 'not_found', 'conflict', 'invalid_request', 'rate_limited', 'address_pool_empty', 'assignments_paused', 'network_disabled', 'internal']);
+const ERROR_CODES = new Set(['unauthorized', 'replayed_request', 'forbidden_scope', 'not_found', 'conflict', 'invalid_request', 'rate_limited', 'address_quota_reached', 'address_pool_empty', 'assignments_paused', 'network_disabled', 'internal']);
 
 export const signatureOf = (secret, { method, target, timestamp, nonce, body = '' }) =>
   createHmac('sha256', Buffer.from(secret, 'utf8')).update(`CPS1\n${method}\n${target}\n${timestamp}\n${nonce}\n${createHash('sha256').update(body).digest('hex')}`).digest('hex');
 
-export function createClient({ url, keyId, secret, now = Date.now, timeoutMs = 10_000, perSecond = PER_SECOND, connect }) {
+const secondsOf = (wait) => (/^[0-9]{1,6}$/.test(wait ?? '') ? Math.max(1, Number(wait)) : null);
+const ED25519_SPKI = Buffer.from('302a300506032b6570032100', 'hex');
+/** What the service signs of an answer (header x-cps-answer-signature, base64url). `body`, `answer`: the bytes as sent. */
+export const answerText = ({ keyId, method, target, timestamp, nonce, body = '', status, answer }) =>
+  Buffer.from(`CPS1-ANSWER\n${keyId}\n${method}\n${target}\n${timestamp}\n${nonce}\n${createHash('sha256').update(body).digest('hex')}\n${status}\n${createHash('sha256').update(answer).digest('hex')}`, 'utf8');
+
+/** onUnsigned: called for every answer that is not signed by the service: somebody may stand between. */
+export function createClient({ url, keyId, secret, answerKey, onUnsigned = () => {}, now = Date.now, timeoutMs = 10_000, perSecond = PER_SECOND, connect }) {
+  const signer = createPublicKey({ key: Buffer.concat([ED25519_SPKI, Buffer.from(answerKey, 'hex')]), format: 'der', type: 'spki' });
+  const signed = (sig, said) => typeof sig === 'string' && /^[A-Za-z0-9_-]{86}$/.test(sig) && verify(null, answerText(said), signer, Buffer.from(sig, 'base64url'));
   const closed = new AbortController();
   // Every call of this gateway passes here, in the order it came: one start each 1/perSecond of a second, none before the
   // time the service named in its last "too many requests".
@@ -48,7 +60,7 @@ export function createClient({ url, keyId, secret, now = Date.now, timeoutMs = 1
       try {
         return await once(...args);
       } catch (e) {
-        if (e.retryAfter === null || e.retryAfter > (e.status === 429 ? SOON_S : BUSY_S) || i >= TRIES) throw e;
+        if (e.retryAfter === null || e.reason === 'address_quota_reached' || e.retryAfter > (e.status === 429 ? SOON_S : BUSY_S) || i >= TRIES) throw e;
         const until = performance.now() + e.retryAfter * 1_000;
         if (until > quietUntil + 100) [quietUntil, nextStart] = [until, until];
       }
@@ -59,7 +71,8 @@ export function createClient({ url, keyId, secret, now = Date.now, timeoutMs = 1
     const timestamp = String(Math.floor(now() / 1000));
     const nonce = randomBytes(24).toString('base64url');
     let status;
-    let text;
+    let answer;
+    let sig;
     let wait;
     try {
       const r = await pqRequest(`${url}${target}`, {
@@ -74,20 +87,27 @@ export function createClient({ url, keyId, secret, now = Date.now, timeoutMs = 1
       });
       status = r.status;
       wait = r.headers['retry-after'];
-      text = (await readBody(r.body, max)).toString('utf8');
+      sig = r.headers['x-cps-answer-signature'];
+      answer = await readBody(r.body, max);
     } catch {
       throw new TopupError('down');
     }
+    if (!signed(sig, { keyId, method, target, timestamp, nonce, body, status, answer })) {
+      // its front with nothing running behind it, or the service too busy to read the request: an outage. A stranger can cause one anyway
+      if (sig === undefined && (status >= 500 || status === 408)) throw new TopupError('down', { status, retryAfter: status === 503 ? secondsOf(wait) : null });
+      onUnsigned();
+      throw new TopupError('down', { status, reason: 'unsigned' });
+    }
     let d = null;
     try {
-      d = JSON.parse(text);
+      d = JSON.parse(answer.toString('utf8'));
     } catch {}
     if (status >= 200 && status < 300) {
       if (!d || typeof d !== 'object' || Array.isArray(d)) throw new TopupError('bad_answer');
       return d;
     }
     const reason = d?.error?.code;
-    throw new TopupError(status >= 500 && reason !== 'address_pool_empty' && reason !== 'assignments_paused' ? 'down' : 'refused', { status, reason: ERROR_CODES.has(reason) ? reason : null, retryAfter: (status === 429 || status === 503) && /^[0-9]{1,6}$/.test(wait ?? '') ? Math.max(1, Number(wait)) : null });
+    throw new TopupError(status >= 500 && reason !== 'address_pool_empty' && reason !== 'assignments_paused' ? 'down' : 'refused', { status, reason: ERROR_CODES.has(reason) ? reason : null, retryAfter: status === 429 || status === 503 ? secondsOf(wait) : null });
   }
   const who = (account) => `/v1/customers/${encodeURIComponent(account)}`;
   return {

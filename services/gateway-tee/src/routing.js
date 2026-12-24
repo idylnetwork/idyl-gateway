@@ -209,8 +209,10 @@ export const toolsModeOf = (r) => (r?.tools === 'native' || r?.tools === 'text' 
  * when no other passes.
  * `ceiling`: a price; only routes that are not dearer for any kind of token qualify (a request never costs more than the
  * price shown, whatever it asks for).
+ * `avoidRenewing`: a route between two attested sessions (provider-tee: renewing) serves only when no other passes; the price
+ * shown is still its own, so it does not change for those seconds.
  */
-export function pickRoute(offering, allRoutes, account, { nativeTools = false, params = [], avoidProbe = null, effort = false, preference = 'grade_first', settled: isSettled = null, blocked = null, failing = null, ceiling = null } = {}) {
+export function pickRoute(offering, allRoutes, account, { nativeTools = false, params = [], avoidProbe = null, effort = false, preference = 'grade_first', settled: isSettled = null, blocked = null, failing = null, ceiling = null, avoidRenewing = false } = {}) {
   const own = offering.routes.map((id) => allRoutes.get(id)).filter(Boolean);
   let ok = own.filter((r) => passesG3(r, offering, account, own, preference) && (!nativeTools || toolsModeOf(r) === 'native') && !params.some((p) => r.refused_params?.includes(p)) && !blocked?.(offering, r, account) && (!ceiling || !dearer(priceOf(offering, r.id), ceiling)));
   if (failing) {
@@ -220,6 +222,10 @@ export function pickRoute(offering, allRoutes, account, { nativeTools = false, p
   if (avoidProbe instanceof Set && avoidProbe.size > 0) {
     const settled = ok.filter((r) => !(r.needs_probe === true && r.status === 'up' && avoidProbe.has(r.provider)));
     if (settled.length > 0) ok = settled;
+  }
+  if (avoidRenewing) {
+    const ready = ok.filter((r) => r.renewing !== true);
+    if (ready.length > 0) ok = ready;
   }
   if (isSettled) {
     const stable = ok.filter((r) => isSettled(r.id));

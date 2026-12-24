@@ -547,9 +547,251 @@
   "_comment_login": "Sign-in methods (owner decision 2026-12-21: Google, wallet and email on the website). Wallet is always on. Google: off while google is null; to turn it on put { \"client_id\": \"<number>-<id>.apps.googleusercontent.com\" } there (public, no secret; boot and check-release refuse another form; services/gateway-tee/src/google.js). The client at Google (type Web application) needs the JavaScript origin https://idylnetwork.com (Desktop, through the site) and the redirect URI https://gw.idylnetwork.com/signin/google (web chat, GOOGLE.home in apps/web-chat/config.js), and a published consent screen. Email: off until a mail service account exists; to turn it on: login.email true, a top-level mailer { provider: 'resend', from: 'IDYL <login@your verified domain>' } and the IDYL_MAIL_KEY secret (services/gateway-tee/src/mailer.js); check-release refuses half of it (email_without_mailer, mailer_bad), boot refuses a missing key.",
   "login": {
     "email": false,
-    "google": null
+    "google": {
+      "client_id": "1085102047939-k91f0os49830hh4ehv8cd3jrvsk34aog.apps.googleusercontent.com"
+    }
   },
-  "_comment_topup": "Crypto top-ups (services/gateway-tee/src/topup/config.js): off, because there is no top-level topup block here. To turn them on: add topup { url, key_id, environment, manifest_keys, limits, stable_deviation_permille, networks } in the form config.js checks, and set the IDYL_TOPUP_KEY secret. A malformed block refuses boot and check-release (topup_bad); a block without the secret boots with top-ups off and warns (topup_key_missing).",
+  "_comment_topup": "Crypto top-ups (services/gateway-tee/src/topup/config.js says what each field is): on with the topup block below and the IDYL_TOPUP_KEY secret. A value that starts with <OPEN is not known yet; while there is one, boot and check-release refuse this file (topup_bad, terms_version_bad). A block without the secret boots with top-ups off and warns (topup_key_missing). terms_version: the effective date of the Terms in force (src/terms.js).",
+  "topup": {
+    "url": "https://pay.idylnetwork.com",
+    "key_id": "ck_03eafb06c077406f",
+    "answer_key": "a500d65a43ea1b011fa49554d3314b58cba95fd2f8bbcf2f49f6accea72d5ff8",
+    "environment": "mainnet",
+    "manifest_keys": [
+      {
+        "key": "6bc24f0f2415f53d3bbb7e5c1cd8e8807930fb59f63ca8e8d8912e0cc65ee0ae"
+      }
+    ],
+    "limits": {
+      "single_usd_micro": 1900000000,
+      "account_day_usd_micro": 1900000000,
+      "total_day_usd_micro": "none",
+      "take_back_day_usd_micro": 180000000000,
+      "new_addresses_day": 5000,
+      "reserved_addresses_day": 1000,
+      "account_addresses_day": 6,
+      "peer_addresses_day": 200,
+      "wide_addresses_day": 600,
+      "min_usd_micro": 10000000,
+      "dust_usd_micro": 100000,
+      "account_small_credits_day": 20,
+      "small_credits_day": 5000
+    },
+    "alarms": {
+      "single_usd_micro": 1900000000,
+      "hour_usd_micro": 10000000000,
+      "day_usd_micro": 50000000000
+    },
+    "stable_deviation_permille": 20,
+    "before_final": {
+      "account_usd_micro": 500000000,
+      "network_usd_micro": 20000000000
+    },
+    "networks": [
+      {
+        "network": "ethereum",
+        "name": "Ethereum",
+        "family": "evm",
+        "chain_id": 1,
+        "assets": [
+          {
+            "asset": "USDT",
+            "contract": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+            "decimals": 6,
+            "stable": true
+          },
+          {
+            "asset": "USDC",
+            "contract": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "decimals": 6,
+            "stable": true
+          },
+          {
+            "asset": "ETH",
+            "contract": null,
+            "decimals": 18,
+            "stable": false,
+            "max_rate_usd": 20000
+          }
+        ]
+      },
+      {
+        "network": "bsc",
+        "name": "BNB Smart Chain",
+        "family": "evm",
+        "chain_id": 56,
+        "assets": [
+          {
+            "asset": "USDT",
+            "contract": "0x55d398326f99059ff775485246999027b3197955",
+            "decimals": 18,
+            "stable": true
+          },
+          {
+            "asset": "USDC",
+            "contract": "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d",
+            "decimals": 18,
+            "stable": true
+          },
+          {
+            "asset": "BNB",
+            "contract": null,
+            "decimals": 18,
+            "stable": false,
+            "max_rate_usd": 5000
+          }
+        ]
+      },
+      {
+        "network": "base",
+        "name": "Base",
+        "family": "evm",
+        "chain_id": 8453,
+        "assets": [
+          {
+            "asset": "USDC",
+            "contract": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "decimals": 6,
+            "stable": true
+          },
+          {
+            "asset": "ETH",
+            "contract": null,
+            "decimals": 18,
+            "stable": false,
+            "max_rate_usd": 20000
+          }
+        ]
+      },
+      {
+        "network": "arbitrum",
+        "name": "Arbitrum One",
+        "family": "evm",
+        "chain_id": 42161,
+        "assets": [
+          {
+            "asset": "USDT",
+            "contract": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+            "decimals": 6,
+            "stable": true
+          },
+          {
+            "asset": "USDC",
+            "contract": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+            "decimals": 6,
+            "stable": true
+          },
+          {
+            "asset": "ETH",
+            "contract": null,
+            "decimals": 18,
+            "stable": false,
+            "max_rate_usd": 20000
+          }
+        ]
+      },
+      {
+        "network": "tron",
+        "name": "TRON",
+        "family": "tron",
+        "chain_id": null,
+        "assets": [
+          {
+            "asset": "USDT",
+            "contract": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+            "decimals": 6,
+            "stable": true
+          },
+          {
+            "asset": "TRX",
+            "contract": null,
+            "decimals": 6,
+            "stable": false,
+            "max_rate_usd": 5
+          }
+        ]
+      },
+      {
+        "network": "ton",
+        "name": "TON",
+        "family": "ton",
+        "chain_id": null,
+        "assets": [
+          {
+            "asset": "USDT",
+            "contract": "0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe",
+            "decimals": 6,
+            "stable": true
+          },
+          {
+            "asset": "TON",
+            "contract": null,
+            "decimals": 9,
+            "stable": false,
+            "max_rate_usd": 50
+          }
+        ]
+      },
+      {
+        "network": "solana",
+        "name": "Solana",
+        "family": "solana",
+        "chain_id": null,
+        "assets": [
+          {
+            "asset": "USDT",
+            "contract": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+            "decimals": 6,
+            "stable": true
+          },
+          {
+            "asset": "USDC",
+            "contract": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            "decimals": 6,
+            "stable": true
+          },
+          {
+            "asset": "SOL",
+            "contract": null,
+            "decimals": 9,
+            "stable": false,
+            "max_rate_usd": 2000
+          }
+        ]
+      },
+      {
+        "network": "bitcoin",
+        "name": "Bitcoin",
+        "family": "bitcoin",
+        "chain_id": null,
+        "assets": [
+          {
+            "asset": "BTC",
+            "contract": null,
+            "decimals": 8,
+            "stable": false,
+            "max_rate_usd": 1000000
+          }
+        ]
+      },
+      {
+        "network": "litecoin",
+        "name": "Litecoin",
+        "family": "litecoin",
+        "chain_id": null,
+        "assets": [
+          {
+            "asset": "LTC",
+            "contract": null,
+            "decimals": 8,
+            "stable": false,
+            "max_rate_usd": 1000
+          }
+        ]
+      }
+    ]
+  },
+  "terms_version": "2026-12-24",
   "plain_api": {
     "name": "api.idylnetwork.com",
     "tls_groups": [

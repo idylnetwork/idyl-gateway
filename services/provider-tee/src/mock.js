@@ -83,6 +83,7 @@ export function createMockProvider({ routes: given = MOCK_ROUTES, scenarios = {}
     },
     probeCandidates: () => [],
     describe: () => ({ mock: true }),
+    marksSend: () => false, // the caller marks before chat, as with every provider that does not say when it sends
     chat(route, request, signal) {
       calls.push(['chat', route.id]);
       state.lastUpstream = request;

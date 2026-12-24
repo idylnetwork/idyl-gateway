@@ -72,11 +72,11 @@ const TASK_GONE = new Set(['unknown_task', 'task_closed']);
 const capOf = (v) => (v === NO_LIMIT ? null : v);
 
 /**
- * createChat({ gateway, credential: () => cred|null, balance: () => micro|null, now })
+ * createChat({ gateway, credential: () => cred|null, balance: () => micro|null, freshBalance: async () => micro|null (read now), now })
  *   .send({ conv, offering, text, effort, onDelta, onThinking }) → the reply message (also appended to conv.messages)
  *   conv: { id, messages: [], capMicro (number|'none'), taskId?, gwCap?, spentMicro? } (mutated; the caller saves it)
  */
-export function createChat({ gateway, credential, balance = () => null, now = Date.now, newId = () => globalThis.crypto.randomUUID() }) {
+export function createChat({ gateway, credential, balance = () => null, freshBalance = null, now = Date.now, newId = () => globalThis.crypto.randomUUID() }) {
   const busy = new Set();
 
   async function openTask(conv, cred) {
@@ -112,8 +112,9 @@ export function createChat({ gateway, credential, balance = () => null, now = Da
       const messages = turns(conv.messages.slice(0, -1));
       const payload = { offering: offering.id, messages, max_price: priceNow(offering) };
       conv.price = { offering: offering.id, ...payload.max_price };
-      const rooms = [balance(), roomOf(conv)].filter(Number.isFinite);
-      const limit = answerLimit(offering, { messages, roomMicro: rooms.length ? Math.min(...rooms) : null });
+      const limitWith = (has) => { const all = [has, roomOf(conv)].filter(Number.isFinite); return answerLimit(offering, { messages, roomMicro: all.length ? Math.min(...all) : null }); };
+      let limit = limitWith(balance());
+      if (freshBalance && limit !== limitWith(null)) limit = limitWith((await freshBalance()) ?? balance()); // an old, lower balance must not shorten the answer
       if (limit) payload.max_tokens = limit;
       const levels = effortsOf(offering);
       if (effort && levels.length) {

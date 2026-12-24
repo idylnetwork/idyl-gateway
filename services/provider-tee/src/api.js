@@ -24,6 +24,7 @@
 //                                 (ledger, R-B4 b; Tinfoil: billing export matched by key + model + time with the ledger's matcher)
 //   routeParams(route_id)         → { max_tps, abort_delay_ms, source } | null      (the ledger, R-B4 c; null = not measured;
 //                                    route config values first, else src/route-params.js live measurements)
+//   marksSend(route)              → chat calls opts.onSend() directly before the first byte (R-B4 a); else the caller marks first
 //   keyIdFor(route, account_id)   → key id the account's requests use on that route (R-P4, R-B6, R-P5)
 //   loadAcceptedList(doc), clearReview(route_id), banKey(provider, key_id) → { ok, moved?, unassigned?, reason? },
 //   reportFirstTokenTimeout(route, { signal } | { source }) → { counted, down } (E5: the chat's signal, or an opaque
@@ -35,7 +36,7 @@
 // (route, enclave key), ≤ 1 h; a failure forces a full check; an answer signed outside the entries → invalid + drop),
 // R-P3 (AcceptedList at runtime; quarantine per machine; route quarantined only when no accepted machine is left),
 // R-P4 (key pool), R-K1 (proof values and route review), I2 (forward only to a key with a valid entry).
-import { GRADE, TOOLS_MODES, TOOLS_DEFAULT, EFFORT_FORWARDED, EFFORTS, TOOL_COVERAGE, REFUSED_PARAMS, PROVIDERS, routeIdOf, CACHE_AGE_MS, CACHE_MAX_AGE_MS, DOWN_RETRY_MS, CONFIRM_MS, UNREACHED, QUARANTINE_RETRY_MS, MISSING_REVIEW, PROOF, MEASUREMENT_KINDS } from './constants.js';
+import { GRADE, TOOLS_MODES, TOOLS_DEFAULT, EFFORT_FORWARDED, EFFORTS, TOOL_COVERAGE, REFUSED_PARAMS, PROVIDERS, routeIdOf, CACHE_AGE_MS, CACHE_MAX_AGE_MS, DOWN_RETRY_MS, RENEW_CHECK_MS, RENEW_CHECK_MIN_MS, RENEW_CHECK_EVERY_MS, RENEW_BEFORE_MS, RENEW_AFTER_MS, RENEW_SLACK_MS, RENEW_LOOK_MS, CONFIRM_MS, UNREACHED, QUARANTINE_RETRY_MS, MISSING_REVIEW, PROOF, MEASUREMENT_KINDS } from './constants.js';
 import { ProviderError, CheckFailed } from './errors.js';
 import { createAcceptedList } from './accepted-list.js';
 import { MEASURED_ROUTE_PARAMS } from './route-params.js';
@@ -113,7 +114,7 @@ export function loadRoutes(list) {
  *   probePools: { provider: [key] } a separate key for probes/measurements (chat opts { probe: true }); never a pool key
  *   billing: { tinfoil: { adminKey, publicIds: { <key id>: <Tinfoil key public_id> }, match: the ledger's matchTinfoilRecord } }
  */
-export function createProviderApi({ routes: routeList = [], pools = {}, modules = {}, releaseKeys = [], releaseThreshold = 1, acceptedList: firstList = null, stateStore = null, probePools = {}, billing = {}, now = Date.now, onAlert = () => {}, log: logArg = () => {} } = {}) {
+export function createProviderApi({ routes: routeList = [], pools = {}, modules = {}, releaseKeys = [], releaseThreshold = 1, acceptedList: firstList = null, stateStore = null, probePools = {}, billing = {}, now = Date.now, onAlert = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log: logArg = () => {} } = {}) {
   const log = (what, fields) => {
     try {
       logArg(what, fields);
@@ -310,10 +311,10 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
   // failed check, or CONFIRM_MS after the first without one that passed (the route takes no request for DOWN_RETRY_MS, then
   // the gateway's route tick checks it again). It is shown again only after a check passed. Values outside the
   // AcceptedList and a route in review need no second look.
-  function noteCheck(id, passed, term = null, sure = false) {
+  function noteCheck(id, passed, term = null, sure = false, since = now()) {
     const s = state.get(id);
     if (passed) return void (s.check = null);
-    s.check = { fails: (s.check?.fails ?? 0) + 1, since: s.check?.since ?? now(), why: UNREACHED.has(term) ? 'temporary' : 'verification', sure: sure || s.check?.sure === true };
+    s.check = { fails: (s.check?.fails ?? 0) + 1, since: s.check?.since ?? since, why: UNREACHED.has(term) ? 'temporary' : 'verification', sure: sure || s.check?.sure === true };
   }
   /** Why the route is shown as out: 'verification' (its privacy could not be verified) | 'temporary' (anything else) | null. */
   function shownOut(id) {
@@ -351,6 +352,23 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     if (slow.status(id) === 'down') return 'slow';
     if (balances.state(r.provider) === 'out') return 'no_balance';
     return 'down';
+  }
+
+  // ---- an attested session that ended and is followed by a new one (constants.js RENEW_*) ----
+  const sessions = new Map(); // route id → { end, usable_until, next, checked }: the session of the last check that passed
+  /** Its record while the route has no valid entry only because that session ends or just ended; else null. */
+  function renewing(route) {
+    const s = sessions.get(route.id);
+    const t = now();
+    return s && t >= s.end - RENEW_BEFORE_MS && t < s.end + RENEW_AFTER_MS && statusOf(route.id) === 'up' && validEntries(route).length === 0 ? s : null;
+  }
+  /** Whether the result in use would grow too old in the last minutes of its session, when a check can no longer pass: check now. */
+  function lastCheckDue(route) {
+    const s = sessions.get(route.id);
+    const t = now();
+    if (!s || t < s.end - RENEW_CHECK_MS || t >= s.end - RENEW_CHECK_MIN_MS || t - s.checked < RENEW_CHECK_EVERY_MS) return false;
+    const e = validEntries(route);
+    return e.length > 0 && e.every((x) => x.checked_at + ageLimit(route.provider) < s.usable_until);
   }
 
   const minOrNull = (a, b) => (a == null ? b : b == null ? a : Math.min(a, b));
@@ -409,6 +427,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
   function dropRoute(id, reason) {
     dropGen.set(id, (dropGen.get(id) ?? 0) + 1);
     cache.delete(id);
+    sessions.delete(id);
     lastDrop.set(id, { why: `dropped:${reason}`, at: now() });
     log('route_entries_dropped', { route: id, reason });
   }
@@ -450,6 +469,15 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       dropRoute(route.id, 'check_failed'); // a failure is never answered from an older result (R-P2)
       noteCheck(route.id, false, term);
       markDown(state.get(route.id), 'down', now() + DOWN_RETRY_MS, route.id, 'check_failed');
+      return [];
+    }
+    const last = sessions.get(route.id);
+    const noSession = result?.machines?.length === 1 && result.machines[0]?.error instanceof CheckFailed && result.machines[0].error.reason === 'no_live_session';
+    if (noSession && last && now() >= last.end - RENEW_BEFORE_MS && now() < last.end + RENEW_AFTER_MS) {
+      // Between two sessions: no failure of the route, but nothing to send on either. What a re-check leaves is dropped as always (R-P2).
+      cache.delete(route.id);
+      last.next = Math.max(now() + RENEW_LOOK_MS, last.end + RENEW_SLACK_MS);
+      log('session_renewal', { route: route.id });
       return [];
     }
     let accepted = [];
@@ -552,7 +580,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       if (soft && failed > 0 && allService && quarantined === 0 && softKept(route, serviceKeys)) return [];
       dropRoute(route.id, 'no_machine_passed'); // a failure is never answered from an older result (R-P2)
       const outside = quarantined > 0 && quarantined === (result?.machines?.length ?? 0);
-      noteCheck(route.id, false, failures.length > 0 ? lastFailure.get(route.id).term : 'check', outside);
+      noteCheck(route.id, false, failures.length > 0 ? lastFailure.get(route.id).term : 'check', outside, noSession && last && last.usable_until < t ? last.usable_until : t); // out since the old session ended
       if (outside) {
         markDown(s, 'quarantined', t + QUARANTINE_RETRY_MS, route.id, 'quarantined');
         alert('route_quarantined', { route: route.id });
@@ -574,6 +602,11 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       return [];
     }
     cache.set(route.id, m);
+    const ends = [...m.values()].map((e) => e.handle?.session_expires_at).filter(Number.isSafeInteger);
+    if (ends.length > 0) {
+      const end = Math.max(...ends) * 1000;
+      sessions.set(route.id, { end, usable_until: Math.max(...[...m.values()].map((e) => e.valid_until ?? end)), next: 0, checked: t });
+    } else sessions.delete(route.id);
     noteCheck(route.id, true);
     lastDrop.delete(route.id);
     return [...m.values()];
@@ -588,9 +621,19 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
   }
 
   /** verify() as exported: a throw is recorded in last_refusal (`threw:<error class>`) and passed on unchanged. */
-  async function verifyRecorded(routeArg) {
+  async function verifyRecorded(routeArg, { waitMs = 0 } = {}) {
     try {
-      return await verify(routeArg);
+      // waitMs (a request that waits to be sent): between two sessions, look again until the new one is there and checked
+      const until = now() + waitMs;
+      for (;;) {
+        const asked = now();
+        const found = await verify(routeArg);
+        const route = routes.get(routeArg?.id);
+        const r = found.length === 0 && route && waitMs > 0 ? renewing(route) : null;
+        // a look that found no session sets the next one: none set, something else is missing (a list, say), and waiting does not help
+        if (!r || r.next <= asked || Math.max(r.next, now()) > until) return found;
+        await sleep(Math.max(50, r.next - now()));
+      }
     } catch (e) {
       try {
         const id = routes.get(routeArg?.id)?.id;
@@ -615,8 +658,9 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     if (!open()) return notOpen();
     let entries = validEntries(route);
     // a due re-check, or the forced one already running (recheckNow): wait for it rather than serve the cached entries
-    if ((recheckDue.has(route.id) || recheckPending.has(route.id) || inflight.get(route.id)?.forced) && entries.length > 0) {
+    if ((recheckDue.has(route.id) || recheckPending.has(route.id) || inflight.get(route.id)?.forced || lastCheckDue(route)) && entries.length > 0) {
       recheckDue.delete(route.id);
+      if (sessions.has(route.id)) sessions.get(route.id).checked = now();
       // one full check per route at a time; a soft one changes nothing when only an attestation service failed
       let p = inflight.get(route.id);
       if (!p) {
@@ -628,6 +672,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       entries = validEntries(route); // whatever stands now: the fresh result, or the cached one if nothing changed
     }
     if (entries.length === 0) {
+      if (!inflight.has(route.id) && now() < (renewing(route)?.next ?? 0)) return refused(route.id, 'session_renewal');
       let p = inflight.get(route.id);
       if (p?.soft) {
         await settle(route, p); // a soft check returns [] when it kept nothing new: look again, then run a normal check if still empty
@@ -645,6 +690,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         entries = validEntries(route); // never an entry made under a list replaced during the check
       }
     }
+    if (entries.length === 0 && renewing(route)) return refused(route.id, 'session_renewal');
     if (entries.length === 0) {
       // the check ran and left no valid entry: the failure (last_failure) or the drop/invalidation that emptied it
       // whichever happened last (an older drop never names a later failed check)
@@ -730,12 +776,51 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         const sent = { seq: ++authSeq, at: now() }; // an answer counts from when its request was sent (keyAuthFailed)
         let responded = false;
         if (payer !== undefined) keyLimits.sent(route.provider, key.id, route.id, payer, opts.input_tokens);
+        /**
+         * The one POST, on this session, or on the next one when this one was over before a byte was sent (connecting took too long,
+         * or a long request needs more time than was left). R-P1 holds: what was refused here never left.
+         */
+        const sendOn = async function* (first, how) {
+          try {
+            return yield* mod.chat(first.handle, request, signal, how);
+          } catch (e) {
+            if (!(e?.session_ended === true && e.nothing_sent === true && opts.waitMs > 0) || signal?.aborted) throw e;
+            const until = now() + opts.waitMs;
+            const rest = Math.max(0, (first.valid_until ?? 0) - now());
+            if (rest > opts.waitMs) throw e;
+            yield { type: 'waiting' };
+            // the account's place is free as soon as the client is gone: the look for the session goes on without the request
+            let gone;
+            const left = new Promise((r) => signal?.addEventListener?.('abort', (gone = r), { once: true }));
+            const look = (async () => {
+              if (rest > 0) await sleep(rest);
+              if (!signal?.aborted) await verifyRecorded(route, { waitMs: until - now() });
+            })();
+            look.catch(() => {});
+            try {
+              await Promise.race([look, left]);
+            } finally {
+              signal?.removeEventListener?.('abort', gone);
+            }
+            if (signal?.aborted) throw e;
+            const next = statusOf(route.id) === 'up' ? validEntries(route).find((x) => x.handle?.session_expires_at > first.handle.session_expires_at) : null;
+            const sameKey = opts.probe === true || keyPools.get(route.provider).keyIdFor(opts.account_id) === key.id;
+            if (!next || !sameKey || signal?.aborted) throw e;
+            known.add(next.enclave_key);
+            yield { type: 'enclave', enclave: publicEntry(next) }; // the evidence of this answer is that of the check it was sent under
+            yield* mod.chat(next.handle, request, signal, how);
+          }
+        };
         const onResponse = (res) => {
           responded = true;
           keyLimits.observe(route.provider, key.id, res, { route: route.id, sentAt: sent.at });
         };
         try {
-          for await (const ev of mod.chat(entry.handle, request, signal, { route, key: key.key, now, onResponse, cacheSalt: cacheSalt(route.provider, opts.probe === true ? PROBE_SOURCE : `a:${opts.account_id}`) })) {
+          for await (const ev of sendOn(entry, { route, key: key.key, now, onResponse, onSend: opts.onSend, cacheSalt: cacheSalt(route.provider, opts.probe === true ? PROBE_SOURCE : `a:${opts.account_id}`) })) {
+            if (ev?.type === 'enclave' || ev?.type === 'waiting') {
+              yield ev;
+              continue;
+            }
             balances.answered(pay); // it took the request
             if (ev?.type === 'final') {
               final = ev;
@@ -997,7 +1082,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         status: statusOf(r.id),
         ...((slow.mode(r.id) === 'half_open' || balances.state(r.provider) === 'retry') && statusOf(r.id) === 'up' ? { needs_probe: true } : {}), // E5, balance.js: the next request is the route's one probe
         ...(shownOut(r.id) ? { shown_out: shownOut(r.id) } : statusOf(r.id) === 'down' ? { shown_up: true } : {}), // what customers see: out, and why; or not yet out
-        ...(statusOf(r.id) === 'up' && validEntries(r).length === 0 ? { check_due: true } : {}), // the next request would wait for a full check
+        ...(renewing(r) ? { renewing: true } : {}), // between two attested sessions: another route first; a request may wait for it (verify waitMs)
+        ...(statusOf(r.id) === 'up' && (validEntries(r).length === 0 ? now() >= (renewing(r)?.next ?? 0) : lastCheckDue(r)) ? { check_due: true } : {}), // the next request would wait for a full check
         ...(slow.mode(r.id) === 'probing' ? { probing: true } : {}), // status is down only while that one request runs
         ...(slow.probeFailedAt(r.id) !== null ? { probe_failed_at: slow.probeFailedAt(r.id) } : {}),
         tools: r.tools,
@@ -1065,6 +1151,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       const m = MEASURED_ROUTE_PARAMS[r.id];
       return m ? { max_tps: m.max_tps, abort_delay_ms: m.abort_delay_ms, source: m.source } : null;
     },
+    /** Whether chat calls opts.onSend() itself, directly before the first byte leaves (else the caller marks before chat). */
+    marksSend: (routeArg) => modules[routes.get(routeArg?.id)?.provider]?.marksSend === true,
     keyIdFor(routeArg, accountId) {
       const r = routes.get(routeArg?.id);
       return r ? keyPools.get(r.provider).keyIdFor(accountId) : null;
@@ -1147,7 +1235,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       return {
         accepted_list_version: list.version(),
         accepted_list_expires_at: list.expiresAt(),
-        routes: [...routes.keys()].map((id) => [id, statusOf(id)]).map(([id, status]) => ({ id, status, entries: cache.get(id)?.size ?? 0, ...(lastFailure.has(id) ? { last_failure: { ...lastFailure.get(id) } } : {}), ...(lastRefusal.has(id) ? { last_refusal: { ...lastRefusal.get(id) } } : {}), ...(lastDown.has(id) ? { last_down: { ...lastDown.get(id) } } : {}), ...(status !== 'up' ? { down_cause: downCause(id) } : {}) })),
+        routes: [...routes.keys()].map((id) => [id, statusOf(id)]).map(([id, status]) => ({ id, status, entries: cache.get(id)?.size ?? 0, ...(lastFailure.has(id) ? { last_failure: { ...lastFailure.get(id) } } : {}), ...(lastRefusal.has(id) ? { last_refusal: { ...lastRefusal.get(id) } } : {}), ...(lastDown.has(id) ? { last_down: { ...lastDown.get(id) } } : {}), ...(status !== 'up' ? { down_cause: downCause(id) } : {}), ...(state.get(id).check ? { failing_since: state.get(id).check.since } : {}) })),
         unknown_route: { ...unknownRoute }, // verify() for a route id not configured here (answered [])
         probe_keys_missing: PROVIDERS.filter((p) => [...routes.values()].some((r) => r.provider === p) && !probeKeys.has(p)), // E5 probes skip these
         quarantined_machines: quarantine.size,

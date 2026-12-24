@@ -19,11 +19,15 @@ export class ApiError extends Error {
 // protocol code → [status, type, message, OpenAI code (absent: the protocol's), may the SDK send it again by itself].
 // The official SDKs repeat 408, 409, 429 and 5xx on their own; a repeat is a new, separately charged request, so only
 // refusals that certainly cost nothing allow it.
+const CONSOLE = 'the web chat at https://gw.idylnetwork.com';
+// How an account gets balance, by what its gateway offers: null when the caller does not know (the broker).
+const LOWER = 'lower max_tokens: the most the answer can cost is reserved first.';
+const noFunds = (topups) => `The balance is too low for this request. ${topups === false ? 'Topping up is not available right now. You can' : `${topups ? 'Top up' : 'Add balance'} in ${CONSOLE}, under Billing, or`} ${LOWER}`;
 const TABLE = Object.freeze({
-  auth_failed: [401, 'invalid_request_error', 'Incorrect API key provided. Create or check your keys at https://idylnetwork.com, under Account.', 'invalid_api_key', false],
+  auth_failed: [401, 'invalid_request_error', `Incorrect API key provided. Create or check your keys in ${CONSOLE}, under API keys.`, 'invalid_api_key', false],
   suspended: [403, 'invalid_request_error', 'This account is suspended.', 'account_suspended', false],
-  no_funds: [402, 'insufficient_quota', 'The balance is too low for this request. Top up, or lower max_tokens: the most the answer can cost is reserved first.', 'insufficient_quota', false],
-  key_limit_reached: [402, 'insufficient_quota', 'This API key has reached its monthly spending limit. Raise the limit in your account, or lower max_tokens.', 'key_limit_reached', false],
+  no_funds: [402, 'insufficient_quota', noFunds(null), 'insufficient_quota', false],
+  key_limit_reached: [402, 'insufficient_quota', `This API key has reached its monthly spending limit. Raise the limit in ${CONSOLE}, under API keys, or lower max_tokens.`, 'key_limit_reached', false],
   bad_request: [400, 'invalid_request_error', 'The request is not valid for this model.', 'bad_request', false],
   price_changed: [409, 'invalid_request_error', 'The price of this model has changed.', 'price_changed', false],
   in_progress: [409, 'invalid_request_error', 'A request with this Idempotency-Key is still running. This one was not sent or charged.', 'request_in_progress', false],
@@ -41,10 +45,12 @@ const TABLE = Object.freeze({
   internal: [500, 'server_error', 'The request failed. Check your usage before you send it again.', 'internal_error', false],
 });
 
-/** The error for a protocol code; an unknown code is `internal`. `param`: the request field it is about. */
-export function errorOf(code, { param = null } = {}) {
-  const [status, type, message, name, retry] = TABLE[Object.hasOwn(TABLE, code) ? code : 'internal'];
+/** The error for a protocol code; an unknown code is `internal`. `param`: the request field it is about.
+ * `topups`: whether the gateway takes top-ups now (true | false | null, not known). */
+export function errorOf(code, { param = null, topups = null } = {}) {
+  const [status, type, text, name, retry] = TABLE[Object.hasOwn(TABLE, code) ? code : 'internal'];
   if (code === 'bad_request' && param) return new ApiError(status, 'unsupported_parameter', `'${param}' is not available for this model right now. See supported_parameters in GET /v1/models.`, { type, param, retry });
+  const message = code === 'no_funds' ? noFunds(topups) : text;
   return new ApiError(status, name, message, { type, param, retry });
 }
 

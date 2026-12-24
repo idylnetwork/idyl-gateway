@@ -9,7 +9,7 @@
 // hybrid, else the socket is destroyed.
 //
 // API:
-//   pqRequest(url, { method, headers, body, signal, pinSpki, connect }) → { status, headers, body: AsyncIterable<Buffer>,
+//   pqRequest(url, { method, headers, body, signal, pinSpki, connect, writeMs }) → { status, headers, body: AsyncIterable<Buffer>,
 //     tls: { group, spki_sha256 } }  (streaming; body is consumed by the caller; abort via signal destroys the socket)
 //   pqFetch(input, init) → WHATWG Response (for libraries that take a fetch: they then get hybrid-only TLS)
 //   readBody(body, max) → Buffer
@@ -70,8 +70,11 @@ export function connectHybrid(u, { signal, pinSpki = null, timeoutMs = TRANSPORT
 /**
  * One HTTP/1.1 request over a fresh hybrid-only TLS connection (no pooling: a pinned connection is never shared with
  * another pin). Resolves when the response headers arrived.
+ * writeMs() is asked once the connection stands, directly before the first byte of the request: how long the whole request may
+ * take to leave. 0 or less: nothing is written ('write_refused'). Not all handed to the system by then: the connection is cut, so
+ * the server never has a whole request ('write_late').
  */
-export async function pqRequest(url, { method = 'GET', headers = {}, body = null, signal, pinSpki = null, connect = connectHybrid, idleTimeoutMs = TRANSPORT.READ_IDLE_TIMEOUT_MS } = {}) {
+export async function pqRequest(url, { method = 'GET', headers = {}, body = null, signal, pinSpki = null, connect = connectHybrid, idleTimeoutMs = TRANSPORT.READ_IDLE_TIMEOUT_MS, writeMs = null } = {}) {
   const u = new URL(url);
   if (u.protocol !== 'https:') throw new TransportError('not_https');
   const { socket, info } = await connect(u, { signal, pinSpki });
@@ -111,6 +114,22 @@ export async function pqRequest(url, { method = 'GET', headers = {}, body = null
       res.once('close', () => signal?.removeEventListener('abort', onAbort));
       resolve({ status: res.statusCode, headers: res.headers, body: res, tls: info, destroy: () => req.destroy() });
     });
+    if (writeMs) {
+      const ms = Math.min(writeMs(), 2 ** 31 - 1); // a longer timer would fire at once
+      if (!(ms > 0)) {
+        fail(new TransportError('write_refused'));
+        req.destroy();
+        return;
+      }
+      const timer = setTimeout(() => {
+        const e = new TransportError('write_late');
+        fail(e);
+        socket.destroy(); // what is still queued never leaves
+        req.destroy(e);
+      }, ms);
+      req.once('finish', () => clearTimeout(timer));
+      req.once('close', () => clearTimeout(timer));
+    }
     req.end(bodyBuf ?? undefined);
   });
 }

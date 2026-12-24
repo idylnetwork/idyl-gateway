@@ -18,8 +18,13 @@ import { dcapQvl } from '../vendor/browser-deps.js';
 const PERSISTED = new Set([KEYS.HIGHEST_LIST_VERSION, KEYS.HIGHEST_ACCEPTED_VERSION]);
 const LS_PREFIX = 'idyl.verify.';
 
+/** null where the browser blocks all site data: even naming it throws there. */
+function localStore() {
+  try { return globalThis.localStorage; } catch { return null; }
+}
+
 /** Verification state: versions in localStorage (raise-only), everything else in memory. Cross-tab lock: Web Locks. */
-export function webStore({ storage = globalThis.localStorage, locks = globalThis.navigator?.locks } = {}) {
+export function webStore({ storage = localStore(), locks = globalThis.navigator?.locks } = {}) {
   const mem = new Map();
   const clone = (v) => (v == null ? null : JSON.parse(JSON.stringify(v)));
   const ops = {
@@ -47,7 +52,16 @@ export function webStore({ storage = globalThis.localStorage, locks = globalThis
   };
   let tail = Promise.resolve();
   const local = (fn) => { const run = tail.then(fn); tail = run.then(() => {}, () => {}); return run; };
-  const transaction = (fn) => local(() => (locks?.request ? locks.request('idyl-verify-store', () => fn(ops)) : fn(ops)));
+  const transaction = (fn) => local(async () => {
+    if (!locks?.request) return fn(ops);
+    let held = false;
+    try {
+      return await locks.request('idyl-verify-store', () => { held = true; return fn(ops); });
+    } catch (e) {
+      if (held) throw e;
+      return fn(ops); // site data blocked: no locks either, and nothing kept that another tab could change
+    }
+  });
   const store = { ...ops, transaction };
   store.raiseTo = (key, n) => transaction(async (tx) => { const cur = (await tx.get(key)) ?? 0; const max = Math.max(cur, n); if (max !== cur) await tx.set(key, max); return max; });
   return store;

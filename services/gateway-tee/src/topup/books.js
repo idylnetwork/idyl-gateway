@@ -17,11 +17,11 @@ const FIXES_MAX = 200; // corrections of one transfer; more is not an honest ser
  * @param {object} o
  * @param {object} o.rules     events.js valueRules
  * @param {object} o.limits    the measured limits
- * @param {boolean} [o.finalOnly] nothing is due for a payment before it is final
+ * @param {boolean} [o.strict] a payment is final only when its event says so in so many words
  * @param {number} o.openMax   transfers and incidents that wait here at most
  * @param {object} o.dismissed what an operator closed: `t:<identity>` → { amount, keep }, `e:<event id>` → { digest }
  */
-export function createBooks({ rules, limits, finalOnly = false, openMax, dismissed, now }) {
+export function createBooks({ rules, limits, strict = false, openMax, dismissed, now }) {
   const b = {
     after: 0, last: null, // the last event read
     tx: new Map(), // identity → transfer, in the order of the stream
@@ -29,6 +29,7 @@ export function createBooks({ rules, limits, finalOnly = false, openMax, dismiss
     said: new Map(), // account → the sum of its credits and corrections as the service sent them, whatever became of them here
     notes: new Map(), // event id → what is no transfer: unreadable, by hand, frozen, of another account
     skipped: false, // there was no room for one: read again when there is
+    dropped: new Set(), // accounts of which a payment was gone from its network once, also if it came back
   };
   let tidied = false;
   let loose = 0; // transfers the ledger has nothing of
@@ -92,7 +93,7 @@ export function createBooks({ rules, limits, finalOnly = false, openMax, dismiss
       Object.assign(c, { rate: kept.rate, amount: Math.abs(now_ - kept.amount) <= 1 ? kept.amount : now_ });
     }
     const t = {
-      ...c, said, kept, evt: id, seq: Number(ev.seq), at: when(ev), final: finalOnly ? ev.data.deposit.final === true : ev.data.deposit.final !== false,
+      ...c, said, kept, evt: id, seq: Number(ev.seq), at: when(ev), final: strict ? ev.data.deposit.final === true : ev.data.deposit.final !== false,
       bad: rules.assetOf(c) ? rules.problem(c) : 'price_out_of_range',
       sum: c.amount, // what is due, with every correction; below 0 counts as nothing
       terms: 1, refused: 0, // what was taken away again after the payment was final: no balance follows that, a person looks
@@ -153,6 +154,7 @@ export function createBooks({ rules, limits, finalOnly = false, openMax, dismiss
       const refused = !late ? 0 : f.reason === GONE ? Math.max(0, t.sum) : Math.max(0, -amount);
       t.refused += refused;
       if (f.reason === GONE) {
+        b.dropped.add(t.account);
         t.gone = { atomic: f.atomic, amount, refused, late };
         t.pair = null;
       }
@@ -212,8 +214,9 @@ export function createBooks({ rules, limits, finalOnly = false, openMax, dismiss
    * What is still to be done, in the order of the stream. Of each transfer: `net`, what the ledger gave less what it took back;
    * `credit`, more is due; `takes`, less is due, with the ledger's entries it can come from.
    * `finals`, `drops`: entries that are final now, or no longer asked back. `takeable(part)`: may the ledger still take from this one?
+   * `waits(t, amount, doubted)`: why this much cannot be credited before the payment is final, or null; asked in the order of the stream.
    */
-  b.open = (applied, takeable) => {
+  b.open = (applied, takeable, waits = () => null) => {
     const x = { credits: [], takes: [], incidents: [], finals: [], drops: [] };
     const doubted = new Set();
     for (const n of b.notes.values()) if (n.deposit && !n.apart) doubted.add(n.deposit);
@@ -243,9 +246,10 @@ export function createBooks({ rules, limits, finalOnly = false, openMax, dismiss
         }
       }
       if (net < due) {
-        if (finalOnly && !t.final) x.credits.push({ ...e, reason: 'final' });
-        else if (!doubted.has(t.deposit)) x.credits.push(e);
-        else x.credits.push({ ...e, reason: 'doubted' });
+        const unclear = doubted.has(t.deposit);
+        const wait = t.final ? null : waits(t, e.amount, unclear);
+        if (wait !== null) x.credits.push({ ...e, reason: 'final', wait });
+        else x.credits.push(unclear ? { ...e, reason: 'doubted' } : e);
         continue;
       }
       if (need > 0) {

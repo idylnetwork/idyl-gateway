@@ -74,7 +74,7 @@ export const REFUSAL_TEXT = Object.freeze({
   key_limit: 'This account has as many API keys as it can have. Revoke one you no longer use.',
   key_limit_reached: 'This API key has reached its monthly limit.',
   topup_unavailable: 'Adding funds with crypto is not available right now. Try again in a few minutes.',
-  topup_address_limit: 'No new address can be made today for this account or this internet connection. An address you already have still works. Try again tomorrow.',
+  topup_address_limit: 'New addresses for top-ups are not available at the moment. An address you already have still works.',
   terms_not_current: 'The Terms have changed. Reload the page to agree to them.',
   terms_required: 'Accept the Terms first. Reload the page to see them.',
   unknown_request: 'IDYL no longer has an answer for this request.',
@@ -130,17 +130,28 @@ export function clockText(off) {
 
 export const SIGNING_OUT = 'Signing out…';
 export const SIGNED_OUT = 'You are signed out.';
+export const SIGNED_OUT_ELSEWHERE = 'You were signed out in another tab of this browser.';
+/** After a sign-out in this tab, while the browser keeps another sign-in: only a click opens it. */
+export const OTHER_SIGN_IN = 'Another tab of this browser is signed in.';
+export const OPEN_OTHER = 'Use that sign-in here too';
+export const KEEP_SIGNED_IN = 'Keep me signed in on this browser';
+export const KEEP_SIGNED_IN_NOTE = 'On a shared computer, turn this off and sign out when you are done.';
 /** The page forgot the sign-in, but the gateway did not confirm that it ended. */
 export const SIGN_OUT_UNSURE = 'This page has forgotten your sign-in, but IDYL’s gateway did not confirm that it ended, so it may still be valid there. To end it, sign in again and use “Sign out everywhere” in Settings.';
 
 export const DESKTOP_URL = 'https://idylnetwork.com/download.html';
-export const BETA_BADGE = 'Beta';
-export const BETA_MAIL = 'info@idylnetwork.com';
-export const betaMailUrl = (accountId) => `mailto:${BETA_MAIL}?subject=${encodeURIComponent('IDYL beta access')}&body=${encodeURIComponent(`Please add beta balance to my IDYL account.\n\nAccount ID: ${accountId}\n`)}`;
+export const SUPPORT_MAIL = 'info@idylnetwork.com';
+/** While the operator has stopped crediting: payments wait, nothing is lost. */
+export const CREDIT_PAUSED = 'Crediting is paused for the moment. A payment you send now is safe: it is credited automatically when crediting resumes.';
+/** The balance could not be read: when it was right last. */
+export const balanceOldText = (time) => `Your balance could not be updated${time ? ` since ${time}` : ''}. It may have changed.`;
+/** While top-ups are off or without an answer. */
+export const TOPUP_AWAY = 'Top-ups are temporarily unavailable. Your balance keeps working.';
 export const HISTORY_NOTE = 'Kept only in this browser, never on IDYL’s servers. Any page served on this address can read what is kept here. Signing out keeps them; Delete all removes them.';
 export const KEPT_HERE = 'Chats are kept only in this browser. We don’t store them.';
 export const NOT_KEPT = 'Not kept: gone when you close or reload this tab';
 export const NO_ANSWER_TEXT = 'The model ended without writing an answer.';
+export const SEND_SOON = 'Your message goes out as soon as the gateway is checked.';
 export const DELETED_ELSEWHERE = 'This conversation was deleted from this browser. What you still see here is not kept.';
 export const NOT_SAVED = 'This browser could not save the change.';
 export const STILL_ANSWERING = 'An answer is still coming in. Stop it first.';

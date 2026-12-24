@@ -21,6 +21,7 @@ import {
   DRAIN_MAX_MS,
   ABORT_READ_MAX_MS,
   PROVIDER_CALL_MAX_MS,
+  RENEWAL_WAIT_MS,
   JOURNAL_INTERVAL_MS,
   FRAME_BATCH_MS,
   ACCOUNT_REQUESTS_PER_MINUTE,
@@ -648,7 +649,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       // G3 runs on the real statuses (relay clause intact); the half-open route is dropped only afterwards
       const shown = shownPrice(offering, routes, account, choice);
       const params = P.ROUTE_PARAMS.filter((p) => probe[p] !== undefined);
-      const pick = (more) => pickRoute(offering, routes, account, { nativeTools: usesNativeTools(probe), effort: probe.reasoning_effort !== undefined, avoidProbe: choice.avoidProbe, preference: choice.preference, settled: choice.settled, blocked: choice.blocked, failing: choice.failing, ceiling: shown, ...more });
+      const pick = (more) => pickRoute(offering, routes, account, { nativeTools: usesNativeTools(probe), effort: probe.reasoning_effort !== undefined, avoidProbe: choice.avoidProbe, preference: choice.preference, settled: choice.settled, blocked: choice.blocked, failing: choice.failing, ceiling: shown, avoidRenewing: true, ...more });
       const route = pick({ params });
       // a field no route takes at this price (provider-tee: refused_params): said before anything is reserved
       if (!route && params.length > 0 && pick({})) {
@@ -714,7 +715,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       else if (upstream.reasoning_effort !== undefined && route.reasoning_efforts?.length) upstream.reasoning_effort = P.nearestEffort(upstream.reasoning_effort, route.reasoning_efforts) ?? upstream.reasoning_effort;
       let enclaves = null;
       try {
-        enclaves = await bounded(() => providers.verify(route), t.providerCall, ac.signal);
+        enclaves = await bounded(() => providers.verify(route, { waitMs: RENEWAL_WAIT_MS }), t.providerCall, ac.signal);
       } catch {
         enclaves = null;
       }
@@ -728,12 +729,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       // provider-tee: a verify() entry carries `tcb_grace: true` when G4 accepted that machine only through the
       // policy's grace period (idyl-protocol's evalTcb / evalSnpTcb result `grace`); absent or anything else = not in
       // grace. Counted per answer that uses such a machine; health warns while one was used recently.
-      if (enclave?.tcb_grace === true) {
-        tcbGraceAt = now();
-        const until = enclave.tcb_grace_until;
-        if (Number.isSafeInteger(until) && until > 0) tcbGraceUntil = tcbGraceUntil === null || until < tcbGraceUntil || tcbGraceUntil < now() ? until : tcbGraceUntil;
-        alert('tcb_grace');
-      }
+      noteGrace(enclave);
       // R-B2 estimate: our own count with the chosen route's tokenizer (the reservation used the largest count).
       try {
         ctx.counted.input_tokens = await bounded(() => providers.countInput(route, upstream), t.providerCall, ac.signal);
@@ -746,6 +742,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
   }
 
+  function noteGrace(enclave) {
+    if (enclave?.tcb_grace !== true) return;
+    tcbGraceAt = now();
+    const until = enclave.tcb_grace_until;
+    if (Number.isSafeInteger(until) && until > 0) tcbGraceUntil = tcbGraceUntil === null || until < tcbGraceUntil || tcbGraceUntil < now() ? until : tcbGraceUntil;
+    alert('tcb_grace');
+  }
+
   async function forward(ctx, offering, route, enclave, upstream, ac, abort, getCut) {
     const { fsm, out, requestId } = ctx;
     ctx.route = route;
@@ -756,8 +760,19 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     // provider-tee (R-B6): chat gets this same key id and refuses before the POST if a ban moved the account meanwhile,
     // so the recorded id is always the key that was used.
     ctx.providerKeyId = providers.keyIdFor?.(route, ctx.accountId) ?? null;
-    ledger.markForwarded(requestId, { route_id: route.id, provider: route.provider, provider_key_id: ctx.providerKeyId });
-    ctx.forwarded = true;
+    // A route that says when it sends (marksSend: it may still wait for a new session) calls it directly before the first byte, so
+    // that a crash before then finds a request that was never forwarded (R-B4 a: refunded in full).
+    let markError = null;
+    const mark = () => {
+      if (ctx.forwarded) return;
+      try {
+        ledger.markForwarded(requestId, { route_id: route.id, provider: route.provider, provider_key_id: ctx.providerKeyId });
+      } catch (e) {
+        throw (markError = e);
+      }
+      ctx.forwarded = true;
+    };
+    if (providers.marksSend?.(route) !== true) mark();
     fsm.to(S.Forwarding);
 
     const firstTimer = setTimeout(() => abort(ERR.FIRST_TOKEN_TIMEOUT), t.firstToken);
@@ -775,6 +790,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     let final = null;
     let providerError = null;
     let streamed = false;
+    let waited = false; // part of the first-token time went by waiting for a new session: says nothing about the provider's speed
     let iter = null;
     let completed = false;
     const startStreaming = () => {
@@ -795,7 +811,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         else ac.signal.addEventListener('abort', armDeadline, { once: true });
       });
       try {
-        iter = providers.chat(route, upstream, ac.signal, enclave, { account_id: ctx.accountId, key_id: ctx.providerKeyId ?? undefined, input_tokens: ctx.counted.input_tokens })[Symbol.asyncIterator]();
+        iter = providers.chat(route, upstream, ac.signal, enclave, { account_id: ctx.accountId, key_id: ctx.providerKeyId ?? undefined, input_tokens: ctx.counted.input_tokens, waitMs: RENEWAL_WAIT_MS, onSend: mark })[Symbol.asyncIterator]();
       } catch (e) {
         throw fromProvider(e);
       }
@@ -811,6 +827,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
           break;
         }
         const ev = step.value;
+        if (ev?.type === 'delta' || ev?.usage) mark(); // an answer without a mark cannot be: never served uncharged
         if (ev?.type === 'final') {
           final = { ...ev, usage: safeUsage(ev.usage) };
           if (ev.usage && !final.usage) counters.inc('usage_malformed');
@@ -820,6 +837,12 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
           // below)
           ctx.toolCoverage = P.TOOL_COVERAGE.includes(ev.tool_coverage) ? ev.tool_coverage : null;
           continue;
+        }
+        if (ev?.type === 'waiting') waited = true;
+        // sent on the provider's next session: its check is the one this answer's evidence names (R-K2)
+        if (ev?.type === 'enclave' && ev.enclave) {
+          ctx.enclave = ev.enclave;
+          noteGrace(ev.enclave);
         }
         if (ev?.type !== 'delta') continue;
         // R-B2 (estimate input): everything the provider generated counts, also what arrives after a cut; a chunk
@@ -835,6 +858,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         ctx.firstTokenAt ??= now(); // R-C3 speed sample (route-speed.js)
       }
     } catch (e) {
+      if (markError) throw markError; // the ledger refused the mark: nothing was sent
       if (!e?.fromProvider) throw e; // a gateway-side failure: internalEnd, after the finally aborted upstream
       providerError = PROVIDER_CODES.has(e.code) ? e.code : 'error';
       const billed = safeUsage(e.usage); // U1: a malformed usage counts as absent
@@ -857,7 +881,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const cutReason = getCut();
     // E5 (provider-tee): the R-B3 first-token timeout, reported by the signal given to chat (provider-tee: once per
     // request, its source)
-    if (cutReason === ERR.FIRST_TOKEN_TIMEOUT) reportSlow(route, ac.signal);
+    if (cutReason === ERR.FIRST_TOKEN_TIMEOUT && !waited) reportSlow(route, ac.signal);
     // A complete answer with no delta (an empty answer) is still an answer: Forwarding → Streaming → end.
     if (!streamed && final && completed && !providerError && !cutReason) startStreaming();
     // v0.14: why the model stopped, as the last data frame of a complete answer (known words only)
@@ -1443,7 +1467,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       session_ttl_ms: SESSION_TTL_MS, active_api_keys: API_KEYS_ACTIVE_MAX, ...(apiUrl() ? { api_url: apiUrl() } : {}),
     }),
   };
-  // v0.12: crypto top-ups. Session only (SESSION_OPS). Without them the page keeps its "Request balance" flow.
+  // v0.12: crypto top-ups. Session only (SESSION_OPS). Without them the page says that adding funds is not available.
   for (const op of P.TOPUP_OPS) {
     ACCOUNT_READS[op] = async (account, p, _cred, peer) => {
       if (topup && op === 'topup.address' && termsVersion && !acceptedOf(termsVersion, (await ledger.account(account.id))?.terms).top_up) throw Object.assign(new Error('terms'), { code: 'terms_required' });
@@ -1654,6 +1678,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     publicStatus,
     plainAuth,
     offers: (id) => catalog.has(id),
+    /** Whether somebody could top up right now: what a refusal for a low balance tells to do. */
+    topupsNow: () => topup?.takes() ?? false,
     /** R-P7: the per-account request limit, for the OpenAI-compatible API's x-ratelimit headers. */
     rateLimit: { perMinute: API_KEYS_REQUESTS_PER_MINUTE, burst: keysLimiter.capacity, refillPerSec: keysLimiter.refillPerSec },
     drain,

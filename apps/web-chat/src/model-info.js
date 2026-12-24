@@ -48,17 +48,6 @@ export const BRAIN_PATHS = Object.freeze([
   'M6.004 5.125a4 4 0 0 0-2.526 5.77',
 ]);
 
-/**
- * Tokens per second, or null when nothing was measured: the median of the offering's route, the slowest one when several
- * can serve, so it is never promised faster than it may be. Routes as the catalog sends them ({ p50_tps }) or as Desktop keeps them ({ p50 }).
- */
-export function speedOf(o) {
-  const all = (Array.isArray(o?.routes) ? o.routes : []).map((r) => r?.p50_tps ?? r?.p50);
-  return all.length && all.every((n) => Number.isSafeInteger(n) && n > 0) ? Math.min(...all) : null;
-}
-export const speedText = (n) => (n ? `${n} tok/s` : '');
-export const SPEED_NOTE = 'Typical measured speed of an answer, in tokens per second. A single answer can be slower or faster.';
-
 /** The model's name: "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214-fast", "deepseek-v4.1-flash-1214-unrestricted". The standard tier is not named. */
 export const modelName = (o) => `${o?.model || o?.id || ''}${o?.tier && o.tier !== 'standard' ? `-${o.tier}` : ''}`;
 

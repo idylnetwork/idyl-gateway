@@ -25,7 +25,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkCompose, composeDigest, composeCodeSha256, parseProviderPrices } from '../../services/gateway-tee/src/env.js';
 import { mailerConfigProblem } from '../../services/gateway-tee/src/mailer.js';
-import { topupConfigProblem } from '../../services/gateway-tee/src/topup/config.js';
+import { topupConfigProblem, isSmallOrder } from '../../services/gateway-tee/src/topup/config.js';
 import { googleConfigProblem } from '../../services/gateway-tee/src/google.js';
 import { mainName, extraNames } from '../../services/gateway-tee/src/extra-names.js';
 import { plainApiOf } from '../../services/gateway-tee/src/plain-api.js';
@@ -231,6 +231,7 @@ export async function checkGatewayConfig(config, { rehearsal = false, prices = n
   if (google) problems.push(google);
   const topup = topupConfigProblem(config); // topup_bad
   if (topup) problems.push(topup);
+  else if (config.topup) problems.push(...topupValueProblems(config));
   try {
     (await import('../../services/gateway-tee/src/routing.js')).routePreferenceOf(config);
   } catch (e) {
@@ -243,6 +244,26 @@ export async function checkGatewayConfig(config, { rehearsal = false, prices = n
   if (noPrices) (rehearsal && noPrices.startsWith('prices_missing') ? skipped : problems).push(noPrices);
   else if (routes.length > 0 && unsold.length === 0 && !problems.some((p) => p.startsWith('catalog_route_unknown'))) problems.push(...(await catalogCostProblems(config, prices)));
   return { problems, skipped };
+}
+
+/** The first day the Terms for crypto payments could be in force: before it they were drafts. */
+const TERMS_SINCE = '2026-12-23';
+/** Not a key somebody made: a point of small order, few different bytes, or bytes that count up or down. */
+export function isMadeUpKey(hex) {
+  const b = Buffer.from(hex, 'hex');
+  const step = (b[1] - b[0]) & 255;
+  return isSmallOrder(hex) || new Set(b).size < 16 || b.every((x, i) => i === 0 || ((x - b[i - 1]) & 255) === step);
+}
+/** What boot cannot tell from the right values of crypto top-ups, but no release has. */
+function topupValueProblems({ topup: t, terms_version: terms }) {
+  const bad = (what) => `topup_value_bad: ${what}`;
+  const host = new URL(t.url).hostname;
+  return [
+    ...(isPlaceholderHost(host) || !domainOf({ domain: host }) ? [bad(`url: ${host.slice(0, 80)} is a placeholder, an address or no plain DNS name`)] : []),
+    ...(/^ck_[0-9a-f]{16}$/.test(t.key_id) ? [] : [bad('key_id: the service makes ck_ and 16 hex')]), // never its text: a secret pasted here by mistake must not be printed
+    ...[['answer_key', t.answer_key], ...t.manifest_keys.map((k, i) => [`manifest_keys[${i}]`, k.key])].filter(([, k]) => isMadeUpKey(k)).map(([n]) => bad(`${n}: a made-up key`)),
+    ...(/^\d{4}-/.test(terms ?? '') && terms < TERMS_SINCE ? [`terms_version_bad: ${terms} is before ${TERMS_SINCE}: no Terms for crypto payments were in force then`] : []),
+  ];
 }
 
 /** The anchor's measured config (attested mode) is ready, and pins the gateway's release keys. */

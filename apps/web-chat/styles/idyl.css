@@ -104,7 +104,6 @@ a { color: inherit; text-decoration: none; }
 
 /* Status tags */
 .tag { font: 500 10.5px/1 var(--font-mono); letter-spacing: .1em; text-transform: uppercase; padding: 5px 8px; border-radius: 5px; border: 1px solid var(--line-strong); color: var(--bone-2); }
-.tag.beta { color: var(--meadow); border-color: rgba(127,227,160,.35); }
 .tag.devnet { color: var(--dusk); border-color: rgba(142,156,255,.35); }
 .tag.roadmap { color: var(--gold); border-color: rgba(242,184,91,.35); }
 

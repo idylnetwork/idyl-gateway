@@ -62,50 +62,53 @@ export function keysScreen({ api, ui }, data, refresh) {
 
   function create(d) {
     if (d.active >= d.max_active) return card('Create a key', note(`You have ${d.active} active keys, the most an account can have. Revoke one to create another.`));
-    const box = card('Create a key', keyForm({
+    const form = () => card('Create a key', keyForm({
       id: 'new-key', action: 'Create key', send: api.createKey,
       done: (k) => {
         const title = h('h2', { tabindex: -1, text: 'Copy your key now' });
         box.replaceChildren(title, h('p', { text: 'You see it only this once. IDYL keeps a fingerprint of it, not the key. Anyone who has the key can spend your balance, so store it like a password.' }),
-          h('div', { class: 'ac-newkey' }, code(k.key)),
-          h('button', { type: 'button', class: 'btn-gold btn-sm', onclick: refresh, text: 'I have saved it' }));
+          h('div', { class: 'ac-newkey', dataset: { hold: '' } }, code(k.key)),
+          h('button', { type: 'button', class: 'btn-gold btn-sm', onclick: () => { box.replaceChildren(...form().childNodes); refresh(); }, text: 'I have saved it' }));
         title.focus();
       },
     }));
+    const box = form();
     return box;
   }
 
   function list(d) {
-    const error = h('div');
-    const edit = h('div');
+    // looked up when used: a row drawn later stands beside the first ones
+    const error = () => document.querySelector('#key-error');
+    const edit = () => document.querySelector('#key-edit');
     async function revoke(k, btn) {
       if (!globalThis.confirm(`Revoke “${k.label}”? Programs that use this key stop working at once. You can’t undo this.`)) return;
       btn.disabled = true;
       const r = await api.revokeKey(k.id);
       if (guard(r)) return;
-      if (r.data) return refresh();
+      if (r.data) return refresh((now) => ({ ...now, active: now.active - 1, keys: now.keys.map((x) => (x.id === k.id ? { ...x, revoked: true } : x)) }));
       btn.disabled = false;
-      error.replaceChildren(problem(r));
+      error().replaceChildren(problem(r));
     }
     const change = (k) => {
-      edit.replaceChildren(h('h3', { text: `Change “${k.label}”` }), keyForm({
-        id: 'edit-key', name: k.label, limit: k.limit_micro, action: 'Save', send: (label, limit) => api.updateKey(k.id, label, limit), done: refresh, cancel: () => edit.replaceChildren(),
+      edit().replaceChildren(h('h3', { text: `Change “${k.label}”` }), keyForm({
+        id: 'edit-key', name: k.label, limit: k.limit_micro, action: 'Save', send: (label, limit) => api.updateKey(k.id, label, limit),
+        done: ({ label, limit_micro }) => { edit().replaceChildren(); refresh((now) => ({ ...now, keys: now.keys.map((x) => (x.id === k.id ? { ...x, label, limit_micro } : x)) })); }, cancel: () => edit().replaceChildren(),
       }));
-      edit.querySelector('input').focus();
+      edit().querySelector('input').focus();
     };
     const active = d.keys.filter((k) => !k.revoked);
     const revoked = d.keys.filter((k) => k.revoked);
     const spent = (k) => `${fmtMicro(k.spent_micro)}${k.limit_micro === null ? '' : ` of ${fmtMicro(k.limit_micro)}`}`;
-    return card('Your keys', error,
+    return card('Your keys', h('div', { id: 'key-error' }),
       active.length ? table('Your API keys', ['Name', 'Created', 'Last used', 'Spent this month', 'Actions'], active.map((k) => [
         k.label, when(k.created_at), k.last_used_at ? when(k.last_used_at) : 'Never', h('span', { class: k.limit_micro !== null && k.spent_micro >= k.limit_micro ? 'ac-warn' : '', text: spent(k) }),
         h('span', { class: 'ac-actions' },
-          h('button', { type: 'button', class: 'btn-ghost btn-sm', 'aria-label': `Change ${k.label}`, onclick: () => change(k), text: 'Change' }),
-          h('button', { type: 'button', class: 'btn-ghost btn-sm', 'aria-label': `Revoke ${k.label}`, onclick: (ev) => revoke(k, ev.target), text: 'Revoke' })),
+          h('button', { type: 'button', class: 'btn-ghost btn-sm', 'aria-label': `Change ${k.label}`, dataset: { key: k.id, limit: k.limit_micro ?? '' }, onclick: () => change(k), text: 'Change' }),
+          h('button', { type: 'button', class: 'btn-ghost btn-sm', 'aria-label': `Revoke ${k.label}`, dataset: { key: k.id }, onclick: (ev) => revoke(k, ev.target), text: 'Revoke' })),
       ])) : note('You have no active keys.'),
-      edit,
-      active.length ? note('A new month starts on the first day at 00:00 UTC.') : null,
-      revoked.length ? h('details', { class: 'ac-revoked' }, h('summary', { text: `Revoked keys (${revoked.length})` }), table('Revoked API keys', ['Name', 'Created', 'Last used'], revoked.map((k) => [k.label, when(k.created_at), k.last_used_at ? when(k.last_used_at) : 'Never']))) : null);
+      h('div', { id: 'key-edit' }),
+      active.length ? note('A new month starts on the first day at 00:00 UTC.') : h('div', { hidden: true }),
+      revoked.length ? h('details', { class: 'ac-revoked' }, h('summary', { text: `Revoked keys (${revoked.length})` }), table('Revoked API keys', ['Name', 'Created', 'Last used'], revoked.map((k) => [k.label, when(k.created_at), k.last_used_at ? when(k.last_used_at) : 'Never']))) : h('div', { hidden: true }));
   }
 
   const direct = (url) => card('Direct API',

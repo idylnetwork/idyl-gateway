@@ -3,7 +3,14 @@ html, body { height: 100%; }
 [hidden] { display: none !important; }
 body { overflow: hidden; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+/* The focus ring is for the keyboard. Browsers also show it on a list or a text field after a click (dom.js installInputMark). */
+:root:is([data-input=mouse], [data-input=touch], [data-input=pen]) :focus-visible { outline: none !important; }
+:root:is([data-input=mouse], [data-input=touch], [data-input=pen]) :is(.wc-si-email, .ac-field, .ac-filters, .tu-fields) :is(input, select):focus:not([aria-invalid=true]) { border-color: #768193; }
+:root[data-input=keys] .wc-composer:has(textarea:focus) { border-color: var(--bone-2); }
 @media (scripting: none) { .wc-boot { display: none; } }
+.wc-late { visibility: hidden; font-size: 13px; animation: wc-late 0s 20s forwards; } /* for a load that never ends */
+@keyframes wc-late { to { visibility: visible; } }
+.wc-fatal .btn-ghost { margin-top: 16px; }
 .wc-fatal { margin: 20vh auto; text-align: center; color: var(--mute); }
 .wc { height: 100dvh; display: flex; flex-direction: column; }
 .wc-sim { flex: none; padding: 6px 16px; background: rgba(142,156,255,.12); border-bottom: 1px solid rgba(142,156,255,.35); color: var(--dusk); font: 500 12px/1.4 var(--font-mono); text-align: center; }
@@ -60,7 +67,6 @@ body { overflow: hidden; }
 .wc-icon circle { stroke: none; fill: var(--gold); }
 .btn-gold, .btn-ghost { border-radius: 10px; font-weight: 550; }
 .btn-sm { height: 36px; }
-.tag.beta { color: var(--gold); border-color: #f2bf723d; font-size: 10px; padding: 4px 6px; }
 .wc-link:hover { text-decoration: underline; }
 .wc-app { flex: 1; min-height: 0; display: grid; grid-template-columns: 236px minmax(0, 1fr); }
 .wc-side {
@@ -113,6 +119,7 @@ body { overflow: hidden; }
 .wc-balance { color: var(--mute); gap: 8px; font-size: 13.5px; }
 .wc-balance strong { color: var(--bone); font-weight: 550; }
 .wc-balance::after { content: '›'; font-size: 18px; line-height: 1; }
+.wc-old { color: #e1ccac; font-size: 12px; }
 .wc-balance:hover, .wc-balance:hover strong { color: var(--gold); }
 .wc-top-right .btn-gold { height: 32px; color: var(--gold); background: #f2bf7211; border: 1px solid #f2bf722b; }
 .wc-top-right .btn-gold:hover { background: #f2bf7222; }
@@ -153,7 +160,7 @@ body { overflow: hidden; }
 .wc-notice button { margin-left: auto; }
 
 @media (min-width: 761px) {
-  .wc-app.is-chat .wc-side :is(.wc-word, .beta, .ac-nav span) { display: none; }
+  .wc-app.is-chat .wc-side :is(.wc-word, .ac-nav span) { display: none; }
   .wc-app.is-chat .wc-side .wc-resources a::after { display: none; }
   .wc-app.is-chat .wc-side :is(.wc-brand, .ac-nav a) { justify-content: center; padding: 0; }
 }
@@ -168,7 +175,7 @@ body { overflow: hidden; }
   .wc-app, .wc-app.is-chat { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .wc-side, .wc-app.is-chat .wc-side { grid-template-columns: 44px minmax(0, 1fr) 40px; grid-template-rows: auto; min-height: max-content; border: 0; border-bottom: 1px solid var(--line); }
   .wc-brand { padding: 0 6px; height: 52px; }
-  .wc-word, .wc-brand .beta, .wc-history-title, .wc-convs:empty::before, .ac-nav a[data-section="limits"]::before { display: none; }
+  .wc-word, .wc-history-title, .wc-convs:empty::before, .ac-nav a[data-section="limits"]::before { display: none; }
   .wc-expand { display: grid; place-items: center; grid-area: 1 / 3; color: var(--bone); background: transparent; border: 0; height: 52px; }
   .ac-nav, .wc-resources { flex-direction: row; padding: 0; margin: 0; align-items: center; }
   .ac-nav { grid-area: 1 / 2; min-height: 52px; overflow-x: auto; scrollbar-width: none; }
@@ -323,6 +330,16 @@ body { overflow: hidden; }
 .wc-score { display: inline-flex; flex: none; align-items: center; gap: 4px; min-width: 32px; color: #6fb1ea; font: 500 11.5px/1 var(--font-ui); font-variant-numeric: tabular-nums; cursor: default; }
 .wc-score::after { content: attr(data-n); }
 .wc-score svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.wc-copyable { min-width: 0; font: 450 12px/1.4 var(--font-mono); }
+.wc-copyable small { font: 450 12px/1.4 var(--font-ui); color: var(--gold); }
+.wc-copy { position: relative; max-width: 100%; padding: 0; border: 0; background: none; color: var(--mute); font: inherit; text-align: inherit; cursor: pointer; }
+.wc-copy::after { content: ''; position: absolute; inset: -9px -8px -14px; } /* room for a finger, without a higher row */
+.wc-copy code { padding: 0; border: 0; background: none; font: inherit; color: inherit; overflow-wrap: anywhere; }
+.wc-copy-end { white-space: nowrap; }
+.wc-copy-icon { display: inline-block; width: 13px; height: 13px; margin-left: 6px; vertical-align: -2px; }
+.wc-copy-icon svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.wc-copy:hover { color: var(--bone-2); }
+.wc-copy.is-copied .wc-copy-icon { color: var(--meadow); }
 .wc-tip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: min(280px, calc(100vw - 16px)); padding: 8px 11px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--ink-800); color: var(--bone); font: 450 12.5px/1.45 var(--font-ui); box-shadow: var(--shadow-lift); pointer-events: none; z-index: 50; }
 .wc-sel:has(#cap) { flex: none; order: -2; }
 #cap { padding-left: 28px; }

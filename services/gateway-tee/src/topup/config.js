@@ -5,15 +5,19 @@
 //
 //   "topup": {
 //     "url": "https://pay.example.com", "key_id": "<the service's API key id>", "environment": "mainnet",
+//     "answer_key": "<the ed25519 public key the service signs its answers with, 64 hex>",
 //     "manifest_keys": [{ "key": "<ed25519 public key, 64 hex>" }],   (a replaced key stays for ever, with "families": { "evm": n, ... }: it proves only indexes below n)
 //     "limits": { "single_usd_micro": n | "none", "account_day_usd_micro": n | "none", "total_day_usd_micro": n | "none" (what is credited in 24 h; "none" is written
-//       out, a missing one refuses boot, and it needs "final_only": true), "take_back_day_usd_micro": n (what is taken back in 24 h; at least single_usd_micro, unless that is "none"), "new_addresses_day": n,
+//       out, a missing one refuses boot, and it needs "final_only": true or "before_final"), "take_back_day_usd_micro": n (what is taken back in 24 h; at least what can have been
+//       credited before it was final: network_usd_micro of "before_final" times the networks, without it single_usd_micro), "new_addresses_day": n,
 //       "reserved_addresses_day": n (of them, kept for accounts that have paid or have a balance), "account_addresses_day": n, "peer_addresses_day": n (per network of a connection),
 //       "wide_addresses_day": n (per IPv4 /24 or IPv6 /48; neither of the two counts for accounts that have paid or have a balance),
 //                 "min_usd_micro": n, "dust_usd_micro": n, "account_small_credits_day": n, "small_credits_day": n },
 //     "alarms": { "single_usd_micro": n, "hour_usd_micro": n, "day_usd_micro": n }   (from here on a person is told at once; nothing waits for that)
 //     "stable_deviation_permille": 20,
-//     "final_only": true   (optional: nothing is credited before the service says that the payment is final)
+//     "final_only": true   (optional: nothing is credited before the service says that the payment is final), or instead of it
+//     "before_final": { "account_usd_micro": n, "network_usd_micro": n }   (credited and not final at any time: of one account on all networks together, and on one
+//       network of all accounts; a payment that does not fit waits and is credited whole once it is final. Neither of the two: only the limits above bound it)
 //     "networks": [{ "network": "base", "name": "Base", "family": "evm", "chain_id": 8453,
 //       "assets": [{ "asset": "USDC", "contract": "0x…", "decimals": 6, "stable": true },
 //                  { "asset": "ETH", "contract": null, "decimals": 18, "stable": false, "max_rate_usd": 20000 }] }]
@@ -48,12 +52,28 @@ const only = (o, ...keys) => plain(o) && Object.keys(o).every((k) => keys.includ
 const int = (v, min, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(v) && v >= min && v <= max;
 const ID = /^[a-z][a-z0-9-]{0,31}$/;
 
+/** The points of small order, by their y (little-endian, the sign bit cleared), the two encodings above p included: under such
+ * a "key" anybody can make signatures that verify. No other y has one: the other small-order points plus p need more than 255 bits. */
+const SMALL_ORDER = new Set([
+  '00'.repeat(32), `01${'00'.repeat(31)}`,
+  '26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05', 'c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a',
+  `ec${'ff'.repeat(30)}7f`, `ed${'ff'.repeat(30)}7f`, `ee${'ff'.repeat(30)}7f`,
+]);
+/** hex: an ed25519 public key, 64 lower-case hex. */
+export function isSmallOrder(hex) {
+  const b = Buffer.from(hex, 'hex');
+  b[31] &= 0x7f;
+  return SMALL_ORDER.has(b.toString('hex'));
+}
+
 /** What is wrong with the measured config's `topup` (boot and check-release.mjs), or null (also when it is absent). */
 export function topupConfigProblem(config) {
   const t = config?.topup;
   if (t === undefined) return null;
   const bad = (what) => `topup_bad: ${what}`;
-  if (!only(t, 'url', 'key_id', 'environment', 'manifest_keys', 'limits', 'alarms', 'stable_deviation_permille', 'final_only', 'networks')) return bad('unknown field, or not an object');
+  const open = plain(t) ? [['url', t.url], ['key_id', t.key_id], ['answer_key', t.answer_key], ...(Array.isArray(t.manifest_keys) ? t.manifest_keys : []).map((k, i) => [`manifest_keys[${i}].key`, k?.key])].filter(([, v]) => typeof v === 'string' && v.startsWith('<')).map(([k]) => k) : [];
+  if (open.length) return bad(`still open: ${open.join(', ')} (deploy/launch/topups-on.mjs puts them in)`);
+  if (!only(t, 'url', 'key_id', 'answer_key', 'environment', 'manifest_keys', 'limits', 'alarms', 'stable_deviation_permille', 'final_only', 'before_final', 'networks')) return bad('unknown field, or not an object');
   let u = null;
   try {
     u = new URL(t.url);
@@ -63,6 +83,10 @@ export function topupConfigProblem(config) {
   if (t.environment !== 'mainnet' && t.environment !== 'testnet') return bad('environment must be mainnet or testnet');
   const keys = t.manifest_keys;
   if (!Array.isArray(keys) || keys.length < 1 || keys.length > 16 || !keys.every((k) => only(k, 'key', 'families') && typeof k.key === 'string' && /^[0-9a-f]{64}$/.test(k.key))) return bad('manifest_keys: ed25519 public keys, 64 lower-case hex');
+  if (typeof t.answer_key !== 'string' || !/^[0-9a-f]{64}$/.test(t.answer_key)) return bad('answer_key: the ed25519 public key the payment service signs its answers with, 64 lower-case hex');
+  const weak = [['answer_key', t.answer_key], ...keys.map((k, i) => [`manifest_keys[${i}]`, k.key])].find(([, k]) => isSmallOrder(k));
+  if (weak) return bad(`${weak[0]}: a point of small order, no key: anybody could sign for it`);
+  if (keys.some((k) => k.key === t.answer_key)) return bad('answer_key: is a manifest key; the service has a key of its own for its answers');
   if (new Set(keys.map((k) => k.key)).size < keys.length) return bad('manifest_keys: a key twice');
   if (keys.filter((k) => !Object.hasOwn(k, 'families')).length !== 1) return bad('manifest_keys: exactly one key without families, the active one');
   if (!keys.every((k) => !Object.hasOwn(k, 'families') || (plain(k.families) && Object.entries(k.families).every(([f, n]) => FAMILIES.includes(f) && int(n, 0))))) return bad('manifest_keys: families of a replaced key: how many of its addresses may be proven, by family');
@@ -70,9 +94,16 @@ export function topupConfigProblem(config) {
   if (!only(l, 'single_usd_micro', 'account_day_usd_micro', 'total_day_usd_micro', 'take_back_day_usd_micro', 'new_addresses_day', 'reserved_addresses_day', 'account_addresses_day', 'peer_addresses_day', 'wide_addresses_day', 'min_usd_micro', 'dust_usd_micro', 'account_small_credits_day', 'small_credits_day')) return bad('limits');
   const caps = CAPS.map((k) => (l[k] === NO_CAP ? Infinity : int(l[k], 1) ? l[k] : NaN));
   if (!(caps[0] <= caps[1] && caps[1] <= caps[2])) return bad('limits: single, account_day and total_day are each whole micro-USD or "none", with 0 < single <= account_day <= total_day');
-  if (caps.includes(Infinity) && t.final_only !== true) return bad('limits: "none" needs final_only: true, so that nothing is credited without a bound before it is final');
-  // a credit larger than this could never be taken back. With "none" nothing is credited before it is final (above), so nothing is taken back
-  if (!int(l.take_back_day_usd_micro, caps[0] === Infinity ? 1 : caps[0])) return bad('limits.take_back_day_usd_micro: whole micro-USD, at least single_usd_micro');
+  if (t.final_only !== undefined && typeof t.final_only !== 'boolean') return bad('final_only must be true or false');
+  const early = t.before_final;
+  if (early !== undefined) {
+    if (t.final_only === true) return bad('before_final and final_only: true contradict each other');
+    if (!only(early, 'account_usd_micro', 'network_usd_micro') || !int(early.account_usd_micro, 1) || !int(early.network_usd_micro, early.account_usd_micro)) return bad('before_final: whole micro-USD, 0 < account_usd_micro <= network_usd_micro');
+  }
+  if (caps.includes(Infinity) && t.final_only !== true && early === undefined) return bad('limits: "none" needs final_only: true or before_final, so that nothing is credited without a bound before it is final');
+  // everything credited before it was final can be taken back within a day; with final_only there is nothing to take back
+  const most = early ? early.network_usd_micro * (Array.isArray(t.networks) ? t.networks.length : 1) : caps[0] === Infinity ? 1 : caps[0];
+  if (!int(l.take_back_day_usd_micro, most)) return bad(`limits.take_back_day_usd_micro: whole micro-USD, at least ${early ? 'before_final.network_usd_micro times the number of networks' : 'single_usd_micro'}`);
   const al = t.alarms;
   if (!only(al, 'single_usd_micro', 'hour_usd_micro', 'day_usd_micro') || !int(al.single_usd_micro, 1) || !int(al.hour_usd_micro, 1) || !int(al.day_usd_micro, al.hour_usd_micro)) return bad('alarms: whole micro-USD, single, and 0 < hour <= day');
   if (!int(l.new_addresses_day, 1, 1_000_000)) return bad('limits.new_addresses_day');
@@ -80,7 +111,6 @@ export function topupConfigProblem(config) {
   if (!int(l.dust_usd_micro, 1) || !int(l.min_usd_micro, l.dust_usd_micro) || l.min_usd_micro > caps[0]) return bad('limits: whole micro-USD with 0 < dust <= min <= single');
   if (!int(l.account_small_credits_day, 1) || !int(l.small_credits_day, l.account_small_credits_day, 100_000)) return bad('limits: 0 < account_small_credits_day <= small_credits_day <= 100000');
   if (!int(t.stable_deviation_permille, 1, 100)) return bad('stable_deviation_permille must be 1-100');
-  if (t.final_only !== undefined && typeof t.final_only !== 'boolean') return bad('final_only must be true or false');
   if (!Array.isArray(t.networks) || t.networks.length < 1 || t.networks.length > P.TOPUP.NETWORKS_MAX) return bad('networks');
   const seen = new Set();
   for (const n of t.networks) {

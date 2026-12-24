@@ -1,21 +1,20 @@
 // The page's window: sign-in, the sections (account-view.js), conversations, the composer, answers with their label and evidence, and the
 // "Verify this page" panel. DOM nodes only (no innerHTML anywhere; the page's CSP has Trusted Types with no policy, so
 // a string can never become HTML). Answers render with Desktop's Markdown renderer (markdown.js, a byte-identical
-// copy). Session: this tab's memory and sessionStorage only (gone when the tab closes); never a cookie.
+// copy). The sign-in stays in this browser until the gateway ends it, or in this tab only (session.js); never a cookie.
 import { createWebGateway } from './gateway.js';
 import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan } from './chat.js';
 import { openHistory, memoryHistory, titleOf } from './history.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
-import { h, mark, $, fmtMicro, scoreBadge, installTips } from './dom.js';
-import { SPEED_NOTE, groupModels, modelName, scoreOf, speedOf, speedText } from './model-info.js';
+import { h, mark, $, fmtMicro, scoreBadge, installTips, installInputMark, focusAfterMouse } from './dom.js';
+import { groupModels, modelName, scoreOf } from './model-info.js';
 import { createAccountApi } from './account-api.js';
 import { createAccountView, SECTIONS, isSection, sectionOf } from './account-view.js';
 import { goToGoogle, googleOffered, takeAnswer } from './google.js';
 import { recordSignIn, signedInUnderTerms, signInTerms } from './legal.js';
+import { saveSession, loadSession, dropSession, bindToTab, stillKept, canKeep, keepSignIn, setKeepSignIn, followTabs } from './session.js';
 import * as T from './text.js';
-
-const SESSION_KEY = 'idyl.web.session';
 
 const short = (v, n = 10) => (typeof v === 'string' && v.length > n * 2 ? `${v.slice(0, n)}…${v.slice(-6)}` : String(v ?? '—'));
 const capText = (c) => (c === NO_LIMIT ? 'No limit' : `${fmtMicro(c)} cap`);
@@ -30,26 +29,23 @@ globalThis.idyl = Object.freeze({
 // ---- state ------------------------------------------------------------------------------------------------------
 const state = {
   gateway: null, gw: { state: 'checking', code: null, record: null },
-  session: null, account: null, topup: false, offerings: [], methods: ['wallet'],
+  session: null, account: null, topup: null /* balance can be added now; null = not known yet */, offerings: [], methods: ['wallet'],
   googleId: null, // Google's name for IDYL, from login.methods
   terms: undefined, // the version of the Terms in force, null = none, undefined = the gateway has not said yet
+  catalogRead: false, // the gateway has said (or failed to say) which models there are
+  sendLater: false, // Enter was pressed before the gateway was checked
+  signing: false, // a sign-in of this tab is under way
+  stay: false, // signed out in this tab: another tab's sign-in is offered, never taken unasked
+  balanceAt: null, balanceOld: false, balanceAsked: 0, // when the balance was read last; the last try failed; when that was
   unsaid: null, // why it did not say: the code of the last read of login.methods that failed
   history: null, kept: new Set(), convs: [], conv: null, pref: { offering: null, effort: null, cap: DEFAULT_CAP }, abort: null,
 };
 
-function loadSession() {
-  try {
-    const s = JSON.parse(globalThis.sessionStorage.getItem(SESSION_KEY) || 'null');
-    if (s && typeof s.session === 'string' && Number.isSafeInteger(s.expires_at) && s.expires_at > Date.now()) return s;
-  } catch { /* none */ }
-  return null;
-}
-function saveSession(s) {
-  state.session = s;
-  try { if (s) globalThis.sessionStorage.setItem(SESSION_KEY, JSON.stringify(s)); else globalThis.sessionStorage.removeItem(SESSION_KEY); } catch { /* memory only */ }
-}
 const credential = () => (state.session && state.session.expires_at > Date.now() ? { kind: 'session', value: state.session.session } : null);
 
+const BALANCE_EVERY = 30_000; // in Chat; the sections read it with their own data
+const PAYMENT_EVERY = 10_000; // while a payment is expected
+const FRESH_WAIT = 5_000; // a message waits this long at most for a balance that would shorten its answer
 const CATALOG_EVERY = 30_000; // prices follow the route in use, and a model that cannot be used now turns grey
 
 // ---- boot -------------------------------------------------------------------------------------------------------
@@ -64,39 +60,53 @@ function clearStrangeHash() {
 export async function start({ config, root = document.body }) {
   clearStrangeHash();
   installTips();
+  installInputMark();
   state.config = config;
   state.gateway = createWebGateway({ config });
   state.stored = await openHistory();
   state.history = keepHistory() ? state.stored : memoryHistory();
   state.session = loadSession();
   if (!state.session && wasUnsure()) state.leftText = T.SIGN_OUT_UNSURE; // reloaded before the gateway answered
-  state.api = createAccountApi({ gateway: state.gateway, credential });
+  tellTabs = followTabs({
+    onChange: followSignIn,
+    onEnded: ({ account_id, expires_at }) => {
+      const s = state.session;
+      if (s?.account_id === account_id && (expires_at === null || s.expires_at === expires_at)) leaveAccount(T.SIGNED_OUT_ELSEWHERE, { told: true });
+    },
+  });
+  state.api = createAccountApi({ gateway: state.gateway, credential, ready: () => verified.promise, onBalance: balanceRead });
   state.view = createAccountView({
     api: state.api,
     actions: {
-      signOut, signedOut: (text = T.refusalText('auth_failed')) => leaveAccount(text), openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory,
+      signOut, signedOut: (text = T.refusalText('auth_failed'), everywhere = false) => leaveAccount(text, { everywhere }), signInKept: () => !state.session?.tab, openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory,
       setAccount: (a) => { state.account = a; renderTop(); },
       setTopup: (on) => { state.topup = on; }, // drawn with the account, which comes right after
       setOfferings: (list) => { takeOfferings(list); renderComposer(); },
+      offerings: () => state.offerings,
       useModel: (id) => { state.pref.offering = id; state.pref.chosen = true; globalThis.location.hash = 'chat'; openConv(null); },
     },
     gatewayState: () => state.gw,
   });
   globalThis.addEventListener('hashchange', () => { clearStrangeHash(); if (!$('#app')?.hidden) showSection(); });
-  state.chat = createChat({ gateway: state.gateway, credential, balance: () => state.account?.balance_usd_micro ?? null });
+  state.chat = createChat({ gateway: state.gateway, credential, balance: () => state.account?.balance_usd_micro ?? null,
+    freshBalance: () => Promise.race([refreshAccount({ sending: true }).then((a) => a?.balance_micro ?? null), new Promise((r) => { setTimeout(r, FRESH_WAIT, null); })]),
+  });
   // The page's own first screen gives way to the same one; the animation goes on where it was.
   const began = orbit(root)?.startTime ?? null;
   root.replaceChildren(shell(config));
   const now = orbit(root);
   if (now && began !== null) now.startTime = began;
   if (await removeServiceWorkers()) return; // reloading without the worker
-  setInterval(() => { if (!document.hidden) refreshCatalog(); }, CATALOG_EVERY);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshCatalog(); });
+  setInterval(() => { followSignIn(); if (!document.hidden) refreshCatalog(); }, CATALOG_EVERY);
+  setInterval(watchBalance, PAYMENT_EVERY);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { followSignIn(); refreshCatalog(); if (state.account && !$('#view-chat').hidden) refreshAccount(); } }); // a sleeping tab may have missed a sign-out
   // Back from Google with the browser's button, to this page as it was left
   globalThis.addEventListener('pageshow', (ev) => {
+    if (ev.persisted) followSignIn();
     const google = ev.persisted && !credential() && state.gw.state === 'verified' ? takeAnswer() : null;
     if (google) renderSignIn(T.GOOGLE_TEXT[google.why ?? 'unfinished'], true);
   });
+  if (credential()) await openApp(); // signed in: the console at once, its answers as soon as the gateway is checked
   await verifyGateway();
 }
 
@@ -169,22 +179,31 @@ function takeOfferings(list) {
 const picked = () => state.offerings.find((o) => o.id === state.pref.offering);
 
 /** The catalog; signed in, with the prices of the routes this account may use. */
-const readCatalog = () => state.gateway.op('catalog', {}, credential() ? { credential: credential() } : {});
+const readCatalog = async () => ({ offerings: await state.api.catalog() });
 
 /** Reads the catalog again (prices follow the route in use) and shows it where it changed. Quiet: a failed read keeps the last one. */
 async function refreshCatalog() {
-  if (state.gw.state !== 'verified' || state.refreshing) return;
-  state.refreshing = true;
-  try {
-    const { session } = state;
-    const { offerings } = await readCatalog();
+  if (state.gw.state !== 'verified') return;
+  const { session } = state;
+  while (state.refreshing) {
+    if (state.refreshing.session === session) return state.refreshing.done;
+    await state.refreshing.done; // somebody else's prices: ours are read after them
+  }
+  const read = (state.refreshing = { session, done: null });
+  read.done = readCatalog().then(({ offerings }) => {
     const text = JSON.stringify(offerings.map((o) => ({ ...o, routes: undefined }))); // not the measured speeds
     if (state.session !== session || text === state.catalogText) return;
     state.catalogText = text;
     takeOfferings(offerings);
     state.view.setCatalog(offerings);
     renderComposer();
-  } catch { /* the next one */ } finally { state.refreshing = false; }
+  }).catch(() => { /* the next one */ }).finally(() => {
+    state.refreshing = null;
+    if (state.session !== session || state.catalogRead) return;
+    state.catalogRead = true;
+    renderComposer();
+  });
+  return read.done;
 }
 
 /** The ways to sign in and the Terms in force; never throws, one read at a time. */
@@ -195,44 +214,126 @@ const readSignIn = () => (signInRead ??= state.gateway.op('login.methods', {})
   .then((r) => { state.methods = r.methods; state.googleId = r.google_client_id ?? null; state.terms = r.terms_version ?? null; state.unsaid = null; }, (e) => { state.unsaid = e?.code || 'unknown'; })
   .finally(() => { signInRead = null; }));
 
+/** Resolves once the gateway is verified: nothing is asked before. */
+const verified = Promise.withResolvers ? Promise.withResolvers() : (() => { const d = {}; d.promise = new Promise((resolve) => { d.resolve = resolve; }); return d; })();
+
+let tellTabs = () => {};
+/** What another tab did with the browser's sign-in, and the end of this one's time. */
+function followSignIn() {
+  const s = state.session;
+  if (s && s.expires_at <= Date.now()) return leaveAccount(T.refusalText('auth_failed'));
+  if (s && !s.tab) {
+    const kept = stillKept(s);
+    if (kept === 'no') leaveAccount(T.SIGNED_OUT_ELSEWHERE, { told: true });
+    else if (kept === 'other') bindToTab(s); // another account now: this tab stays with its own, and the two never mix
+  } else if (!s && !state.signing && state.gw.state === 'verified') {
+    if (state.stay) return offerOther();
+    state.session = loadSession();
+    if (state.session) afterSignIn();
+  }
+}
+/** On the card after a sign-out in this tab: the sign-in another tab has kept, taken only by a click. */
+function offerOther() {
+  const box = $('#other-sign-in');
+  if (!box) return;
+  const there = state.stay && loadSession() !== null;
+  if (there === !box.hidden) return;
+  box.hidden = !there;
+  box.replaceChildren(...(there ? [T.OTHER_SIGN_IN, ' ', h('button', { type: 'button', class: 'wc-link', onclick: () => { state.stay = false; followSignIn(); }, text: T.OPEN_OTHER })] : []));
+}
+
 async function verifyGateway() {
   setGw({ state: 'checking' });
   try {
     const record = await state.gateway.verify();
     setGw({ state: 'verified', record });
+    verified.resolve();
   } catch (e) {
+    state.sendLater = false;
     setGw({ state: 'failed', code: e?.code || 'unknown' });
     return;
   }
-  try {
-    const signIn = readSignIn();
-    const cat = await readCatalog().finally(() => signIn);
-    takeOfferings(cat?.offerings || []);
-  } catch { takeOfferings([]); }
   const google = takeAnswer();
-  if (credential()) await afterSignIn();
-  else if (google?.token) await signInGoogle(google);
+  if (!state.session && !state.stay) state.session = loadSession(); // signed in in another tab meanwhile
+  if (credential()) {
+    readSignIn(); // for the card after a sign-out
+    return afterSignIn();
+  }
+  refreshCatalog();
+  await readSignIn();
+  if (credential()) return; // meanwhile, in another tab
+  if (google?.token) await signInGoogle(google);
   else renderSignIn(google && T.GOOGLE_TEXT[google.why], Boolean(google));
 }
 
-async function afterSignIn(created = false) {
-  try {
-    state.account = await state.gateway.op('account', {}, { credential: credential() });
-  } catch (e) {
-    if (e?.code === 'auth_failed') return leaveAccount(T.refusalText('auth_failed'));
-    state.account = null;
+/** The balance in the top line, read anew; null: no answer, or signed out (a refused sign-in is over). */
+async function refreshAccount({ sending = false } = {}) {
+  const { session, account: before } = state;
+  const r = await state.api.getAccount();
+  if (r.data?.balance_micro === 0 && state.session === session) { // what "Top up" can promise now
+    const t = await state.api.getTopup();
+    if (t.state === 'ok' && state.session === session) state.topup = t.data;
   }
-  recordSignIn(state.session.account_id, state.account?.terms, state.api.acceptTerms); // never holds up the sign-in
-  state.convs = await state.history.list(state.session.account_id);
+  if (state.session !== session) return null;
+  if (r.state === 'refused' && r.code === 'auth_failed') { leaveAccount(T.refusalText('auth_failed')); return null; }
+  if (r.data && state.account === before && (sending || !state.abort)) { // an answer being written says the newer balance itself
+    const by = before ? r.data.balance_micro - before.balance_usd_micro : 0;
+    state.account = { account_id: r.data.account_id, balance_usd_micro: r.data.balance_micro, login_methods: r.data.sign_in_methods };
+    renderTop();
+    if (by > 0) state.api.paymentArrived();
+    if (by) state.view.changed(r.data.balance_micro);
+  }
+  return r.data ?? null;
+}
+/** Every read of the account, whoever asked: an answer (ok), or none, and then what is on screen is marked as old. */
+function balanceRead(ok) {
+  const was = state.balanceOld;
+  state.balanceAsked = Date.now();
+  state.balanceOld = !ok;
+  if (ok) state.balanceAt = state.balanceAsked;
+  if (was !== state.balanceOld) renderTop();
+}
+/** In Chat no section reads the balance: a payment, or a charge from elsewhere, has to show up there too. */
+function watchBalance() {
+  if (document.hidden || !credential() || state.gw.state !== 'verified' || state.abort || $('#app').hidden) return;
+  const expected = state.api.paymentExpected();
+  const account = $('#view-account');
+  if (!account.hidden && (!expected || account.dataset.section === 'billing')) return; // Billing follows the payments itself
+  if (Date.now() - state.balanceAsked > (expected ? PAYMENT_EVERY : BALANCE_EVERY) - 1000) refreshAccount();
+}
+
+async function afterSignIn(created = false) {
+  const { session } = state;
+  state.stay = false;
+  if (created && !isSection(globalThis.location.hash)) globalThis.history.replaceState(null, '', '#billing'); // a new account has nothing yet: the first step is to top up
+  const opening = $('#app').hidden ? openApp() : null;
+  if (created) notice(T.RECOVERY_NOTICE);
+  const catalog = refreshCatalog();
+  const account = await refreshAccount();
+  await opening;
+  if (state.session !== session) return; // signed out meanwhile
+  recordSignIn(session.account_id, account?.terms, state.api.acceptTerms); // never holds up the sign-in
+  renderTop();
+  await catalog;
+  if (!state.sendLater || state.session !== session) return;
+  state.sendLater = false;
+  notice(null);
+  send();
+}
+
+/** The console with what this browser has: the account's own conversations. Everything else comes from the verified gateway. */
+async function openApp() {
+  const { session } = state;
   state.leftText = null;
   if (!state.leaving) signOutUnsure(false);
+  const convs = await state.history.list(session.account_id);
+  if (state.session !== session) return;
+  state.convs = convs;
   $('#signin').hidden = true;
   $('#app').hidden = false;
-  if (created) notice(T.RECOVERY_NOTICE);
-  refreshCatalog();
   renderTop();
   renderSide();
-  openConv(state.convs.reduce((a, c) => (a && a.updatedAt >= c.updatedAt ? a : c), null)?.id ?? null); // the latest, not the first pinned
+  openConv(convs.reduce((a, c) => (a && a.updatedAt >= c.updatedAt ? a : c), null)?.id ?? null); // the latest, not the first pinned
   showSection();
 }
 
@@ -369,7 +470,7 @@ function shell(config) {
     h('div', { id: 'app', class: 'wc-app', hidden: true },
       h('aside', { class: 'wc-side' },
         h('a', { class: 'wc-brand', href: '#home', 'aria-label': 'IDYL home' }, mark(32),
-          h('span', { class: 'wc-word', text: 'idyl' }), h('span', { class: 'tag beta', text: T.BETA_BADGE })),
+          h('span', { class: 'wc-word', text: 'idyl' })),
         toggle, sections,
         h('div', { id: 'side-chat', class: 'wc-side-chat', hidden: true },
           h('button', { class: 'wc-new', type: 'button', onclick: () => { openConv(null); $('#prompt').focus(); } }, icon('new'), 'New chat'),
@@ -404,13 +505,18 @@ function setGw(g) {
 
 function renderTop() {
   const a = state.account;
+  const old = state.balanceOld ? T.balanceOldText(state.balanceAt && new Date(state.balanceAt).toLocaleTimeString('en-US', { timeStyle: 'short' })) : null;
   $('#top').replaceChildren(
     h('div', { dataset: { gw: '' } }, gwChip()),
     h('div', { class: 'wc-top-right' },
-      h('a', { class: 'wc-balance', href: '#billing', title: 'Billing' }, 'Balance ', h('strong', { class: 'tnum', text: a ? fmtMicro(a.balance_usd_micro) : '—' })),
-      a && a.balance_usd_micro === 0 && state.topup ? h('a', { class: 'btn-gold btn-sm wc-add', href: '#billing', text: 'Add funds' }) : null,
-      a && a.balance_usd_micro === 0 && !state.topup ? h('a', { class: 'btn-gold btn-sm', href: T.betaMailUrl(a.account_id), text: 'Request beta access' }) : null));
+      h('a', { class: 'wc-balance', href: '#billing', title: old ?? 'Billing' }, 'Balance ', h('strong', { class: 'tnum', text: a ? fmtMicro(a.balance_usd_micro) : '—' }), old ? h('small', { class: 'wc-old', text: 'not updated' }) : null),
+      a && a.balance_usd_micro === 0 && !old && state.topup !== false && state.topup !== 'paused' ? h('a', { class: 'btn-gold btn-sm wc-add', href: '#billing', text: 'Top up' }) : null));
+  const empty = $('#no-funds'); // said before the first message is written, not after it was refused
+  empty.hidden = !old && a?.balance_usd_micro !== 0;
+  empty.replaceChildren(...(empty.hidden ? [] : old ? [old, ' ', h('button', { type: 'button', class: 'wc-link', onclick: (ev) => { ev.target.disabled = true; refreshAccount().then(renderTop); }, text: 'Try again' })]
+    : state.topup === 'paused' ? [`Your balance is $0.00. ${T.CREDIT_PAUSED} `, topUpLink('Billing')] : state.topup === false ? [`Your balance is $0.00. ${T.TOPUP_AWAY.split('. ')[0]}.`] : ['Your balance is $0.00. ', topUpLink('Top up'), ' to send your message.']));
 }
+const topUpLink = (text) => h('a', { class: 'wc-link', href: '#billing', text });
 
 /** The Sign out button: forget the sign-in here at once, then have the gateway end it and say if that is not sure. */
 async function signOut() {
@@ -439,17 +545,31 @@ function wasUnsure() {
   try { return globalThis.sessionStorage.getItem(UNSURE_KEY) !== null; } catch { return false; }
 }
 
-function leaveAccount(text = null) {
+/** The sign-in is over: this tab forgets it and all it showed, and the other tabs hear of it. `everywhere`: every sign-in of the account. */
+function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   closeMenu();
   state.leftText = text;
   state.abort?.abort(); // an answer still coming in belongs to the account that leaves
-  saveSession(null);
+  const { session } = state;
+  state.session = null;
+  state.stay = !told;
+  state.balanceOld = false;
+  state.balanceAt = null;
+  dropSession(session);
+  if (session && !told) tellTabs(session, everywhere);
   state.account = null;
+  state.topup = null;
   state.unsaid = null; // the card asks again
   state.conv = null;
   state.convs = [];
-  state.view.leave();
+  state.view.forget();
+  state.offerings = []; // the prices are this account's
+  state.catalogText = null;
+  state.catalogRead = false;
+  state.sendLater = false;
+  state.pref = { offering: null, effort: null, cap: DEFAULT_CAP };
   for (const part of ['#top', '#convs', '#thread']) $(part).replaceChildren(); // nothing of the account stays in the page
+  $('#prompt').value = '';
   $('#app').hidden = true;
   renderSignIn();
 }
@@ -462,7 +582,7 @@ function renderSignIn(status = null, isError = false) {
   $('#app').hidden = true;
   box.hidden = false;
   const g = state.gw;
-  const head = h('div', { class: 'wc-si-head' }, mark(40), h('h1', { class: 'wc-si-title' }, 'IDYL ', h('em', { text: 'web chat' })), h('span', { class: 'tag beta', text: T.BETA_BADGE }));
+  const head = h('div', { class: 'wc-si-head' }, mark(40), h('h1', { class: 'wc-si-title' }, 'IDYL ', h('em', { text: 'web chat' })));
   if (g.state !== 'verified') {
     const clock = g.state === 'failed' ? T.clockText(state.gateway.clockOff()) : null;
     box.replaceChildren(h('div', { class: 'wc-si-card card' }, head,
@@ -512,21 +632,30 @@ function renderSignIn(status = null, isError = false) {
     left,
     h('p', { class: 'wc-si-lede', text: 'Same account and balance as IDYL Desktop. Your messages are encrypted in this browser to IDYL’s verified gateway.' }),
     body.length ? signInTerms(state.terms) : null,
+    h('p', { id: 'other-sign-in', class: 'muted', role: 'status', hidden: true }),
     ...body,
+    body.length ? h('div', {}, h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'keep-signin', checked: keepSignIn(), disabled: !canKeep(), 'aria-describedby': 'keep-signin-note', onchange: (ev) => setKeepSignIn(ev.target.checked) }), ` ${T.KEEP_SIGNED_IN}`), h('p', { class: 'wc-fine', id: 'keep-signin-note', text: T.KEEP_SIGNED_IN_NOTE })) : null,
     status ? h('p', { class: isError ? 'wc-err' : 'muted', role: isError ? 'alert' : 'status', text: status }) : null,
     h('p', { class: 'wc-si-label' }, T.WEB_LABEL, ' ', h('button', { type: 'button', class: 'wc-link', onclick: openVerify, text: 'What this page checks' }))));
+  offerOther();
 }
 
 async function signInWallet(w, btn) {
   if (btn) btn.disabled = true;
+  state.signing = true;
   try {
     const s = await walletSignIn(state.gateway, w.wallet);
-    saveSession({ session: s.session, expires_at: s.expires_at, account_id: s.account_id });
+    state.session = saveSession(s);
     signedInUnderTerms(s.account_id, state.terms);
     await afterSignIn(s.created === true);
   } catch (e) {
     renderSignIn(e?.code ? signInProblem(e.code) : e?.message && !/^[a-z_]+$/.test(e.message) ? e.message : 'The wallet did not sign. Try again.', true);
-  }
+  } finally { signedOrNot(); }
+}
+/** The way to sign in is over; another tab may have signed in meanwhile. */
+function signedOrNot() {
+  state.signing = false;
+  followSignIn();
 }
 
 /** To Google's page; this one is left. */
@@ -541,15 +670,16 @@ async function leaveForGoogle(btn) {
 
 /** Back from Google with its answer for this tab. */
 async function signInGoogle({ token, k, terms }) {
+  state.signing = true;
   $('#signin').replaceChildren(h('div', { class: 'wc-si-card card' }, h('div', { dataset: { gw: '' } }, gwChip()), h('p', { class: 'muted', role: 'status', text: 'Signing you in with Google…' })));
   try {
     const s = await state.gateway.op('login.google.verify', { id_token: token, k });
-    saveSession({ session: s.session, expires_at: s.expires_at, account_id: s.account_id });
+    state.session = saveSession(s);
     signedInUnderTerms(s.account_id, terms);
     await afterSignIn(s.created === true);
   } catch (e) {
     renderSignIn(e?.code === 'auth_failed' ? T.GOOGLE_TEXT.refused : e?.code === 'internal' ? T.GOOGLE_TEXT.away : signInProblem(e?.code), true);
-  }
+  } finally { signedOrNot(); }
 }
 
 /** Google's own mark, as its rules for sign-in buttons ask. */
@@ -589,14 +719,15 @@ function emailForm(second) {
         go.textContent = 'Sign in';
         code.focus();
       } else {
+        state.signing = true;
         const s = await state.gateway.op('login.email.verify', { email: email.value.trim(), code: code.value.trim() });
-        saveSession({ session: s.session, expires_at: s.expires_at, account_id: s.account_id });
+        state.session = saveSession(s);
         signedInUnderTerms(s.account_id, state.terms);
         await afterSignIn(s.created === true);
       }
     } catch (e) {
       renderSignIn(signInProblem(e?.code), true);
-    } finally { go.disabled = false; }
+    } finally { go.disabled = false; if (state.signing) signedOrNot(); }
   } }, h('h2', { class: 'wc-si-h', text: second ? 'Or with email' : 'Sign in with email' }), email, code, go);
 }
 
@@ -695,7 +826,7 @@ async function openConv(id) {
   // Kept while its answer was still coming in, and the page was closed: that answer was cut off.
   for (const m of conv?.messages ?? []) if (m.pending) Object.assign(m, { pending: false, error: 'cut', label: 'cut' });
   if (state.conv) {
-    state.pref.offering = state.offerings.some((o) => o.id === state.conv.offering) ? state.conv.offering : state.pref.offering;
+    state.pref.offering = !state.catalogRead || state.offerings.some((o) => o.id === state.conv.offering) ? state.conv.offering : state.pref.offering;
     state.pref.effort = state.conv.effort ?? null; // null = Auto: never the last conversation's effort
   }
   renderSide();
@@ -771,7 +902,7 @@ function messageEl(m, open = false) {
   if (m.label) foot.push(h('span', { class: `wc-badge is-${m.label}`, title: [T.LABEL_TITLE[m.label], T.PROOF_TEXT[m.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[m.label] }));
   if (Number.isSafeInteger(m.charge)) foot.push(h('span', { class: 'wc-charge tnum', text: `Charged ${fmtMicro(m.charge)}` }));
   if (m.evidence) foot.push(evidenceEl(m));
-  const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing ? `${T.refusalText(m.error)} Nothing was sent.` : T.refusalText(m.error)) : m.error === 'stopped' ? h('p', { class: 'muted', text: 'Stopped.' }) : null;
+  const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing ? `${T.refusalText(m.error)} Nothing was sent.` : T.refusalText(m.error), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: 'Stopped.' }) : null;
   const silent = !m.pending && !m.error && m.thinking && !m.content.trim() ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
   return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, body, silent, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
 }
@@ -815,11 +946,12 @@ function composer() {
   return h('form', { id: 'composer', class: 'wc-composer', onsubmit: (ev) => { ev.preventDefault(); send(); } },
     h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
     h('div', { class: 'wc-controls' },
-      h('label', { class: 'wc-sel' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onchange: (ev) => { state.pref.offering = ev.target.value; state.pref.chosen = true; renderComposer(); } })),
-      h('label', { class: 'wc-sel', id: 'effort-wrap' }, h('span', { class: 'sr', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { state.pref.effort = ev.target.value || null; } })),
-      h('label', { class: 'wc-sel' }, h('span', { class: 'sr', text: 'Spending cap for this conversation' }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value) })),
+      h('label', { class: 'wc-sel' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onchange: (ev) => { state.pref.offering = ev.target.value; state.pref.chosen = true; renderComposer(); focusAfterMouse($('#prompt')); } })),
+      h('label', { class: 'wc-sel', id: 'effort-wrap' }, h('span', { class: 'sr', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { state.pref.effort = ev.target.value || null; focusAfterMouse($('#prompt')); } })),
+      h('label', { class: 'wc-sel' }, h('span', { class: 'sr', text: 'Spending cap for this conversation' }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value).then(() => focusAfterMouse($('#prompt'))) })),
       h('span', { id: 'spent', class: 'wc-spent tnum' }),
       h('button', { id: 'send', type: 'submit', class: 'btn-gold btn-sm', text: 'Send' })),
+    h('p', { id: 'no-funds', class: 'wc-dearer', role: 'status', hidden: true }),
     h('p', { id: 'unavailable', class: 'wc-dearer', role: 'status', hidden: true }),
     h('p', { id: 'dearer', class: 'wc-dearer', role: 'status', hidden: true }));
 }
@@ -833,8 +965,7 @@ function renderComposer() {
     themed ? h('legend', {}, g.title, h('small', { text: g.note })) : null,
     g.items.map((o) => {
       const score = scoreOf(o);
-      const speed = speedText(speedOf(o));
-      const facts = [`${fmtMicro(o.price_in)} in`, `${fmtMicro(o.price_out)} out`, speed].filter(Boolean).join(' · '); // per 1M tokens
+      const facts = `${fmtMicro(o.price_in)} in · ${fmtMicro(o.price_out)} out`; // per 1M tokens
       const props = { value: o.id, selected: o.id === state.pref.offering, disabled: !o.available };
       if (!o.available) {
         props.title = T.unavailableText(o);
@@ -842,8 +973,8 @@ function renderComposer() {
         return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { dataset: { facts: T.unavailableShort(o) } })), scoreBadge(o));
       }
       if (!themed) return h('option', props, modelName(o) + (score === null ? '' : ` (intelligence ${score})`) + `, ${facts}`);
-      return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { title: `Prices per 1M tokens.${speed ? ` ${SPEED_NOTE}` : ''}`, dataset: { facts } })), scoreBadge(o));
-    }))) : [h('option', { value: '', text: 'No models available' })]));
+      return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { title: 'Prices per 1M tokens.', dataset: { facts } })), scoreBadge(o));
+    }))) : [h('option', { value: '', text: state.catalogRead ? 'No models available' : 'Getting the models…' })]));
   const off = picked();
   if (!off && state.offerings.length) model.prepend(h('option', { value: '', selected: true, disabled: true, text: 'No model available' }));
   const why = $('#unavailable');
@@ -886,6 +1017,10 @@ async function send() {
   const ta = $('#prompt');
   const text = ta.value.trim();
   if (!text) return;
+  if (state.gw.state === 'checking' || !state.catalogRead) { // just opened: goes out by itself in a moment
+    state.sendLater = true;
+    return notice(T.SEND_SOON);
+  }
   if (state.gw.state !== 'verified') return notice(T.gatewayCheckText(state.gw.code));
   const off = picked();
   if (!off) return notice('Pick a model first.');
@@ -970,7 +1105,13 @@ async function send() {
       return renderTop();
     }
   }
-  if (Number.isSafeInteger(reply?.balanceAfter) && state.account) state.account.balance_usd_micro = reply.balanceAfter;
+  if (state.session !== session) return keep(conv); // signed out while the prices were read
+  if (Number.isSafeInteger(reply?.balanceAfter) && state.account) {
+    state.account = { ...state.account, balance_usd_micro: reply.balanceAfter };
+    balanceRead(true);
+  }
+  state.view.changed(Number.isSafeInteger(reply?.balanceAfter) ? reply.balanceAfter : null); // the sections ask again
+  if (reply?.error === 'no_funds') refreshAccount();
   await save(conv);
   renderThread();
   renderComposer();

@@ -10,9 +10,10 @@ export const VERIFIED = new Set(['valid', 'channel_only']);
 
 /**
  * out: { json(status, headers, body), begin(headers), event(text), end() }.
+ * `topups`: () => whether somebody could top up now (null: not known), for the text of a too low balance (errors.js).
  * → { frame(f), fail(error | code), end() }. `headers()`: extra headers read when the answer starts.
  */
-export function createResponder({ out, requestId, model, stream, includeUsage, maxTokens = null, headers = () => ({}), info = () => ({}), now = Date.now }) {
+export function createResponder({ out, requestId, model, stream, includeUsage, maxTokens = null, headers = () => ({}), info = () => ({}), topups = () => null, now = Date.now }) {
   const id = `chatcmpl-${requestId()}`;
   const base = { id, object: stream ? 'chat.completion.chunk' : 'chat.completion', created: Math.floor(now() / 1000), model };
   const whole = { content: '', reasoning: '', calls: [] };
@@ -78,7 +79,7 @@ export function createResponder({ out, requestId, model, stream, includeUsage, m
   function fail(e) {
     if (done) return;
     done = true;
-    let err = e instanceof ApiError ? e : errorOf(e, { param: info().param ?? null });
+    let err = e instanceof ApiError ? e : errorOf(e, { param: info().param ?? null, topups: e === 'no_funds' ? topups() : null });
     if (settlement?.charge > 0 && err.retry !== false) err = new ApiError(err.status, err.code, err.message, { type: err.type, param: err.param, retry: false });
     const body = err.body(idylOf(settlement));
     if (started) {

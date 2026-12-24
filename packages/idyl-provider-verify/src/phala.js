@@ -18,7 +18,10 @@ export const HOST = new URL(PHALA_URL).hostname;
 /** How the GPU fact of a relay route is to be read (R-P2, R-P6): named in the evidence data. */
 export const WORKER_SCOPE = 'worker session, not bound per request';
 export const SESSION_MIN_LEFT_S = 120; // a session chosen at check time has at least this long left (reference)
-export const CHAT_MIN_LEFT_S = 30; // and at least this long when a request is sent on it (reference)
+// ... and at least this long when a request is sent on it. The receipt's served_at is the moment the gateway enclave decides to
+// forward, not the end of the answer (ACI spec 7.3, read 2026-12-23), so this only has to cover the way there:
+// longer than a connection may take (15 s), and asked again when it stands (services/provider-tee phala.js).
+export const CHAT_MIN_LEFT_S = 23;
 const SESSION_CLAIMS = ['tee_attested', 'tcb_up_to_date', 'no_unattested_accelerators', 'os_known_good'];
 
 const fail = (term, reason) => {

@@ -186,6 +186,15 @@ function verifiedTranscript(keyset) {
   return { verdict: { verified: true, line: 'verified by IDYL (G4)' }, lines: [pass('id-1'), pass('id-2'), pass('id-3'), pass('id-4'), pass('id-5'), pass('id-6')], channel: { e2ee: E2EE_V2_1_X25519 }, verification: { keyset } };
 }
 
+// What must be left of the session for a request before connecting: CHAT_MIN_LEFT_S. Once connected, directly before the first byte:
+// WRITE_MIN_MS, and a second more per MB of it; and all of it has to be gone SENT_BEFORE_END_MS before the end: a request that is
+// not is cut, so the provider never has the whole of it.
+const WRITE_MIN_MS = 11_000;
+const SENT_BEFORE_END_MS = 6_000;
+const uploadMs = (bytes) => Math.min(8, Math.floor(bytes / 1_000_000)) * 1000;
+/** The session is over, or too close to its end, for this request. nothing_sent: not one byte of it left (api.js may take the next session). */
+const sessionEnded = (nothingSent) => Object.assign(new ProviderError('rejected', NOTHING_BILLED), { session_ended: true, nothing_sent: nothingSent });
+
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch, nras = attestGpus, jwks = () => fetchJwks({ fetch }), collateral = (quote) => fetchCollateral(quote, { get }), random = crypto.randomBytes, qvl = null, sleep = sleepMs, proofFetch = PROOF_FETCH, osImage = createOsImageVerifier({ get }) } = {}) {
@@ -217,6 +226,7 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
 
   return {
     name: 'phala',
+    marksSend: true, // chat calls onSend() directly before the first byte of the one POST
     async check(route, ctx) {
       const nonce = random(32);
       const at = ctx.now();
@@ -267,14 +277,14 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
       }
     },
 
-    chat(handle, req, signal, { key, now = Date.now, onResponse, cacheSalt } = {}) {
+    chat(handle, req, signal, { key, now = Date.now, onResponse, onSend, cacheSalt } = {}) {
       return (async function* () {
         const clear = normalizeRequest(req, handle.upstream, handle.session_id);
         if (!clear) throw new ProviderError('rejected', NOTHING_BILLED); // refused before any network or key use
         if (cacheSalt) clear.cache_salt = cacheSalt; // cache-salt.js: covered by the receipt's request digest like the rest
-        const nowS = Math.floor(now() / 1000);
-        if (!(nowS + CHAT_MIN_LEFT_S < handle.session_expires_at && nowS + CHAT_MIN_LEFT_S < handle.keyset.not_after)) throw new ProviderError('rejected', NOTHING_BILLED);
         const clearText = JSON.stringify(clear);
+        const leftMs = () => Math.min(handle.session_expires_at, handle.keyset.not_after) * 1000 - now();
+        if (leftMs() <= CHAT_MIN_LEFT_S * 1000) throw sessionEnded(true);
         const requestDigest = `sha256:${sha256hex(clearText)}`;
         const url = `${handle.url}/v1/chat/completions`;
         const wire = { posts: 0, status: null, headers: {}, hash: crypto.createHash('sha256'), complete: false, notE2ee: false, transportError: null };
@@ -282,7 +292,19 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
           if (wire.posts++ > 0 || String(u) !== url || init?.method !== 'POST') throw new ProviderError('error', NOTHING_BILLED); // R-P1: one POST
           const headers = {};
           for (const [k, v] of new Headers(init.headers)) headers[k] = v;
-          const r = await request(url, { method: 'POST', headers, body: Buffer.from(String(init.body)), signal, pinSpki: handle.spki });
+          const body = Buffer.from(String(init.body));
+          const writeMs = () => {
+            if (leftMs() <= WRITE_MIN_MS + uploadMs(body.length)) return 0;
+            try {
+              onSend?.(); // the gateway's durable "forwarded" mark (R-B4 a): before the first byte, and only when it will leave
+              wire.marked = true;
+            } catch {
+              wire.unsendable = true;
+              return 0;
+            }
+            return leftMs() - SENT_BEFORE_END_MS;
+          };
+          const r = await request(url, { method: 'POST', headers, body, signal, pinSpki: handle.spki, writeMs });
           wire.status = r.status;
           wire.headers = r.headers ?? {};
           reportResponse(onResponse, { status: r.status, headers: wire.headers }); // R-P7: the API reads rate-limit headers per key
@@ -360,6 +382,10 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
             // The response was refused by the E2EE layer before any text: the gateway answered outside v2.1.
             yield { type: 'final', proof: PROOF.INVALID, provider_request_id: null };
             return;
+          }
+          if (e?.code === 'write_refused' || e?.code === 'write_late') {
+            if (wire.unsendable) throw new ProviderError('rejected', NOTHING_BILLED);
+            throw sessionEnded(e.code === 'write_refused' && !wire.marked);
           }
           if (e?.code === 'tls_pin') {
             const err = new ProviderError('rejected', NOTHING_BILLED);

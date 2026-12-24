@@ -48,6 +48,8 @@ export const TOPUP_REASONS = Object.freeze([
 ]);
 /** How long a payment usually waits, by its size, smallest first; the last has no upper end (null). */
 const Tiers = T.arr(T.obj({ up_to_usd_micro: T.nullable(T.int(1)), expected_seconds: T.int(0) }), 8);
+/** v0.17: why a payment is not credited before it is final: more than may be, too much of everybody's on its network now, or an earlier one of the account was dropped by its network. */
+export const TOPUP_WAITS = Object.freeze(['amount', 'busy', 'history']);
 export const TOPUP_NETWORK_STATES = Object.freeze(['ok', 'delayed', 'off']);
 
 export const OPS = Object.freeze({
@@ -285,26 +287,34 @@ export const RESULTS = Object.freeze({
   // at_once_usd_micro: what one deposit is credited in 24 h at most, the rest following by itself in parts; null: no such limit.
   // min_usd_micro: the minimum a page states before a payment. What arrives is credited at its value also
   // below it; only less than dust_usd_micro, or than the token's minimum_atomic, is not.
+  // before_final_usd_micro (v0.17): so much of one account may be credited before it is final, all networks together; null: no such sum.
+  // price (v0.17): about what one whole coin is worth, micro-USD, and when; absent for a stablecoin and when it is not known or old. Only to show how much of a coin
+  // an amount of dollars is: a payment is credited at the rate of the moment it is confirmed.
+  // account_day_usd_micro (v0.17): what one account is credited in 24 h at most, the rest following by itself; null: no such limit.
   'topup.networks': T.obj({
-    enabled: T.bool(), up: T.bool(), paused: T.bool(), at_once_usd_micro: T.nullable(T.int(1)), min_usd_micro: T.nullable(T.int(1)), dust_usd_micro: T.nullable(T.int(1)),
+    enabled: T.bool(), up: T.bool(), paused: T.bool(), at_once_usd_micro: T.nullable(T.int(1)), min_usd_micro: T.nullable(T.int(1)), dust_usd_micro: T.nullable(T.int(1)), before_final_usd_micro: T.opt(T.nullable(T.int(1))), account_day_usd_micro: T.opt(T.nullable(T.int(1))),
     networks: T.arr(T.obj({
       network: TopupId, name: T.nonEmpty(64), family: TopupId, chain_id: T.nullable(T.int(1)), state: T.oneOf(...TOPUP_NETWORK_STATES),
       expected_seconds: T.nullable(T.int(0)), credit_tiers: Tiers,
-      assets: T.arr(T.obj({ asset: TopupAsset, contract: T.nullable(TopupAddress), decimals: T.int(0, 30), minimum_atomic: Atomic, stable: T.bool(), program: T.opt(T.oneOf('token-2022')) }), TOPUP.ASSETS_MAX),
+      assets: T.arr(T.obj({ asset: TopupAsset, contract: T.nullable(TopupAddress), decimals: T.int(0, 30), minimum_atomic: Atomic, stable: T.bool(), program: T.opt(T.oneOf('token-2022')), price: T.opt(T.obj({ usd_micro: T.int(1), at: T.int(0) })) }), TOPUP.ASSETS_MAX),
     }), TOPUP.NETWORKS_MAX),
   }),
   // credit_tiers: this account's own, payments of it that are still open already counted; empty: not known now.
-  'topup.address': T.obj({ network: TopupId, family: TopupId, address: TopupAddress, credit_tiers: Tiers }),
+  // day (v0.17): this account's own last 24 hours: what could still be credited in them, all that is already on its way counted, and when the stated
+  // minimum could be again (free_at; null: now, or not known). day null: no such limit.
+  'topup.address': T.obj({ network: TopupId, family: TopupId, address: TopupAddress, credit_tiers: Tiers, day: T.opt(T.nullable(T.obj({ limit_usd_micro: T.int(1), left_usd_micro: T.int(0), free_at: T.nullable(T.int(0)) }))) }),
   // credited_usd_micro is the amount the ledger added (null until it did), never the service's figure; a queued deposit
   // may have a part of it already. expected_at: about when the rest is credited, or, for one
-  // that is `processing` for `verification`, when a second source is asked next (the whole amount follows by itself); expected_seconds: the usual wait on
-  // the network for one that is on its way.
+  // that is `processing` for `verification`, when a second source is asked next (the whole amount follows by itself), or, for one on its way that the account's
+  // day keeps back longer than the network does, about when all of it is credited; expected_seconds: the usual wait on the network for one that is on its way.
+  // final (v0.17): it can never be taken back. A credited payment is money at once, final or not. waits_final: why it waits until then.
   'topup.deposits': T.obj({
     deposits: T.arr(T.obj({
       id: T.nonEmpty(128), network: TopupId, asset: T.nullable(TopupAsset), amount: T.nullable(Decimal), txid: T.nullable(TopupAddress),
       status: T.oneOf(...TOPUP_STATUSES), confirmations: T.nullable(T.int(0)), confirmations_required: T.nullable(T.int(0)),
       seen_at: T.nullable(T.int(0)), credited_usd_micro: T.nullable(T.int(1)), credited_at: T.nullable(T.int(0)),
       reason: T.nullable(T.oneOf(...TOPUP_REASONS)), expected_seconds: T.nullable(T.int(0)), expected_at: T.nullable(T.int(0)), total_usd_micro: T.nullable(T.int(1)),
+      final: T.opt(T.bool()), waits_final: T.opt(T.nullable(T.oneOf(...TOPUP_WAITS))),
     }), TOPUP.DEPOSITS_MAX),
     next: T.nullable(T.nonEmpty(TOPUP.CURSOR_MAX)),
   }),
@@ -337,6 +347,9 @@ export const RESULT_FIELDS_SINCE = Object.freeze({
   'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }],
   catalog: [{ path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
   'usage.list': [{ path: ['entries', '*', 'tokens_cached'], since: 13 }, { path: ['entries', '*', 'api_key_id'], since: 14 }],
+  'topup.networks': [{ path: ['before_final_usd_micro'], since: 17 }, { path: ['account_day_usd_micro'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'price'], since: 17 }],
+  'topup.address': [{ path: ['day'], since: 17 }],
+  'topup.deposits': [{ path: ['deposits', '*', 'final'], since: 17 }, { path: ['deposits', '*', 'waits_final'], since: 17 }],
   limits: [{ path: ['active_api_keys'], since: 14 }, { path: ['api_keys_requests_per_minute'], since: 14 }, { path: ['api_keys_concurrent_requests'], since: 14 }, { path: ['api_url'], since: 14 }],
 });
 /** Ops added after v0.3 (a gateway refuses them from an older client with unknown_op). */

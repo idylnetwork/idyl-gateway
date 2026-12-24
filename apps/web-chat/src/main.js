@@ -3,6 +3,7 @@ import './node/buffer-global.js';
 import * as config from '../config.js';
 import { start } from './app.js';
 
+globalThis.idylStarted = true; // for boot.js: every module arrived
 start({ config }).catch(() => {
   const p = document.createElement('p');
   p.className = 'wc-fatal';

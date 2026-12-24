@@ -42,7 +42,7 @@ export function createPlainApi({ gateway }) {
     models: (key) => gateway.plainCatalog(key ? cred(key) : null),
     async authorize(key) {
       const code = await gateway.plainAuth(cred(key));
-      if (code) throw errorOf(code);
+      if (code) throw errorOf(code, { topups: gateway.topupsNow() });
     },
     async chat({ key, payload, res, responder, idempotencyKey, toolsFromHistory }) {
       if (!gateway.offers(payload.offering)) throw modelNotFound();
@@ -52,6 +52,7 @@ export function createPlainApi({ gateway }) {
       // made at the first use: the request id exists only once handlePlain has made it
       const answer = () => (out ??= responder({
         requestId: () => info.request_id,
+        topups: gateway.topupsNow,
         info: () => ({ ...(info.grade ? { route: ROUTE_NAMES[info.grade] ?? info.grade } : {}), ...(info.param ? { param: info.param } : {}) }),
         headers() {
           const r = info.rate;

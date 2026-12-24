@@ -24,10 +24,14 @@
 //   - it can have a credit taken back only if that credit was given before its payment was final (the ledger wrote that down
 //     when it applied it, and nothing the service says later can set it), the service says itself that it was not, was asked back within 7 days, and within the
 //     a total of its own in 24 h.
+//   - before a payment is final it is credited only within the measured before_final (laneOf): so much of one account on all networks
+//     together, so much on one network. Counted from the ledger's own entries: what it gave as not final and did not mark final since,
+//     and what was taken back in the last 24 h, so money that was spent and taken back does not make room for the next. That is also why
+//     a day's take-backs never come to more than these sums. What the service calls final is no longer in there: for that word it is believed, as for the payment itself.
 //
 // Nobody approves anything in ordinary operation. What is still open has a reason:
 //   limit            in the queue
-//   final            the payment is not final yet (config final_only)
+//   final            the payment is not final yet, and may not be credited before (config final_only, before_final)
 //   settle           is being taken back                RECHECKED       looked at again by itself
 //   INCIDENTS        no money moves: the service contradicts itself, a person should look
 // An operator can close one (`state.dismissed`); that, the addresses, and nothing else is kept beside the ledger.
@@ -85,6 +89,8 @@ export const TOPUP = Object.freeze({
   SUMS_LOOKS: 3, // differing this many readings in a row, or without an answer so many times (a minute, then two apart): said
   SUMS_UNANSWERED: 3, // so many without an answer end the comparison for this reading: each may take a whole call's time
   SILENT_MAX: 1_000, // accounts without an answer that are remembered across a restart
+  TIMES_MAX: 200, // payments waiting in one line: above it nobody is told when his is credited, only that it is
+  PRICE_MAX_MS: 10 * 60_000, // a coin's price for the page, older than this: none
   RECENT_MAX: 500, // an operator's list of the last day's credits, largest first
   QUEUE_ALERT: 25, // this many deposits in the queue, or more money than one day's limit: said every few hours
   QUEUE_ALERT_MS: 6 * 3_600_000,
@@ -135,6 +141,8 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
   const networks = new Map(config.networks.map((n) => [n.network, n]));
   const rules = valueRules(config);
   const { assetsOf } = rules;
+  const early = config.before_final ?? null;
+  const strict = config.final_only === true || early !== null;
 
   const { first, state, pins: loaded } = store.load(); // throws: the caller switches top-ups off and pages
   const pins = new Map(); // account:family → its addresses [{ address, at }], the one shown now last; all stay the account's for ever
@@ -210,7 +218,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
   const ahead = new Map(); // ledger id → monotonic time at which it was first seen dated in the future
   /** The ledger's entries of ours by transfer; `recent`, `taken`: what counts against the 24 h limits. */
   function appliedNow() {
-    const x = { of: new Map(), evts: new Map(), recent: [], taken: 0, future: false, add: null };
+    const x = { of: new Map(), evts: new Map(), recent: [], taken: 0, early: [], reversed: new Set(), future: false, add: null };
     const at = now();
     /** Within the last 24 h? A time in the future says that a clock was wrong: it counts until it was seen for 24 h. */
     const counts = (key, when) => {
@@ -225,7 +233,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     };
     x.add = (e) => {
       const p = parseLedgerId(e.event_id);
-      const part = { event_id: e.event_id, n: p.n, amount: e.amount, taken_back: e.taken_back, steps: e.takes.length, before_final: e.before_final, asked_back: e.asked_back, applied_at: e.applied_at };
+      const part = { event_id: e.event_id, n: p.n, amount: e.amount, taken_back: e.taken_back, steps: e.takes.length, before_final: e.before_final, asked_back: e.asked_back, applied_at: e.applied_at, lately: 0 };
       let g = x.of.get(p.identity);
       if (!g) x.of.set(p.identity, g = { evt: p.evt, account: e.account_id, digest: p.digest, value: p.value, sum: 0, taken: 0, next: 0, parts: [], odd: false });
       g.parts.push(part);
@@ -235,13 +243,65 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       g.odd ||= p.odd || g.evt !== p.evt || g.account !== e.account_id || g.digest !== p.digest || g.value?.amount !== p.value?.amount || g.value?.rate !== p.value?.rate; // not written by this code, or for another event: nothing is added to it
       x.evts.set(p.evt, p.identity);
       if (counts(e.event_id, e.applied_at)) x.recent.push({ account_id: e.account_id, identity: p.identity, amount: e.amount, applied_at: e.applied_at });
-      for (const [i, b] of e.takes.entries()) if (counts(`-${i}-${e.event_id}`, b.at)) x.taken += b.amount;
+      for (const [i, b] of e.takes.entries()) if (counts(`-${i}-${e.event_id}`, b.at)) {
+        x.taken += b.amount;
+        part.lately += b.amount;
+      }
+      if (e.takes.length) x.reversed.add(e.account_id);
+      if (part.before_final || part.lately) x.early.push({ part, account: e.account_id, identity: p.identity });
     };
     for (const e of ledger.paymentEvents(LEDGER_PREFIX)) x.add(e);
     return x;
   }
   const takeable = (p) => p.taken_back < p.amount && p.steps < t.TAKE_STEPS && p.before_final && (p.asked_back || now() - p.applied_at <= t.TAKE_BACK_MS);
-  const openOf = (books, applied) => books.open(applied, takeable);
+  /**
+   * What is credited and not final, of each account and on each network, and what more may be. An entry whose transfer the stream does not
+   * have counts on every network. One lane is for one look: what it lets through is counted at once.
+   */
+  function laneOf(applied) {
+    const of = new Map();
+    const on = new Map();
+    let anywhere = 0;
+    const add = (m, k, n) => m.set(k, (m.get(k) ?? 0) + n);
+    for (const { part: p, account, identity } of early ? applied.early : []) {
+      const n = (p.before_final ? p.amount - p.taken_back : 0) + p.lately;
+      add(of, account, n);
+      const network = live?.tx.get(identity)?.network;
+      if (network === undefined) anywhere += n;
+      else add(on, network, n);
+    }
+    const lane = {
+      /** Why `amount` more of this account on this network has to wait until it is final, or null. */
+      wait(account, network, amount) {
+        if (!strict) return null;
+        if (!early) return 'always';
+        if (applied.reversed.has(account) || live?.dropped.has(account)) return 'history';
+        if ((of.get(account) ?? 0) + amount > early.account_usd_micro) return 'amount';
+        return anywhere + (on.get(network) ?? 0) + amount > early.network_usd_micro ? 'busy' : null;
+      },
+      /** How much could still be credited to it before it is final. `account` null: to somebody new. */
+      room(account, network) {
+        if (!strict) return Infinity;
+        if (!early || applied.reversed.has(account) || live?.dropped.has(account)) return 0;
+        return Math.max(0, Math.min(early.account_usd_micro - (of.get(account) ?? 0), early.network_usd_micro - anywhere - (on.get(network) ?? 0)));
+      },
+      /** books.open asks this for each one that is not final. What does not agree or is in doubt takes no room: it is not credited now. */
+      waits(x, amount, unclear) {
+        if (early && (unclear || checks.has(`t:${x.identity}`) || lastLook(x) !== null)) return null;
+        const why = lane.wait(x.account, x.network, amount);
+        if (why === null) {
+          add(of, x.account, amount);
+          add(on, x.network, amount);
+        }
+        return why;
+      },
+    };
+    return lane;
+  }
+  const openOf = (books, applied) => {
+    const lane = laneOf(applied);
+    return { ...books.open(applied, takeable, lane.waits), lane };
+  };
 
   // ------------------------------------------------------------------------------------------ looking again
   // What stands between a credit that is due and its balance: `t:<transfer>` or `n:<event id>` → { reason, since, tries, next }. Only in
@@ -366,7 +426,10 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     }
     if (paused() !== null) return undefined;
     for (const p of open.finals) {
-      if (await step(parseLedgerId(p.event_id).identity, () => ledger.markFinal(p.event_id))) p.before_final = p.asked_back = false;
+      if (await step(parseLedgerId(p.event_id).identity, () => ledger.markFinal(p.event_id))) {
+        p.before_final = p.asked_back = false;
+        timesChanged(applied.of.get(parseLedgerId(p.event_id).identity).account);
+      }
     }
     for (const e of open.takes) {
       let some = false;
@@ -378,7 +441,10 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
         }
         if (!await step(e.t.identity, () => ledger.takeBack({ event_id: p.event_id, account_id: e.t.account, amount, by: e.t.by }))) break; // counted anew at the next reading
         p.taken_back += amount;
+        p.lately += amount;
         p.steps++;
+        applied.reversed.add(e.t.account);
+        timesChanged(e.t.account);
         p.asked_back = false;
         applied.of.get(e.t.identity).taken += amount;
         applied.taken += amount;
@@ -394,6 +460,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       const before_final = !x.final;
       const looked = (reason) => checks.set(`t:${x.identity}`, { reason: reason ?? 'usd_mismatch', since: mono(), tries: 0, next: mono() + t.RECHECK_MS });
       if (!await step(x.identity, () => ledger.grant({ event_id, account_id: x.account, amount: p.amount, before_final }), looked)) return;
+      timesChanged(x.account);
       toCompare.set(x.account, toCompare.get(x.account) ?? { differs: 0, silent: 0, next: 0 });
       applied.add({ event_id, account_id: x.account, amount: p.amount, applied_at: now(), before_final, asked_back: false, taken_back: 0, takes: [] });
     };
@@ -427,7 +494,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     }
     return { events: d.events, more: d.has_more && d.events.length > 0 };
   }
-  const newBooks = () => createBooks({ rules, limits, finalOnly: config.final_only === true, openMax: t.OPEN_MAX, dismissed: state.dismissed, now });
+  const newBooks = () => createBooks({ rules, limits, strict, openMax: t.OPEN_MAX, dismissed: state.dismissed, now });
   let live = null; // the books money moves by: read from the first event to the newest one
   let next = newBooks(); // being read from the first event: after a start, and every 24 h (R-B8 "checked against the processor daily")
   let nextSince = now();
@@ -478,7 +545,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     };
     for (const n of each.values()) day.largest = Math.max(day.largest, n);
     recent = applied.recent;
-    alarm(each);
+    alarm(each, applied);
   }
   /** Takes stock for the pages and the alerts: no person's request goes through all of it. */
   function look(applied = appliedNow()) {
@@ -487,16 +554,31 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     const open = openOf(live, applied);
     const by = new Map();
     for (const list of [open.credits, open.takes, open.incidents]) for (const e of list) if (e.t) by.set(e.t.identity, e);
-    seen = { open, by, queue: queueOf(open), recent: applied.recent, times: null, after: live.after };
+    const accounts = new Map(); // account → its part of all this, so that a person's question costs what is his
+    const own = (account) => { if (!accounts.has(account)) accounts.set(account, { queue: [], recent: [], open: [], ids: new Set() }); return accounts.get(account); };
+    const queue = queueOf(open);
+    for (const q of queue) own(q.account).queue.push(q);
+    for (const e of applied.recent) own(e.account_id).recent.push(e);
+    for (const e of open.credits) if (e.t && e.amount > 0) {
+      own(e.t.account).open.push({ id: e.t.identity, account: e.t.account, identity: e.t.identity, amount: e.amount, done: 0 });
+      own(e.t.account).ids.add(e.t.identity);
+    }
+    const waiting = applied.early.map((x) => x.part).filter((p) => p.before_final && p.taken_back < p.amount);
+    seen = {
+      open, by, queue, accounts, recent: applied.recent, times: null, after: live.after,
+      not_final: waiting.reduce((n, p) => n + p.amount - p.taken_back, 0), late: waiting.some((p) => now() - p.applied_at >= t.STUCK_MS),
+    };
   }
   // What a hacked service could invent has no bound but the limits, so what is unusual is told at once: every large payment, and a sum each
   // time it passes one more multiple of its alarm value. Counted from the ledger, so a restart repeats a day's at most and misses none.
   const large = new Set();
   const passed = { hour: 0, day: 0 };
-  function alarm(each) {
+  function alarm(each, applied) {
     for (const id of large) if (!each.has(id)) large.delete(id);
     for (const [id, n] of each) {
-      if (n < alarms.single_usd_micro || large.has(id)) continue;
+      const { value, parts } = applied.of.get(id);
+      // by the whole value of the payment, with its first part: the parts of the days after say nothing new
+      if (Math.max(value?.amount ?? 0, n) < alarms.single_usd_micro || large.has(id) || parts.some((p) => p.applied_at < now() - DAY)) continue;
       large.add(id);
       alert('topup_large_payment');
     }
@@ -552,14 +634,66 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     for (const k of now_) if (!told.has(k)) alert('topup_held');
     told.clear();
     for (const k of now_) told.add(k);
+    if (early && seen.late) once('topup_early_not_final', t.QUEUE_ALERT_MS); // no network takes a day
+    if (seen.open.credits.some((e) => e.wait === 'busy')) once('topup_early_full', t.QUEUE_ALERT_MS);
     const left = seen.queue.reduce((s, q) => s + q.amount, 0);
     if (seen.queue.length >= t.QUEUE_ALERT || left > limits.total_day_usd_micro) once('topup_queue_long', t.QUEUE_ALERT_MS);
     if (seen.recent.filter((e) => e.amount < limits.min_usd_micro).length >= t.NEARLY * limits.small_credits_day) once('topup_small_credits_full', t.QUEUE_ALERT_MS);
   }
-  function creditedAt(identity) {
-    if (!seen || paused() !== null || clock.bad) return null;
-    if (!seen.times || mono() - seen.times.at > 60_000) seen.times = { at: mono(), of: creditTimes(seen.queue, seen.recent, now(), limits) };
-    return seen.times.of.get(identity) ?? null;
+  // Without a limit on everybody together accounts do not wait for each other: each one's times are counted from its own payments alone.
+  const alone = limits.total_day_usd_micro === Infinity;
+  /**
+   * When each payment of `list` is all credited, or null: not known now. Every person's question may ask this and it goes through the whole list again for
+   * each day ahead, so it is worked out once per look and for a minute at most, and not at all for more than TIMES_MAX payments.
+   */
+  function timesOf(account, key, list, recent, at = now()) {
+    if (!seen || paused() !== null || clock.bad || list.length > t.TIMES_MAX) return null;
+    if (!seen.times || mono() - seen.times.at > 60_000) seen.times = { at: mono(), of: new Map() };
+    const id = alone ? account : '';
+    if (!seen.times.of.has(id)) seen.times.of.set(id, new Map());
+    const kept = seen.times.of.get(id);
+    if (!kept.has(key)) {
+      if (kept.size >= 8) kept.clear(); // older pages, each with other payments on their way
+      kept.set(key, creditTimes(list, recent, at, limits));
+    }
+    return kept.get(key);
+  }
+  const NONE = Object.freeze({ queue: [], recent: [], open: [] });
+  const ofAccount = (account) => seen.accounts.get(account) ?? NONE;
+  /** When all of a queued payment is credited, or null: not known now. */
+  function creditedAt(identity, account) {
+    if (!seen) return null;
+    const own = alone ? ofAccount(account) : seen;
+    return timesOf(account, 'queue', own.queue, own.recent)?.get(identity) ?? null;
+  }
+  /**
+   * An account's day (account_day_usd_micro), or null when it has no such limit. `left`: what could still be credited to it now, with all that is
+   * already here for it counted; `at()`: when the stated minimum could be credited again, null while it can. `until(coming)` for payments [{ identity, amount }] on their way, the
+   * oldest first → { many, at(identity) }: when all of it is credited if that is later than now, else null; `many`: too many wait to say.
+   */
+  function dayOf(account) {
+    const most = limits.account_day_usd_micro;
+    if (most === Infinity) return null;
+    const at = now();
+    const own = seen ? ofAccount(account) : { ...NONE, recent: before().applied.recent.filter((e) => e.account_id === account) }; // before the first reading: what the ledger has
+    const used = own.recent.reduce((n, e) => n + (e.applied_at >= at - DAY ? e.amount : 0), 0);
+    const left = Math.max(0, most - used - own.open.reduce((n, q) => n + q.amount, 0));
+    const others = alone || !seen ? 0 : seen.queue.length;
+    const times = (key, more) => {
+      if (own.open.length + others + more.length > t.TIMES_MAX) return null; // before any list is made
+      const items = more.map((x) => ({ id: x.identity, account, identity: x.identity, amount: x.amount, done: 0 }));
+      return timesOf(account, key, [...(others ? seen.queue.filter((q) => q.account !== account) : []), ...own.open, ...items], alone || !seen ? own.recent : seen.recent, at);
+    };
+    const later = (time) => (time != null && time > at ? time : null);
+    return {
+      left,
+      at: () => (left >= limits.min_usd_micro ? null : later(times(`next ${account}`, [{ identity: 'next', amount: limits.min_usd_micro }])?.get('next'))),
+      until(coming) {
+        const more = coming.filter((x) => !own.ids?.has(x.identity));
+        const of = times(`coming ${account} ${more.map((x) => `${x.identity} ${x.amount}`).join()}`, more);
+        return { many: own.open.length + more.length > t.TIMES_MAX, at: (identity) => later(of?.get(identity)) };
+      },
+    };
   }
 
   let lastTick = -Infinity;
@@ -633,7 +767,9 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
 
   // ------------------------------------------------------------------------------------------ addresses
   const asking = new Map(); // account:family → requests under way for a first address: they count against the day's limit too
-  const checkedAt = new Map(); // account:family → { at, tiers }: when the service last confirmed the address in this process, and this account's waiting times
+  /** What is open of this account changed: its waiting times are asked for anew at the next question. */
+  const timesChanged = (account) => { for (const { family } of networks.values()) if (checkedAt.has(pinKey(account, family))) checkedAt.get(pinKey(account, family)).stale = true; };
+  const checkedAt = new Map(); // account:family → { at, tiers, stale }: when the service last confirmed the address in this process, and this account's waiting times
 
   /** The service's waiting times by size, or none of them if one is not the contract's. */
   function tiersOf(list) {
@@ -652,6 +788,35 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       }
     }
     return out;
+  }
+
+  const finalIn = new Map(); // network → how long finality takes there, as the service said last
+  /** The waiting times as they are here: above `room` a payment waits until it is final, whatever the service credits sooner. */
+  function cutTiers(tiers, network, room) {
+    if (!tiers.length || room === Infinity) return tiers;
+    const last = { up_to_usd_micro: null, expected_seconds: Math.max(finalIn.get(network) ?? 0, tiers.at(-1).expected_seconds) };
+    const out = [];
+    for (const x of tiers) {
+      if (out.length === 7 || (out.at(-1)?.up_to_usd_micro ?? 0) >= room || x.expected_seconds >= last.expected_seconds) break;
+      out.push({ up_to_usd_micro: Math.min(x.up_to_usd_micro ?? Infinity, room), expected_seconds: x.expected_seconds });
+    }
+    return [...out, last];
+  }
+  let start_ = null; // the ledger's part before the first reading is over: nothing is credited until then, so a few seconds old is right
+  const before = () => (start_ && mono() - start_.at < 5_000 ? start_ : (start_ = { at: mono(), applied: appliedNow() }));
+  const laneNow = () => seen?.open.lane ?? (before().lane ??= laneOf(before().applied));
+  /**
+   * What fits into an account's day keeps its time; above `left` all of it is there after a day at the soonest, so that is the last time given.
+   * A page that knows the day's sum says it in days (topup.networks account_day_usd_micro, topup.address day).
+   */
+  function cutToDay(tiers, left) {
+    if (!tiers.length || left === Infinity) return tiers;
+    const out = [];
+    for (const x of tiers) {
+      if (left <= (out.at(-1)?.up_to_usd_micro ?? 0) || out.length === 7) break;
+      out.push({ up_to_usd_micro: Math.min(x.up_to_usd_micro ?? Infinity, left), expected_seconds: x.expected_seconds });
+    }
+    return [...out, { up_to_usd_micro: null, expected_seconds: DAY / 1_000 }];
   }
 
   const byPeer = new Map(); // network of a person's connection, and the wider one around it → when it asked for a first address. In memory only, never logged
@@ -726,7 +891,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       undo?.();
       if (e.reason === 'address_pool_empty') once('topup_pool_empty');
       if (e.reason === 'assignments_paused') once('topup_assignments_paused');
-      if (e.reason === 'rate_limited' && e.retryAfter > 60) { // its own count of a day's addresses is used up: not a fault, and asking again soon does not help
+      if (e.reason === 'address_quota_reached') { // its own count of a day's addresses is used up: not a fault, and asking again soon does not help
         once('topup_address_cap');
         throw refuse('topup_address_limit');
       }
@@ -794,6 +959,16 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     return Promise.race([p, new Promise((_, no) => { timer = setTimeout(() => no(new TopupError('down')), ms); })]).finally(() => clearTimeout(timer));
   };
 
+  let anyOpen = null; // of the last answer; null: none yet
+  /** What a page may say a coin is worth: the service's display price, in its form and not above what the config believes, else null. Nothing is credited by it. */
+  function priceOf(a, p) {
+    if (a.stable || !plain(p) || !str(p.rate_e8, /^[1-9][0-9]{0,17}$/)) return null;
+    const usd_micro = Number(BigInt(p.rate_e8) / 100n);
+    const at = timeOf(p.priced_at);
+    return at !== null && usd_micro >= 1 && usd_micro <= a.max_rate_usd * 1_000_000 ? { usd_micro, at } : null;
+  }
+  /** An asset without its price once that is too old, or dated ahead. */
+  const pricedNow = ({ price, ...a }) => (price && Math.abs(now() - price.at) <= t.PRICE_MAX_MS ? { ...a, price } : a);
   const networksNow = shared(async () => {
     const [nets, watch] = await Promise.all([client.networks(), client.watchers()]);
     const list = Array.isArray(nets.networks) ? nets.networks.filter(plain) : null;
@@ -813,16 +988,19 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
           odd = true;
           continue;
         }
-        assets.push({ asset: a.asset, contract: a.contract, decimals: a.decimals, minimum_atomic: sa.minimum_atomic, stable: a.stable, ...(a.program ? { program: a.program } : {}) });
+        const price = priceOf(a, sa.display_price);
+        assets.push({ asset: a.asset, contract: a.contract, decimals: a.decimals, minimum_atomic: sa.minimum_atomic, stable: a.stable, ...(a.program ? { program: a.program } : {}), ...(price ? { price } : {}) });
       }
       const on = agrees && s.enabled === true && w !== 'disabled' && assets.length > 0;
       const seconds = s?.finality?.expected_seconds;
+      if (Number.isSafeInteger(seconds) && seconds >= 0) finalIn.set(n.network, seconds);
       return {
         network: n.network, name: n.name, family: n.family, chain_id: n.chain_id, state: !on ? 'off' : w === 'ok' ? 'ok' : 'delayed',
         expected_seconds: Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : null, credit_tiers: on ? tiersOf(s.credit_tiers) : [], assets: on ? assets : [],
       };
     });
     if (odd) once('topup_bad_answer');
+    anyOpen = out.some((n) => n.state !== 'off');
     return out;
   }, t.NETWORKS_TTL_MS);
 
@@ -896,11 +1074,14 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     for (const e of ledger.paymentEvents(LEDGER_PREFIX, account)) {
       if (!e.anchored) continue;
       const { identity } = parseLedgerId(e.event_id);
-      const m = mine.get(identity) ?? { sum: 0, taken: 0, at: 0 };
-      mine.set(identity, { sum: m.sum + e.amount, taken: m.taken + e.taken_back, at: Math.max(m.at, e.applied_at) });
+      const m = mine.get(identity) ?? { sum: 0, taken: 0, at: 0, early: false };
+      mine.set(identity, { sum: m.sum + e.amount, taken: m.taken + e.taken_back, at: Math.max(m.at, e.applied_at), early: m.early || e.before_final });
     }
     const out = [];
     let waiting = false;
+    const lane = early ? laneNow() : null;
+    const day = dayOf(account);
+    const coming = []; // still on their way: { row, identity, amount }
     for (const x of d.deposits) {
       // a row that is not this account's, or not the contract's, is not shown
       if (!plain(x) || x.customer_external_id !== account || !str(x.id, DEPOSIT_ID) || !str(x.network, NETWORK) || !str(x.txid, TXID) || !str(x.event_key, KEY) || !str(x.amount_atomic, DIGITS) || !Object.hasOwn(STATUS, String(x.status))) {
@@ -911,14 +1092,14 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       const asset = x.token_contract === null || typeof x.token_contract === 'string' ? assetsOf.get(x.network)?.get(contractKey(x.token_contract)) : undefined;
       const got = mine.get(identity);
       const e = seen?.by.get(identity) ?? null; // still open here
-      const v = { status: STATUS[x.status], reason: null, at: null };
+      const v = { status: STATUS[x.status], reason: null, at: null, wait: null };
       const net = got ? got.sum - got.taken : 0;
       const more = e && e.due > net; // else the ledger is ahead of the last look
       const dollars = plain(x.usd) && str(x.usd.usd_micros, DIGITS) ? Number(x.usd.usd_micros) : null;
       const kind = e && kindOf(e);
       if (got && !more && (kind !== 'queue' || net === 0) && (e?.reason !== 'changed_event' || net > 0)) Object.assign(v, net > 0 ? { status: 'credited' } : { status: 'taken_back', reason: 'not_on_chain' });
-      else if (e && kind === 'queue' && e.reason === 'limit') Object.assign(v, paused() !== null ? { status: 'queued', reason: 'paused' } : { status: 'queued', reason: 'limit', at: creditedAt(identity) });
-      else if (e?.reason === 'final' && kind === 'queue') Object.assign(v, { status: 'confirming' });
+      else if (e && kind === 'queue' && e.reason === 'limit') Object.assign(v, paused() !== null ? { status: 'queued', reason: 'paused' } : { status: 'queued', reason: 'limit', at: creditedAt(identity, account) });
+      else if (e?.reason === 'final' && kind === 'queue') Object.assign(v, { status: 'confirming', wait: e.wait });
       else if (e) Object.assign(v, { status: 'checking', reason: kind === 'incident' || (e.reason === 'doubted' && seen.open.incidents.some((o) => o.n && o.n.deposit === e.t.deposit)) ? 'person' : 'verification' });
       else if (Object.hasOwn(state.dismissed, `t:${identity}`)) Object.assign(v, { status: 'not_accepted', reason: 'refused' });
       else if (!asset) Object.assign(v, { status: 'not_accepted', reason: 'token_not_accepted' });
@@ -934,14 +1115,29 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
         if (x.status === 'credited') waiting = true;
       }
       const steps = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
+      const until = finalIn.get(x.network) ?? null; // finality, where the service credits sooner
+      const moving = v.status === 'seen' || v.status === 'confirming';
+      const worth = e ? e.amount : got ? null : dollars ?? (asset?.stable ? Number(BigInt(x.amount_atomic) * 1_000_000n / 10n ** BigInt(asset.decimals)) : null);
+      if (moving && !e && worth !== null && early && x.final !== true && until > (steps(x.credit_expected_seconds) ?? Infinity)) v.wait = lane.wait(account, x.network, worth); // it will wait here: said from the start
+      const usual = v.wait ? until : steps(x.credit_expected_seconds);
       out.push({
         id: x.id, network: x.network, asset: asset?.asset ?? null, amount: asset ? decimalOf(x.amount_atomic, asset.decimals) : null,
         txid: /^[A-Za-z0-9:_-]{1,128}$/.test(x.txid) ? x.txid : null,
-        status: v.status, reason: v.reason, expected_at: v.at, expected_seconds: v.status === 'seen' || v.status === 'confirming' ? steps(x.credit_expected_seconds) : null,
-        confirmations: steps(x.confirmations), confirmations_required: steps(x.credit_after_blocks) ?? steps(x.confirmations_required), seen_at: timeOf(x.detected_at),
+        status: v.status, reason: v.reason, expected_at: v.at, expected_seconds: moving ? usual : null,
+        confirmations: steps(x.confirmations), confirmations_required: (v.wait ? null : steps(x.credit_after_blocks)) ?? steps(x.confirmations_required), seen_at: timeOf(x.detected_at),
         credited_usd_micro: got ? net || got.sum : null, credited_at: got?.at ?? null, total_usd_micro: (e?.t && e.due > net ? e.due : got ? net || got.sum : 0) || null,
+        final: got ? !got.early && net > 0 : live?.tx.get(identity)?.final ?? x.final === true, waits_final: v.wait === 'always' ? null : v.wait,
         ...(sender ? { from_address: str(x.from_address, TXID) ? x.from_address : null } : {}),
       });
+      if (moving && worth > 0) coming.push({ row: out.at(-1), identity, amount: worth });
+    }
+    if (day && coming.length) { // the account's day keeps all or a part of one back for longer than the network does: said from the start too
+      const { many, at } = day.until(coming.reverse());
+      for (const { row, identity } of coming) {
+        const all = at(identity);
+        if (many) row.expected_seconds = null; // the network's time alone would be a promise that is not kept
+        else if (all !== null && all > (row.seen_at ?? now()) + (row.expected_seconds ?? 0) * 1_000) row.expected_at = all;
+      }
     }
     if (waiting) nudge();
     return { deposits: out, next: d.next_cursor ?? null };
@@ -949,9 +1145,11 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
 
   const ops = {
     'topup.networks': async () => {
-      const own = { paused: paused() !== null, at_once_usd_micro: config.limits.single_usd_micro === NO_CAP ? null : limits.single_usd_micro, min_usd_micro: limits.min_usd_micro, dust_usd_micro: limits.dust_usd_micro };
+      const own = { paused: paused() !== null, at_once_usd_micro: config.limits.single_usd_micro === NO_CAP ? null : limits.single_usd_micro, min_usd_micro: limits.min_usd_micro, dust_usd_micro: limits.dust_usd_micro, before_final_usd_micro: early?.account_usd_micro ?? null, account_day_usd_micro: limits.account_day_usd_micro === Infinity ? null : limits.account_day_usd_micro };
       try {
-        return { enabled: true, up: true, ...own, networks: await soon(networksNow(), t.NETWORKS_WAIT_MS) };
+        const list = await soon(networksNow(), t.NETWORKS_WAIT_MS);
+        const lane = laneNow();
+        return { enabled: true, up: true, ...own, networks: list.map((n) => ({ ...n, assets: n.assets.map(pricedNow), credit_tiers: cutToDay(cutTiers(n.credit_tiers, n.network, lane.room(null, n.network)), limits.account_day_usd_micro) })) };
       } catch {
         return { enabled: true, up: false, ...own, networks: [] };
       }
@@ -960,9 +1158,13 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       const n = networks.get(network);
       if (!n) throw refuse('bad_request');
       const key = pinKey(account, n.family);
-      const answer = (pin) => ({ network, family: n.family, address: pin.address, credit_tiers: checkedAt.get(key)?.tiers.get(network) ?? [] });
+      const answer = (pin) => {
+        const day = dayOf(account);
+        return { network, family: n.family, address: pin.address, credit_tiers: cutToDay(cutTiers(checkedAt.get(key)?.tiers.get(network) ?? [], network, laneNow().room(account, network)), day?.left ?? Infinity),
+          day: day && { limit_usd_micro: limits.account_day_usd_micro, left_usd_micro: day.left, free_at: day.at() } };
+      };
       const age = pins.has(key) ? mono() - (checkedAt.get(key)?.at ?? -Infinity) : Infinity;
-      if (age < t.ADDRESS_FRESH_MS) return answer(current(key));
+      if (age < t.ADDRESS_FRESH_MS && !checkedAt.get(key)?.stale) return answer(current(key));
       try {
         return answer(await forPerson(() => askAddress(account, network, n.family, { peer })));
       } catch (e) {
@@ -1000,7 +1202,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
   const idOf = (e) => e.t?.evt ?? e.n.id;
   const view = (e) => {
     const x = e.t ?? e.n;
-    return { event_id: idOf(e), kind: kindOf(e), reason: reasonOf(e), at: x.at, account_id: x.account, amount: !e.t ? x.amount : e.due > e.net || e.reason === 'changed_event' ? e.due : e.due - e.net, credited: e.t ? e.net : 0, expected_at: e.reason === 'limit' ? creditedAt(x.identity) : null, network: x.network, txid: x.txid, deposit_id: x.deposit };
+    return { event_id: idOf(e), kind: kindOf(e), reason: reasonOf(e), at: x.at, account_id: x.account, amount: !e.t ? x.amount : e.due > e.net || e.reason === 'changed_event' ? e.due : e.due - e.net, credited: e.t ? e.net : 0, expected_at: e.reason === 'limit' ? creditedAt(x.identity) : null, network: x.network, txid: x.txid, deposit_id: x.deposit, ...(e.wait ? { waits_final: e.wait } : {}) };
   };
   /** Closes one for good. `amount`: what the ledger gave stays, nothing more is given; `keep`: nor is any of it taken back. */
   function dismiss(e) {
@@ -1092,6 +1294,11 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       client.close?.(); // a call under way ends now; a credit being anchored is waited for
       await chain;
     },
-    health: () => ({ state: badSince !== null ? 'bad_answer' : failures >= t.DOWN_AFTER ? 'down' : lastOk === null ? 'starting' : 'ok', since: badSince ?? (failures >= t.DOWN_AFTER ? downSince : null), last_ok_at: lastOk, full_since: next ? nextSince : null, credited_day: day.credited, credited_hour: day.hour, largest_day: day.largest, taken_back_day: day.taken, day_limit: config.limits.total_day_usd_micro === NO_CAP ? null : limits.total_day_usd_micro, take_back_limit: limits.take_back_day_usd_micro, ...counts() }),
+    /** Could somebody top up now? What the last readings say; asks nobody and waits for nothing. */
+    takes() {
+      networksNow().catch(() => {}); // for the next one who asks; at most one call per NETWORKS_TTL_MS
+      return lastOk !== null && failures < t.DOWN_AFTER && badSince === null && mono() >= quietUntil && paused() === null && anyOpen !== false;
+    },
+    health: () => ({ state: badSince !== null ? 'bad_answer' : failures >= t.DOWN_AFTER ? 'down' : lastOk === null ? 'starting' : 'ok', since: badSince ?? (failures >= t.DOWN_AFTER ? downSince : null), last_ok_at: lastOk, full_since: next ? nextSince : null, credited_day: day.credited, credited_hour: day.hour, largest_day: day.largest, taken_back_day: day.taken, day_limit: config.limits.total_day_usd_micro === NO_CAP ? null : limits.total_day_usd_micro, take_back_limit: limits.take_back_day_usd_micro, not_final: seen?.not_final ?? null, ...counts() }),
   };
 }

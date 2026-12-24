@@ -23,6 +23,8 @@ export const RETURN_CHECK_MS = 2 * 60_000;
 // verified turns grey, and comes back, by itself. At most once in DUE_CHECK_MS per route, DUE_AT_ONCE at a time.
 export const DUE_CHECK_MS = 20_000;
 export const DUE_AT_ONCE = 6;
+// Between two attested sessions of a provider (`renewing`) the module itself says when to look (check_due): every tick may.
+export const RENEWING_CHECK_MS = 5_000;
 
 export function createRouteChoice({ catalog, providers, preference = 'grade_first', avoidProbe = null, now = Date.now, stableMs = RETURN_STABLE_MS, checkMs = RETURN_CHECK_MS, fast = null, bounded = (fn) => fn() }) {
   const lastDown = new Map(); // route id → when it was last seen not usable (only routes not settled yet)
@@ -38,7 +40,7 @@ export function createRouteChoice({ catalog, providers, preference = 'grade_firs
 
   function checkDue(routes) {
     const t = now();
-    const due = [...inOffers].filter((id) => routes.get(id)?.check_due === true && !checking.has(id) && t - (lastDue.get(id) ?? -Infinity) >= DUE_CHECK_MS);
+    const due = [...inOffers].filter((id) => routes.get(id)?.check_due === true && !checking.has(id) && t - (lastDue.get(id) ?? -Infinity) >= (routes.get(id).renewing === true ? RENEWING_CHECK_MS : DUE_CHECK_MS));
     due.sort((a, b) => (lastDue.get(a) ?? 0) - (lastDue.get(b) ?? 0)); // the one that waited longest first
     for (const id of due.slice(0, Math.max(0, DUE_AT_ONCE - checking.size))) {
       lastDue.set(id, t);

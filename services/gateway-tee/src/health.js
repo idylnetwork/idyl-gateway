@@ -5,7 +5,7 @@ import { X509Certificate } from 'node:crypto';
 /**
  * healthOf({ gateway, ledger, providers, releaseList, certPem, now }) → {
  *   started_at, state: serving | draining | fenced, inflight, anchor: up | down, ledger_fenced,
- *   routes: [{ id, status, entries, last_failure? { term, reason, at }, last_refusal? { reason, at } }], accepted_list: { version, expires_at } | null,
+ *   routes: [{ id, status, entries, last_failure? { term, reason, at }, last_refusal? { reason, at }, failing_since? (no check passed since) }], accepted_list: { version, expires_at } | null,
  *   release_list: { version, expires_at } | null, tls: { ca_issued, expires_at, also? } | null, alerts: { name: count } }
  */
 // provider-tee's content-free last failed check per route ({ term, reason, at }). Re-checked here (defence in
@@ -61,7 +61,7 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
       const lf = lastFailureOf(r.last_failure);
       const lr = lastRefusalOf(r.last_refusal);
       const ld = lastDownOf(r.last_down);
-      return { id: r.id, status: r.status, entries: r.entries, ...(lf ? { last_failure: lf } : {}), ...(lr ? { last_refusal: lr } : {}), ...(ld ? { last_down: ld } : {}), ...(r.down_cause !== undefined ? { down_cause: enumOr(r.down_cause) } : {}) };
+      return { id: r.id, status: r.status, entries: r.entries, ...(lf ? { last_failure: lf } : {}), ...(lr ? { last_refusal: lr } : {}), ...(ld ? { last_down: ld } : {}), ...(r.down_cause !== undefined ? { down_cause: enumOr(r.down_cause) } : {}), ...(Number.isSafeInteger(r.failing_since) ? { failing_since: r.failing_since } : {}) };
     }),
     // provider-tee: verify() calls for a route id it does not know, and providers whose probe key is missing (never probed)
     ...(d?.unknown_route && Number.isSafeInteger(d.unknown_route.count) ? { unknown_route: { count: d.unknown_route.count, at: Number.isSafeInteger(d.unknown_route.at) ? d.unknown_route.at : null } } : {}),
@@ -98,11 +98,11 @@ export const WARN_ALERTS = new Set([
   'usage_record_ambiguous', 'usage_record_fetch_failed', 'usage_record_too_many_rows',
   // crypto top-ups: the service down or its stream read again changes no balance; a long outage pages below
   'topup_service_down', 'topup_events_gap', 'topup_key_missing', 'topup_duplicate', 'topup_correction_unmatched', 'topup_paused', 'topup_resumed',
-  'topup_small_credits_full', 'topup_address_half', 'topup_sum_unanswered',
+  'topup_small_credits_full', 'topup_early_full', 'topup_address_half', 'topup_sum_unanswered',
   'measurement_admitted_by_rule', // R-P3: a provider release nobody at IDYL signed for is in use; said in full below
 ]);
 /** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
-export const NOTICE_ALERTS = new Set(['topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_small_credits_full']);
+export const NOTICE_ALERTS = new Set(['topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_small_credits_full', 'topup_early_full']);
 /** Told to a person at every rise, once each: something to look at now, which may well be fine (alert-causes.mjs: CHECK NOW). */
 export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 'topup_day_high']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */

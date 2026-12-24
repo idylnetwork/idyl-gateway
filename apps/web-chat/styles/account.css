@@ -34,9 +34,9 @@
 .ac-balance .ac-horizon { width: auto; aspect-ratio: 2; } /* so that it fades where it ends, on a wide and flat card too */
 .ac-balance h2 { font-size: 14px; color: var(--bone-2); font-weight: 480; }
 .ac-balance .btn-gold { margin-top: 15px; }
-.ac-balance .muted { font-size: 12px; }
+.ac-balance .muted { font-size: 12px; max-width: min(46%, 260px); } /* beside the drawing, not over it */
+.ac-balance.has-note .ac-horizon { mask-image: linear-gradient(90deg, transparent 54%, black 88%); }
 .ac-account { flex-wrap: wrap; padding: 4px 2px; font-size: 13px; color: var(--bone-2); }
-.ac-account .mono { font-size: 12px; user-select: all; }
 .ac-account a { margin-left: auto; }
 .ac-account .btn-sm { height: 30px; font-size: 12px; }
 .ac-empty { display: grid; width: 100%; justify-items: center; gap: 6px; text-align: center; padding: 32px 0 38px; }
@@ -84,11 +84,10 @@
 .ac-group { display: grid; gap: 4px; margin-bottom: 8px; }
 .ac-group h2 { font: 550 16px/1.4 var(--font-ui); letter-spacing: -.015em; margin: 0; }
 .ac-group .muted { font-size: 13px; margin: 0; }
-.ac-model { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-weight: 550; }
-.ac-id { display: inline-flex; flex: 1 0 100%; align-items: baseline; gap: 8px; min-width: 0; padding: 0; border: 0; background: none; color: var(--mute); font: 450 12px/1.4 var(--font-ui); text-align: left; cursor: pointer; }
-.ac-id code { min-width: 0; padding: 0; border: 0; background: none; font: 450 12px/1.4 var(--font-mono); color: inherit; overflow-wrap: anywhere; user-select: text; }
-.ac-id-copy { flex: none; color: var(--gold); }
-.ac-id:hover code { color: var(--bone-2); }
+/* The score has a column of its own, straight down the list however long a name is; the API's name goes under both. */
+.ac-model { display: grid; grid-template-columns: minmax(0, 1fr) 40px; align-items: center; gap: 4px 10px; font-weight: 550; text-align: left; }
+.ac-model > span:first-child { overflow-wrap: anywhere; }
+.ac-model > .wc-copyable { grid-column: 1 / -1; grid-row: 2; }
 #usage { width: 100%; align-items: flex-start; }
 .ac-table { --row-inset: 14px; width: calc(100% + 2 * var(--row-inset)); max-width: none; margin-inline: calc(-1 * var(--row-inset)); border-collapse: separate; border-spacing: 0; font-size: 13.5px; font-variant-numeric: tabular-nums; }
 .ac-table th, .ac-table td { padding: 15px 10px; text-align: left; background: linear-gradient(var(--line) 0 0) bottom / 100% 1px no-repeat; }
@@ -106,10 +105,10 @@
 .ac-ok::before, .ac-warn::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 7px; vertical-align: 2px; background: currentColor; border-radius: 50%; }
 @container (min-width: 861px) {
   .ac-results .ac-table { table-layout: fixed; }
-  .ac-results .ac-table th:first-child { width: 30%; }
-  .ac-results .ac-table th:nth-child(7) { width: 13%; }
-  .ac-results .ac-table th:nth-child(6) { width: 8%; }
-  .ac-results .ac-table th:nth-child(8) { width: 11%; }
+  .ac-results .ac-table th:first-child { width: 34%; }
+  .ac-results .ac-table th:nth-child(6) { width: 14%; }
+  .ac-results .ac-table th:nth-child(5) { width: 9%; }
+  .ac-results .ac-table th:nth-child(7) { width: 12%; }
 }
 @container (max-width: 710px) {
   .ac-overview { grid-template-columns: minmax(0, 1fr); gap: 14px; }
@@ -123,15 +122,12 @@
   .ac-account a { margin-left: 0; }
   .ac-chart { flex-direction: column; align-items: start; }
   .ac-chart figure { width: 100%; }
-  [data-section=keys] .ac-card { padding-bottom: 126px; }
-  [data-section=keys] .ac-card .muted { max-width: 100%; }
-  [data-section=keys] .ac-horizon { width: 100%; height: 130px; }
 }
 @container (max-width: 480px) {
   .ac-facts > div { flex-direction: column; }
   .ac-facts dd { text-align: left; }
   .ac-overview .ac-facts > div { flex-direction: row; flex-wrap: wrap; }
-  .ac-account .mono { flex-basis: 100%; }
+  .ac-account .wc-copyable { flex-basis: 100%; }
 }
 /* Keep record labels attached to values on narrow panels. */
 @container (max-width: 860px) {
@@ -143,5 +139,11 @@
   .ac-table tr + tr { border-top: 1px solid var(--line); padding-top: 14px; }
   .ac-table td, .ac-table td:first-child, .ac-table td:last-child { display: grid; grid-template-columns: 36% minmax(0, 1fr); align-items: baseline; gap: 10px; padding: 0; text-align: right; border: 0; }
   .ac-table td::before { content: attr(data-label); color: var(--mute); text-align: left; font-size: 12.5px; }
+  /* a model's name heads its record: the whole width is for it */
+  .ac-results .ac-table td:first-child { grid-template-columns: minmax(0, 1fr); }
+  .ac-results .ac-table td:first-child::before { display: none; }
+  .ac-model { grid-template-columns: minmax(0, 1fr) 32px; }
 }
 .ac-cached { display: block; font-size: 12px; }
+.ac-fresh { flex: 1; min-width: 0; margin: 0; font-size: 12px; text-align: right; }
+.ac-fresh .wc-link { font-size: 12px; }

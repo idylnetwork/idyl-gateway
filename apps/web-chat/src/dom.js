@@ -39,6 +39,44 @@ export function mark(size = 26) {
   return svg;
 }
 
+/** Outline icons on a 24 x 24 grid: two sheets, a check mark. */
+const ICONS = { copy: ['M10 8h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z', 'M5 16a1 1 0 0 1-1-1V6a2 2 0 0 1 2-2h9a1 1 0 0 1 1 1'], done: ['M5 12.5l4.5 4.5L19 7.5'] };
+function outline(name) {
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of ICONS[name]) {
+    const p = document.createElementNS(SVG, 'path');
+    p.setAttribute('d', d);
+    svg.append(p);
+  }
+  return svg;
+}
+
+/**
+ * A short value that a click copies, with a small icon right after its end; the end of the value and the icon stay
+ * together when it wraps. A check mark confirms it for two seconds.
+ */
+export function copyValue(value) {
+  const said = h('span', { class: 'sr', role: 'status' });
+  const icon = h('span', { class: 'wc-copy-icon' }, outline('copy'));
+  const failed = h('small', { hidden: true, text: 'Select and copy by hand' });
+  const b = h('button', { type: 'button', class: 'wc-copy', 'aria-label': `Copy ${value}`, title: 'Copy' },
+    h('code', {}, value.slice(0, -4), h('span', { class: 'wc-copy-end' }, value.slice(-4), icon)));
+  let timer = null;
+  b.addEventListener('click', async () => {
+    let ok = true;
+    try { await globalThis.navigator.clipboard.writeText(value); } catch { ok = false; }
+    clearTimeout(timer);
+    icon.replaceChildren(outline(ok ? 'done' : 'copy'));
+    b.classList.toggle('is-copied', ok);
+    failed.hidden = ok;
+    said.textContent = ok ? 'Copied' : failed.textContent;
+    timer = setTimeout(() => { icon.replaceChildren(outline('copy')); b.classList.remove('is-copied'); failed.hidden = true; said.textContent = ''; }, 2000);
+  });
+  return h('span', { class: 'wc-copyable' }, b, failed, said);
+}
+
 /** The brain and an offering's intelligence score, explained on hover and to screen readers; null without a score. */
 export function scoreBadge(o) {
   const n = scoreOf(o);
@@ -86,6 +124,24 @@ export function installTips() {
   document.addEventListener('scroll', () => { hide(); if (mouse) point(document.elementFromPoint(mouse.clientX, mouse.clientY)); }, true);
   document.addEventListener('keydown', hide, true);
 }
+
+/**
+ * Marks the page with what the person last used, <html data-input="mouse|touch|pen|keys">: the focus ring is for the
+ * keyboard, and browsers show it on a list or a text field after a click too (styles/web-chat.css). Typing in a text
+ * field, a shortcut or scrolling with the arrows after a click is not moving around with the keyboard.
+ */
+export function installInputMark() {
+  const root = document.documentElement;
+  const text = 'textarea, input:not([type=checkbox], [type=radio], [type=button], [type=submit])';
+  document.addEventListener('pointerdown', (ev) => { root.dataset.input = ev.pointerType || 'mouse'; }, true);
+  document.addEventListener('keydown', (ev) => {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const at = ev.target instanceof Element ? ev.target : root;
+    if (ev.key === 'Tab' || (/^(Enter|Escape| )$/.test(ev.key) && !at.matches(text)) || (ev.key.startsWith('Arrow') && at.matches('select, option, [role=menuitem], [type=radio]'))) root.dataset.input = 'keys';
+  }, true);
+}
+/** A choice made with the mouse goes on to `el`; not with the keyboard (it would lose its place) or a finger (it would open the phone's keyboard). */
+export const focusAfterMouse = (el) => { if (document.documentElement.dataset.input === 'mouse') setTimeout(() => el?.focus({ preventScroll: true })); };
 
 export const $ = (sel) => document.querySelector(sel);
 

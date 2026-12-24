@@ -21,13 +21,13 @@ export const D_ALERTS = Object.freeze([
 ]);
 /** Crypto top-ups (topup/topup.js, main.js); health.js says which of them page. */
 export const TOPUP_ALERTS = Object.freeze([
-  'topup_held', 'topup_holds_full', 'topup_duplicate', 'topup_unknown_token', 'topup_taken_back', 'topup_correction_unmatched', 'topup_dismissals_dropped', 'topup_clock', 'topup_queue_long', 'topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_sums_differ', 'topup_sum_unanswered', 'topup_small_credits_full', 'topup_address_half', 'topup_paused', 'topup_resumed', 'topup_bad_answer', 'topup_service_down', 'topup_poll_failed', 'topup_events_gap', 'topup_events_changed', 'topup_ledger_unknown',
+  'topup_held', 'topup_holds_full', 'topup_duplicate', 'topup_unknown_token', 'topup_taken_back', 'topup_correction_unmatched', 'topup_dismissals_dropped', 'topup_clock', 'topup_queue_long', 'topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_sums_differ', 'topup_sum_unanswered', 'topup_small_credits_full', 'topup_early_full', 'topup_early_not_final', 'topup_address_half', 'topup_paused', 'topup_resumed', 'topup_bad_answer', 'topup_unsigned_answer', 'topup_service_down', 'topup_poll_failed', 'topup_events_gap', 'topup_events_changed', 'topup_ledger_unknown',
   'topup_address_refused', 'topup_address_cap', 'topup_pool_empty', 'topup_assignments_paused', 'topup_state_lost', 'topup_state_write_failed', 'topup_state_refused', 'topup_key_missing',
 ]);
 /** provider-tee's content-free log events (createProviders `log`); their fields pass only through the enums below. */
 export const D_LOG_EVENTS = Object.freeze([
   'accepted_list_loaded', 'key_refused_shared_with_failed_machine', 'review_for_unconfigured_route', 'route_entries_dropped',
-  'route_recheck_due', 'slow_for_unconfigured_route_dropped',
+  'route_recheck_due', 'slow_for_unconfigured_route_dropped', 'session_renewal',
 ]);
 
 /** Section 10: counts by reason. Label values must be in the enum given. */

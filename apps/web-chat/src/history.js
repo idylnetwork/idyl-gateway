@@ -12,10 +12,11 @@ function req(r) {
 const byPlace = (a, b) => (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) || b.updatedAt - a.updatedAt;
 
 /** IndexedDB history; memoryHistory() when IndexedDB is not there (a private window that refuses it, tests). */
-export async function openHistory(idb = globalThis.indexedDB) {
-  if (!idb) return memoryHistory();
+export async function openHistory(idb) {
   let db;
   try {
+    idb ??= globalThis.indexedDB; // naming it can throw where all site data is blocked
+    if (!idb) return memoryHistory();
     const open = idb.open(DB, 1);
     open.onupgradeneeded = () => {
       const s = open.result.createObjectStore(STORE, { keyPath: 'id' });

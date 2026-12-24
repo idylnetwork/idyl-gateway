@@ -13,8 +13,15 @@ export function topupOf(config, env, { ledger, dir, alert, connect, now, mono, t
     alert('topup_key_missing');
     return null;
   }
+  const since = mono ?? (() => performance.now());
+  let last = -Infinity;
+  const unsigned = () => { // at once, then once an hour while it lasts
+    if (since() - last < 3_600_000) return;
+    last = since();
+    alert('topup_unsigned_answer');
+  };
   try {
-    return createTopup({ config: c, client: createClient({ url: c.url, keyId: c.key_id, secret, connect, now, ...(timing?.callMs ? { timeoutMs: timing.callMs } : {}) }), ledger, store: topupStore(dir), alert, now, mono, timing });
+    return createTopup({ config: c, client: createClient({ url: c.url, keyId: c.key_id, secret, answerKey: c.answer_key, onUnsigned: unsigned, connect, now, ...(timing?.callMs ? { timeoutMs: timing.callMs } : {}) }), ledger, store: topupStore(dir), alert, now, mono, timing });
   } catch {
     alert('topup_state_refused');
     return null;
