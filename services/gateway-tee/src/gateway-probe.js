@@ -6,10 +6,11 @@
 //             first-token timeout inside the window, or a half-open route whose probe slot is free. At most one probe in
 //             flight per route, and none sooner than PROBE_MIN_INTERVAL_MS after the last one on that route; half-open:
 //             after a probe that timed out while the route stayed half-open, the gap doubles up to the route's cool-down
-//             (provider-tee's describe().slow_routes), and a pass or a re-trip resets it. 'balance' (balance.js): one route
-//             of a provider that refused for lack of our balance, when its wait is over; provider-tee reads the answer.
+//             (provider-tee's describe().slow_routes), and a pass or a re-trip resets it. 'balance' (balance.js): the
+//             try of a provider that refused for lack of our balance, whose routes are shown down until one is answered;
+//             provider-tee says when, with which key and how long an answer, reads the result, and spaces the tries itself.
 //   request   a fixed, content-free prompt (PROBE_PROMPT), max_tokens 1, through provider-tee's chat(route, req,
-//             signal, enclave, { probe: true }): provider-tee's separate probe key, never a pool key, no account id.
+//             signal, enclave, { probe: true }): provider-tee's separate probe key, no account id; a pool key only for a balance try.
 //             provider-tee takes the half-open slot itself. No ledger reservation, no charge and no record: nothing
 //             here touches the ledger.
 //   verdict   a first token (or a complete empty answer) is recorded by D. No first token within the users' first-token
@@ -42,23 +43,24 @@ export function createGatewayProbe({ providers, counters, now = Date.now, firstT
     }
   };
 
-  async function probe(id, mode) {
+  async function probe({ id, mode, key_id, max_tokens = 1 }) {
+    const balance = mode === 'balance';
     const ac = new AbortController();
     running.set(id, ac);
-    lastAt.set(id, now());
+    if (!balance) lastAt.set(id, now());
     try {
       const list = await withTimeout(Promise.resolve(providers.routes()), providerCallMs);
       const route = (list instanceof Map ? [...list.values()] : list).find((r) => r?.id === id);
-      if (!route || route.status !== 'up' || stopped) return;
+      if (!route || (route.status !== 'up' && !balance) || stopped) return;
       let enclave = null;
       try {
-        enclave = (await withTimeout(Promise.resolve(providers.verify(route)), providerCallMs))?.[0] ?? null;
+        enclave = (await withTimeout(Promise.resolve(providers.verify(route, ...(balance ? [{ balance }] : []))), providerCallMs))?.[0] ?? null;
       } catch {
         enclave = null;
       }
       if (!enclave) return fail('check_failed');
       if (stopped || ac.signal.aborted) return;
-      const request = { messages: [{ role: 'user', content: PROBE_PROMPT }], max_tokens: 1, stream: true };
+      const request = { messages: [{ role: 'user', content: PROBE_PROMPT }], max_tokens, stream: true };
       let timedOut = false;
       let onTimeout;
       const timeoutP = new Promise((r) => (onTimeout = r));
@@ -66,7 +68,7 @@ export function createGatewayProbe({ providers, counters, now = Date.now, firstT
       let iter = null;
       let verdict = null; // 'pass' | 'timeout' | reason
       try {
-        iter = providers.chat(route, request, ac.signal, enclave, { probe: true })[Symbol.asyncIterator]();
+        iter = providers.chat(route, request, ac.signal, enclave, { probe: true, ...(balance ? { balance, ...(key_id ? { key_id } : {}) } : {}) })[Symbol.asyncIterator]();
         for (;;) {
           if (timedOut) {
             verdict = 'timeout';
@@ -95,6 +97,7 @@ export function createGatewayProbe({ providers, counters, now = Date.now, firstT
           .catch(() => {});
       }
       if (stopped) return; // aborted by stop(): no verdict
+      if (balance) return verdict === 'pass' ? undefined : fail(verdict === 'timeout' ? 'error' : verdict); // nothing about the route's speed
       if (verdict === 'pass') return void gap.delete(id);
       if (verdict === 'timeout') {
         try {
@@ -127,10 +130,11 @@ export function createGatewayProbe({ providers, counters, now = Date.now, firstT
       try {
         const t = now();
         const candidates = typeof providers.probeCandidates === 'function' ? providers.probeCandidates() : [];
-        for (const { id, mode } of candidates) {
-          const wait = mode === 'half_open' ? (gap.get(id) ?? PROBE_MIN_INTERVAL_MS) : PROBE_MIN_INTERVAL_MS;
-          if (running.has(id) || t - (lastAt.get(id) ?? -Infinity) < wait) continue;
-          started.push(probe(id, mode));
+        for (const c of candidates) {
+          const { id, mode } = c;
+          const wait = mode === 'balance' ? 0 : mode === 'half_open' ? (gap.get(id) ?? PROBE_MIN_INTERVAL_MS) : PROBE_MIN_INTERVAL_MS;
+          if (running.has(id) || (wait > 0 && t - (lastAt.get(id) ?? -Infinity) < wait)) continue;
+          started.push(probe(c));
         }
       } catch {
         counters?.inc('gateway_probe_failed', 'error'); // never an uncaught exception from the timer

@@ -240,8 +240,6 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     getDeposits: run(async ({ cursor = null } = {}) => { const m = mem; const d = await op('topup.deposits', cursor ? { cursor } : {}); if (!cursor) m.deposits = d; if (d.deposits.some((x) => UNDERWAY.has(x.status))) m.expected = now() + EXPECTED_MS; return ok(d, d.deposits); }),
     /** { version, where, accepted_at }: the gateway keeps that this account accepted the Terms; where: 'sign_in' | 'top_up'. */
     acceptTerms: run(async (version, where) => ok(await op('terms.accept', { version, where }))),
-    /** { blockhash, last_valid_block_height } for a wallet transfer; refused when the gateway has none to give. */
-    getTransferParams: run(async (network) => ok(await op('topup.transfer', { network }))),
 
     /**
      * What the gateway enforces for this account: { requests_per_minute, concurrent_requests, account_ops_per_minute,

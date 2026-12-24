@@ -68,6 +68,12 @@ export function createKeyPool({ provider, keys = [], onAlert = () => {}, bans = 
       const g = groupOf(accountId);
       return g?.key && !g.key.banned && !g.key.gone ? { id: g.key.id, key: g.key.key } : null;
     },
+    /** A key accounts are on now, by its id (null: none such). */
+    keyById(id) {
+      const g = groups.find((x) => x.key?.id === id && !x.key.banned && !x.key.gone);
+      return g ? { id: g.key.id, key: g.key.key } : null;
+    },
+    keysInUse: () => [...new Set(groups.filter((g) => g.key && !g.key.banned && !g.key.gone).map((g) => g.key.id))],
     keyIdFor(accountId) {
       const g = groupOf(accountId);
       return g?.key && !g.key.banned && !g.key.gone ? g.key.id : null;

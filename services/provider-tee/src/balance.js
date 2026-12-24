@@ -13,18 +13,20 @@
 //
 //   'empty'  the provider is out at once.
 //   'key'    only that key is out: accounts on other keys keep the provider.
-//   'low'    alarm at once; out when a second account meets it within LOW_WINDOW_MS, or the try after an outage does. One
-//            account alone cannot take the provider from the others by asking for very long answers.
+//   'low'    alarm at once; out when a second account meets it within LOW_WINDOW_MS. One account alone cannot take the provider
+//            from the others by asking for very long answers.
 //
-// Tries: after RETRY_MS, on the gateway's probe where the provider has a probe key (`probed`), else by one customer's
-// request. A try costs a customer an error only in the second case, so there the wait doubles, up to RETRY_MAX_MS; it also
-// doubles when an account that just came back is empty again within RETRY_MAX_MS. The probe key may have a limit of its own
-// that reads like an empty account: after 3 refused probes (then 6, 12, at most 15) one customer's request tries as well.
-// Memory only: after a restart the first refusal says it again.
+// What is out stays out for every customer until a try of the gateway's own (gateway-probe.js) was answered: a customer's
+// request is never the try. A refused try costs nothing, the one that is answered a token or two. Tries go one at a time, first
+// after RETRY_MS, then slowly up to RETRY_MAX_MS apart. Each takes another key: the probe key where there is one, then the pool
+// keys in use, those not refused yet first (at once, as a budget on one key reads like an empty account). One answer brings
+// the provider back; the keys refused meanwhile stay out, each until it is answered itself. After 'low' a try asks for as
+// long an answer as the refused request did (it is cut at its first token), as a short one would pass and bring nothing back.
+// What is out is kept with the provider state, so a restart does not send customers there; it is tried at once then.
 export const RETRY_MS = 60_000;
-export const RETRY_MAX_MS = 15 * 60_000;
-const PROBES_FIRST = 3;
-const PROBES_MAX = 15;
+export const RETRY_MAX_MS = 5 * 60_000;
+const RETRY_STEP_MS = 15_000;
+const RELAPSE_MS = 15 * 60_000; // empty again this soon after it came back: the wait goes on doubled
 export const LOW_WINDOW_MS = 5 * 60_000;
 const NOT_OURS = new Set(['provider_error']);
 const KEY_ONLY = new Set(['api_key_limit_exceeded']);
@@ -47,88 +49,126 @@ export function refusalCode(body) {
   }
 }
 
-export function createBalances({ now = Date.now, onAlert = () => {}, probed = () => false } = {}) {
-  // provider, or `provider key` → { provider, key, since, until, wait, trying, failed, turnAfter, open }
-  //   trying: the claim of the one request that tries now, or null. failed: probes refused since a customer last tried;
-  //   at turnAfter it is a customer's turn (open), and stays so until one tried. The probes go on meanwhile.
+/**
+ * keysOf(provider) → the pool key ids in use; probeKeyOf(provider) → the probe key's id or null; onChange(entries): what is
+ * out, to be kept; restored: such entries from before the restart.
+ */
+export function createBalances({ now = Date.now, onAlert = () => {}, keysOf = () => [], probeKeyOf = () => null, onChange = () => {}, restored = [] } = {}) {
+  // provider, or `provider key` → { provider, key, since, until, wait, trying, refused, need, least, quiet }
+  //   until: the next try, not before; trying: the claim of the one that runs; refused: the keys refused in this outage;
+  //   tried: the keys tried or refused in it, the latest last; need: { route, max_tokens } of the request that was too dear
+  //   ('low'); least: max_tokens of a try;
+  //   quiet: a key that is out only until its own try, not announced yet.
   const out = new Map();
   const back = new Map(); // same → { at, wait } of its last return
-  const low = new Map(); // provider → Map(source → at)
+  const low = new Map(); // provider → Map(source → { at, need })
   const nameOf = (provider, key) => (key ? `${provider} ${key}` : provider);
-  const due = (s) => Boolean(s) && !s.trying && now() >= s.until;
-  const stateOf = (s) => (!s ? null : due(s) || (s.open && !s.trying) ? 'retry' : 'out');
+  const allKeys = (provider) => [probeKeyOf(provider), ...keysOf(provider)].filter(Boolean);
+  const kept = () => onChange([...out.values()].map(({ provider, key, since, need }) => ({ provider, key, since, ...(need ? { need } : {}) })));
+  const add = (provider, key, more) => out.set(nameOf(provider, key), { provider, key: key ?? null, since: now(), until: now(), wait: RETRY_MS, trying: null, refused: new Set(), tried: new Set(), need: null, least: 1, quiet: false, ...more });
+  for (const { provider, key, since, need } of restored) add(provider, key, { since, need: need ?? null });
+  const keyAlert = (s) => onAlert('provider_key_budget_empty', { provider: s.provider, key_id: s.key });
 
-  function probeRefused(s) {
-    if (++s.failed >= s.turnAfter) s.open = true;
-    s.until = now() + s.wait;
-  }
-
-  function trip(provider, key, claim) {
+  function trip(provider, key, by, need = null) {
     const name = nameOf(provider, key);
-    const s = out.get(name);
-    if (s && claim?.s !== s) return; // answers to requests sent before it went out
-    const t = now();
-    if (s) {
-      if (s.trying === claim) s.trying = null;
-      if (!key && claim.probe) return probeRefused(s);
-      if (key || !probed(provider)) s.wait = Math.min(s.wait * 2, RETRY_MAX_MS);
-      Object.assign(s, { until: t + s.wait, open: false, failed: 0, turnAfter: Math.min(s.turnAfter * 2, PROBES_MAX) });
-      return;
-    }
     const b = back.get(name);
-    const wait = b && t - b.at < RETRY_MAX_MS ? Math.min(b.wait * 2, RETRY_MAX_MS) : RETRY_MS;
-    out.set(name, { provider, key: key ?? null, since: t, until: t + wait, wait, trying: null, failed: 0, turnAfter: PROBES_FIRST, open: false });
-    onAlert(key ? 'provider_key_budget_empty' : 'provider_balance_empty', { provider, ...(key ? { key_id: key } : {}) });
+    const again = b && now() - b.at < RELAPSE_MS;
+    const wait = again ? Math.min(b.wait * 2, RETRY_MAX_MS) : RETRY_MS;
+    const other = !key && !need && !again && allKeys(provider).some((k) => k !== by);
+    add(provider, key, { until: now() + (other ? 0 : wait), wait, need, refused: new Set([by]), tried: new Set([by]) });
+    if (key) keyAlert(out.get(name));
+    else onAlert('provider_balance_empty', { provider });
+    kept();
   }
 
   return {
-    /** 'out' | 'retry' (one request may try) | null, for the provider as a whole. */
-    state: (provider) => stateOf(out.get(provider)),
-    keyState: (provider, key) => stateOf(out.get(nameOf(provider, key))),
-    /** Whether the gateway's probe should ask now. */
-    probeDue: (provider) => due(out.get(provider)),
-    /** Whether the next try is a customer's: no probe key, or its probes were refused too often to go by them alone. */
-    customersTurn: (provider) => stateOf(out.get(provider)) === 'retry' && (!probed(provider) || out.get(provider).open),
-    /** Before the POST → { ok, s?, probe }; ok false: out, or somebody else is trying. A claim with `s` is the try: end it. */
+    /** 'out' | null, for the provider as a whole. */
+    state: (provider) => (out.has(provider) ? 'out' : null),
+    keyState: (provider, key) => (out.has(nameOf(provider, key)) ? 'out' : null),
+    /** The tries due now, at most one per provider → [{ provider, key, probe_key, route?, max_tokens }]; each is handed out once. ready(provider): whether a route could carry one. */
+    due(ready = () => true) {
+      const t = now();
+      const tries = [];
+      for (const provider of new Set([...out.values()].map((s) => s.provider))) {
+        const keys = allKeys(provider);
+        for (const s of [...out.values()]) if (s.provider === provider && s.key && !keys.includes(s.key)) (out.delete(nameOf(provider, s.key)), kept()); // no account is on that key any more
+        const mine = [...out.values()].filter((s) => s.provider === provider);
+        const s = mine.find((x) => !x.key) ?? mine.filter((x) => t >= x.until && !x.trying).sort((a, b) => a.until - b.until)[0];
+        if (!s || s.trying || t < s.until || keys.length === 0 || !ready(provider)) continue;
+        const key = s.key ?? keys.find((k) => !s.tried.has(k)) ?? [...s.tried].find((k) => keys.includes(k));
+        s.tried.delete(key);
+        s.tried.add(key);
+        s.until = t + RETRY_MS; // also when this try ends without a word about the balance
+        tries.push({ provider, key, probe_key: key === probeKeyOf(provider), ...(s.need ? { route: s.need.route } : {}), max_tokens: Math.max(s.least, s.need?.max_tokens ?? 1) });
+      }
+      return tries;
+    },
+    /** Before the POST → { ok, s?, probe }; ok false: out for a customer, or a try runs already. A claim with `s` is the try: end it. */
     claim(provider, key, { probe = false } = {}) {
       const both = [out.get(provider), out.get(nameOf(provider, key))].filter(Boolean);
-      if (both.some((s) => stateOf(s) === 'out')) return { ok: false };
       const s = both[0];
-      const c = { ok: true, s, both, probe };
-      if (s && !(probe && s.open)) s.trying = c; // beside an open turn a probe takes nobody's place
+      if (s && (!probe || s.trying)) return { ok: false };
+      const c = { ok: true, s, both, probe, provider, key, at: now() };
+      if (s) s.trying = c;
       return c;
     },
     /** The provider took the request: whatever was out for it is back. */
     answered(c) {
+      let any = false;
       for (const s of c?.both ?? []) {
         const name = nameOf(s.provider, s.key);
         if (out.get(name) !== s) continue;
+        any = true;
         out.delete(name);
         back.set(name, { at: now(), wait: s.wait });
-        onAlert('provider_balance_back', { provider: s.provider });
+        if (!s.quiet) onAlert('provider_balance_back', { provider: s.provider });
+        if (s.key || s.need) continue;
+        for (const k of allKeys(s.provider)) if (k !== c.key && s.refused.has(k) && !out.has(nameOf(s.provider, k))) add(s.provider, k, { quiet: true });
       }
+      if (any) kept();
     },
-    refused(kind, provider, key, claim, source) {
-      if (kind === 'key') {
-        trip(provider, key, claim);
-        if (claim?.probe && claim.s && !claim.s.key) probeRefused(claim.s); // a probe on a spent key cannot tell about the account
-        else if (claim?.s && !claim.s.key) trip(provider, null, claim); // the account's try is over as well: nobody else tries before the next one is due
+    /** `ask`: { route, max_tokens } of the refused request. */
+    refused(kind, provider, key, claim, source, ask = null) {
+      const t = now();
+      const s = claim?.s;
+      if (s) { // the gateway's own try
+        if (out.get(nameOf(s.provider, s.key)) !== s) return;
+        s.wait = Math.min(s.wait + RETRY_STEP_MS, RETRY_MAX_MS);
+        s.until = t + s.wait;
+        s.refused.add(key);
+        if (s.quiet) {
+          s.quiet = false;
+          keyAlert(s);
+        }
+        if (!s.key && !s.need && allKeys(provider).some((k) => !s.tried.has(k))) s.until = t; // the other keys first
+        if (!s.key && kind === 'key' && !out.has(nameOf(provider, key))) trip(provider, key, key);
         return;
       }
-      if (kind === 'empty') return trip(provider, null, claim);
-      const t = now();
+      if ([provider, nameOf(provider, key)].some((n) => back.get(n)?.at >= claim?.at)) return; // sent before it came back
+      if (kind === 'key') return void (out.has(nameOf(provider, key)) || trip(provider, key, key));
+      const already = out.get(provider);
+      if (already) return void (already.refused.add(key), already.tried.add(key)); // sent before it went out
+      if (kind === 'empty') return trip(provider, null, key);
       const m = low.get(provider) ?? new Map();
-      for (const [k, at] of m) if (t - at >= LOW_WINDOW_MS) m.delete(k);
+      for (const [k, x] of m) if (t - x.at >= LOW_WINDOW_MS) m.delete(k);
       if (m.size === 0) onAlert('provider_balance_low', { provider });
-      m.set(source, t);
+      m.set(source, { at: t, need: ask });
       while (m.size > 16) m.delete(m.keys().next().value);
       low.set(provider, m);
-      if (m.size >= 2 || (claim?.s && !claim.s.key)) trip(provider, null, claim);
+      if (m.size < 2) return;
+      // the smaller of the two latest: what both could not have, so nobody waits for more than was asked
+      const need = [...m.values()].slice(-2).map((x) => x.need).filter(Boolean).sort((a, b) => a.max_tokens - b.max_tokens)[0] ?? null;
+      low.delete(provider);
+      trip(provider, null, key, need);
     },
-    /** The try ended without a word about the balance: the next request may try. */
+    /** The model refused the try as malformed (400, 422): some take no answer of one token. */
+    malformed(c) {
+      if (c?.s) c.s.least = 16;
+    },
+    /** The try ended, with or without a word about the balance. */
     release(c) {
       if (c?.s?.trying === c) c.s.trying = null;
     },
-    describe: () => [...out.values()].map((s) => ({ provider: s.provider, scope: s.key ? 'key' : 'account', since: s.since })),
+    describe: () => [...out.values()].filter((s) => !s.quiet).map((s) => ({ provider: s.provider, scope: s.key ? 'key' : 'account', since: s.since })),
   };
 }

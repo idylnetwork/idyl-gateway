@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rebuild the web chat's two vendored browser modules from their pinned packages, and compare them with the committed
-// copies, or write them: browser-deps.js (inputs here) and topup-deps.js (inputs in topup/: the Billing page's QR code
-// and wallet transfer, loaded only there).
+// copies, or write them: browser-deps.js (inputs here) and topup-deps.js (inputs in topup/: the Billing page's QR
+// code, loaded only there).
 //
 //   node apps/web-chat/vendor/build.mjs           rebuild in a temporary folder and compare (exit 1 if different)
 //   node apps/web-chat/vendor/build.mjs --write   rebuild and write both; one name after it writes that one only

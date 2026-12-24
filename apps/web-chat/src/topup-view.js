@@ -1,7 +1,7 @@
 // Billing's "Top up", one question on a screen: how much, which coin, which network (only where there are several), then this account's own
-// address (text, QR code) or a wallet in this browser, and the payment until the balance has it. Markup only: data from account-api.js, wallets from
-// topup.js. Nothing is picked for the person where there is a choice, so nobody sends on a network they did not choose.
-// Only what the ledger added is ever called credited; amounts, addresses and networks are shown as the gateway gave them.
+// address (text, QR code), and the payment until the balance has it. Markup only: data from account-api.js. The page only shows where to send:
+// it never looks for a wallet in this browser and never calls one. Nothing is picked for the person where there is a choice, so nobody sends on a
+// network they did not choose. Only what the ledger added is ever called credited; amounts, addresses and networks are shown as the gateway gave them.
 import { h, fmtMicro } from './dom.js';
 import * as W from './topup.js';
 import { backMark, checkMark, coinMark, coinName, coinRank, copyMark, doneMark, formerName, networkMark, noticeMark, pairMark, tickerOf } from './topup-marks.js';
@@ -151,15 +151,8 @@ export function smallestOf(a, dust) {
   const least = `${W.fromAtomic(a.minimum_atomic, a.decimals)} ${tickerOf(a.asset)}`;
   return dust && !a.stable ? `${dollars(dust)}, and at least ${least}` : least;
 }
-/** For our own tests with small payments: ?topup-test on the address lowers only what this page's wallet form asks for. */
+/** For our own tests with small payments: ?topup-test on the address lets this page choose less than the minimum. */
 const testing = () => new URLSearchParams(globalThis.location?.search ?? '').has('topup-test');
-/** Why the form does not take this amount, or null. `min`: micro-USD. */
-export function refusal(atomic, a, min) {
-  if (atomic === null) return `Type an amount such as ${a.stable && min ? min / 1e6 : W.fromAtomic(a.minimum_atomic, a.decimals)}, with at most ${a.decimals} decimals.`;
-  if (min && a.stable && worth(atomic, a) < min) return `The minimum is ${dollars(min)}.`;
-  if (atomic < BigInt(a.minimum_atomic)) return `The smallest amount of ${tickerOf(a.asset)} that can be credited is ${W.fromAtomic(a.minimum_atomic, a.decimals)}.`;
-  return null;
-}
 
 /** What wallets and exchanges call a token on these networks. */
 const ALIAS = { ethereum: 'ERC-20', bsc: 'BEP-20', tron: 'TRC-20' };
@@ -188,9 +181,9 @@ const WORDS = { start: 'Start a chat', close: 'You can close this page', noCopy:
 /**
  * createTopupView({ api, terms, table, onCredited, signedOut, alive, again }) → { cards(topup) → nodes, idle() }
  *   terms: the account's, { version, top_up } or null (none in force); alive(): still on screen; onCredited(): the ledger added or took back something since the last look; again(): load
- *   Billing once more. IDYL Desktop shows this same view: wallets false (no payment from a wallet), copy(address, network), copyText(the amount) and words are its own.
+ *   Billing once more. IDYL Desktop shows this same view: copy(address, network), copyText(the amount) and words are its own.
  */
-export function createTopupView({ api, terms, table, onCredited, signedOut, alive, again, loadDeps = () => import('../vendor/topup-deps.js'), wallets: withWallets = true, copy: copyAddress = (address) => globalThis.navigator.clipboard.writeText(address), copyText = (text) => globalThis.navigator.clipboard.writeText(text), words = WORDS }) {
+export function createTopupView({ api, terms, table, onCredited, signedOut, alive, again, loadDeps = () => import('../vendor/topup-deps.js'), copy: copyAddress = (address) => globalThis.navigator.clipboard.writeText(address), copyText = (text) => globalThis.navigator.clipboard.writeText(text), words = WORDS }) {
   let deps = null;
   const vendored = () => (deps ??= loadDeps().catch((e) => { deps = null; throw e; }));
   const ended = (r) => r.state === 'refused' && r.code === 'auth_failed' && (signedOut(), true);
@@ -281,8 +274,8 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
     let today = null;
     const times = new Map(); // network → its waiting times as topup.address said last: they follow this account's payments
     const timesOf = (n) => times.get(n.network) ?? n.credit_tiers;
-    const formMin = testing() ? dust : min;
-    const limits = () => ({ min: formMin, cap, ...mostNow({ cap, left: today?.left_usd_micro, min: min ?? 0 }) });
+    const least = testing() ? dust : min;
+    const limits = () => ({ min: least, cap, ...mostNow({ cap, left: today?.left_usd_micro, min: min ?? 0 }) });
     const dayUsed = () => `Your ${dollars(cap)} for 24 hours are used. A new payment is safe and is added ${today?.free_at > Date.now() ? `from about ${clock(today.free_at)}` : 'as soon as there is room again'}.`;
     let amount = null; // micro-USD the person chose
     const usable = networks.filter((n) => n.assets.length);
@@ -312,7 +305,7 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
     ]);
 
     // -------------------------------------------------------------------------------------------- the payment being made
-    let live = null; // { box, before: ids known when the address was opened, asked: ids known when the amount was chosen, round: how often it was, sent: what the page's own wallet form sent, in which round, none: no address to send to }
+    let live = null; // { box, before: ids known when the address was opened, asked: ids known when the amount was chosen, none: no address to send to }
     function follow(d) {
       const note = statusNote(d, { smallest: smallest(d), early, cap });
       const [label, tone] = STATUS[d.status];
@@ -329,136 +322,21 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
     const old = (rows, network, asset) => new Set(rows.filter((d) => !['seen', 'confirming', 'processing'].includes(d.status) || d.network !== network.network || d.asset !== asset.asset).map((d) => d.id));
     function drawLive({ rows, loaded }) {
       if (!live) return;
-      const { box, before, sent } = live;
+      const { box, before } = live;
       if (before === null) live.before = old(rows, live.network, live.asset);
       const mine = rows.filter((d) => !live.before.has(d.id));
-      const pending = sent.filter((x) => !x.id || !rows.some((d) => d.txid?.toLowerCase() === x.id.toLowerCase()));
       if (loaded) live.asked ??= new Set(rows.map((d) => d.id));
       // the amount on screen is on its way: nothing more to say about it. Not another coin or network, nor a payment sent for the amount before this one.
-      const forThis = (d) => d.network === live.network.network && d.asset === live.asset.asset && STATUS[d.status][1] !== 'bad' && live.asked && !live.asked.has(d.id)
-        && !sent.some((x) => x.round !== live.round && x.id && x.id.toLowerCase() === d.txid?.toLowerCase());
-      live.paid = pending.some((x) => x.round === live.round) || mine.some(forThis);
+      const forThis = (d) => d.network === live.network.network && d.asset === live.asset.asset && STATUS[d.status][1] !== 'bad' && live.asked && !live.asked.has(d.id);
+      live.paid = mine.some(forThis);
       live.fits?.();
-      redraw(box, JSON.stringify([live.none, mine, pending, mine.map((d) => statusNote(d))]), () => [
-        ...pending.map((x) => h('div', { class: 'tu-live is-live' }, h('span', { class: 'tu-pulse is-live' }), h('div', {}, h('p', { class: 'tu-live-title', text: `${x.text} sent from your wallet` }), h('p', { text: 'Waiting for the network to show it.' })))),
+      redraw(box, JSON.stringify([live.none, mine, mine.map((d) => statusNote(d))]), () => [
         ...mine.slice(0, LIVE_MAX).map(follow),
-        pending.length || mine.some((d) => !DONE.has(d.status)) ? h('p', { class: 'muted tu-close', text: `${words.close}: it is credited all the same.` }) : null,
-        mine.length || pending.length || live.none ? null : h('div', { class: 'tu-live' }, h('span', { class: 'tu-pulse' }), h('div', {}, h('p', { class: 'tu-live-title', text: 'Waiting for your payment' }), live.soon, h('p', { class: 'muted', text: `It shows up here by itself. ${words.close}.` }))),
+        mine.some((d) => !DONE.has(d.status)) ? h('p', { class: 'muted tu-close', text: `${words.close}: it is credited all the same.` }) : null,
+        mine.length || live.none ? null : h('div', { class: 'tu-live' }, h('span', { class: 'tu-pulse' }), h('div', {}, h('p', { class: 'tu-live-title', text: 'Waiting for your payment' }), live.soon, h('p', { class: 'muted', text: `It shows up here by itself. ${words.close}.` }))),
       ]);
     }
     const list = feed((s) => { drawHistory(s); drawLive(s); live?.times?.(s.rows); }, () => { paused = false; panel.querySelector('.is-paused')?.remove(); live?.facts?.(); });
-
-    // -------------------------------------------------------------------------------------------- pay from a wallet
-    /** The wallets that can pay on this network: [{ name, pay }]. None, and no form, when anything it needs is missing. */
-    async function walletsFor(network) {
-      if (!withWallets) return [];
-      if (network.family === 'evm') return (await W.evmWallets()).map((x) => ({ name: x.name, pay: (p) => W.payEvm({ provider: x.provider, ...p }) }));
-      if (network.family !== 'solana') return [];
-      const d = await vendored();
-      const found = W.solanaWallets(d);
-      if (!found.length || !(await api.getTransferParams('solana')).data) return [];
-      const params = async () => {
-        const r = await api.getTransferParams('solana');
-        if (!r.data) throw Object.assign(new Error('IDYL could not prepare the payment just now. Nothing was sent. Try again in a moment.'), { said: true });
-        return r.data;
-      };
-      return found.map((x) => ({ name: x.name, pay: (p) => W.paySolana({ deps: d, wallet: x.wallet, params, asset: p.asset, to: p.to, atomic: p.atomic }) }));
-    }
-
-    /**
-     * The chosen amount → review (network, coin, amount, whole address) → the wallet. Nothing opens before the last step. Only where the coin's
-     * price is not known does it ask how much of the coin. `quote()`: what the screen says now (quoteOf); `usual(micro)`: the wait in words, or null.
-     * → { box, reviewing(), sync(picked) }: sync when another amount was chosen, or its price moved.
-     */
-    function payForm({ network, asset, address, wallets, quote, usual }) {
-      const box = h('section', { class: 'tu-pay', 'aria-label': 'Pay from your wallet' });
-      const typed = h('input', { id: 'tu-amount', type: 'text', inputmode: 'decimal', autocomplete: 'off', placeholder: '0.0', 'aria-describedby': 'tu-amount-note' });
-      const wallet = h('select', { id: 'tu-wallet' }, wallets.map((x, i) => h('option', { value: i, text: x.name })));
-      const why = h('p', { class: 'tu-note', role: 'alert', id: 'tu-amount-note' });
-      const said = (atomic) => `${W.fromAtomic(atomic, asset.decimals)} ${tickerOf(asset.asset)}`;
-      let form = null; // what the open form was drawn for: 'known' | 'asks'; null: another step is on screen
-      let stay = false; // the wallet is asked, or the payment is sent
-      let reviewed = null; // the quote under review
-      const edit = () => {
-        const { atomic } = quote();
-        const known = atomic !== null;
-        reviewed = null;
-        form = known ? 'known' : 'asks';
-        stay = false;
-        why.textContent = '';
-        box.replaceChildren(h('h4', { text: 'Or pay from your wallet' }),
-          h('div', { class: `tu-fields${known ? ' is-known' : ''}` }, known ? null : h('label', { for: 'tu-amount' }, `Amount in ${tickerOf(asset.asset)}`, typed), h('label', { for: 'tu-wallet' }, 'Wallet', wallet),
-            h('button', { type: 'button', class: 'btn-ghost', id: 'tu-review', text: known ? `Pay ${said(atomic)}` : 'Review payment', onclick: review })), why);
-      };
-      typed.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); review(); } });
-      typed.addEventListener('input', () => { why.textContent = ''; typed.removeAttribute('aria-invalid'); });
-      function review() {
-        const q = quote();
-        const chosen = q.atomic !== null;
-        const atomic = q.atomic ?? W.toAtomic(typed.value, asset.decimals);
-        why.textContent = refusal(atomic, asset, formMin) ?? '';
-        if (why.textContent) { typed.setAttribute('aria-invalid', 'true'); return typed.focus(); }
-        form = null;
-        reviewed = q;
-        const { round, sent } = live;
-        const by = wallets[Number(wallet.value)];
-        const text = said(atomic);
-        const out = h('p', { class: 'tu-note', role: 'status' });
-        const again = () => { edit(); box.querySelector('#tu-review').focus(); };
-        const back = h('button', { type: 'button', class: 'btn-ghost', text: 'Back', onclick: again });
-        const go = h('button', { type: 'button', class: 'btn-gold', id: 'tu-send', text: `Open ${by.name}` });
-        go.addEventListener('click', async () => {
-          go.disabled = back.disabled = stay = true;
-          out.textContent = `Confirm the payment in ${by.name}…`;
-          try {
-            const id = await by.pay({ network, asset, to: address, atomic });
-            sent.push({ id, text, round }); // for the amount that was reviewed, whatever was chosen while the wallet asked
-            if (!alive()) return;
-            if (!box.isConnected) return drawLive(list.now());
-            reviewed = null;
-            const url = W.explorerUrl(network, id);
-            box.replaceChildren(h('h4', { text: 'Payment sent', tabindex: '-1' }),
-              h('p', {}, `${text} on ${network.name} is on its way. It is added to your balance automatically. `, url ? outside(url, 'Transaction ↗', 'View the transaction in a public explorer') : null),
-              h('button', { type: 'button', class: 'btn-ghost btn-sm', text: 'Pay again', onclick: () => { typed.value = ''; again(); } }));
-            box.querySelector('h4').focus();
-            drawLive(list.now());
-            list.look();
-          } catch (e) {
-            if (!alive()) return;
-            const words = W.walletProblem(e);
-            if (live?.round !== round) { // another amount was chosen meanwhile: that one is paid from here on
-              again();
-              why.textContent = words;
-              return;
-            }
-            out.textContent = words;
-            go.disabled = back.disabled = stay = false;
-            go.focus();
-          }
-        });
-        const worthIt = asset.stable ? `About ${fmtMicro(worth(atomic, asset))}` : chosen ? `About ${dollars(q.micro)}` : 'Its dollar value when confirmed';
-        box.replaceChildren(h('h4', { text: 'Check before you pay', tabindex: '-1' }),
-          h('dl', { class: 'ac-facts' }, [
-            ['You send', text], ['Network', network.name], ['To your IDYL address', h('code', { class: 'tu-code', text: address })],
-            asset.contract ? ['Token contract', h('code', { class: 'tu-code', text: asset.contract })] : null,
-            ['Added to your balance', `${worthIt}${chosen && usual(q.micro) ? `, usually ${usual(q.micro)} after you send` : ''}`],
-          ].filter(Boolean).map(([k, v]) => h('div', {}, h('dt', { text: k }), h('dd', {}, v)))),
-          h('p', { class: 'muted' }, `Your wallet adds the network’s fee${network.family === 'solana' && asset.contract ? ' and, the first time, about 0.002 SOL to open the token account' : ''}. Check that it shows this same address: a payment cannot be undone.`),
-          out, h('div', { class: 'tu-actions' }, go, back));
-        box.querySelector('h4').focus();
-      }
-      edit();
-      return { box, reviewing: () => reviewed !== null, sync: (picked) => {
-        if (stay) return;
-        const { micro, atomic } = quote();
-        if (form === null && !picked && reviewed.micro === micro && reviewed.atomic === atomic) return;
-        if (picked || form !== (atomic === null ? 'asks' : 'known')) {
-          const had = box.contains(document.activeElement);
-          edit();
-          if (had) box.querySelector('#tu-review').focus();
-        } else box.querySelector('#tu-review').textContent = `Pay ${said(atomic)}`;
-      } };
-    }
 
     // -------------------------------------------------------------------------------------------- choose, then pay
     const panel = h('div', { class: 'tu-panel' });
@@ -664,19 +542,17 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
       const ticker = tickerOf(asset.asset);
       const alias = aliasOf(network, asset);
       const where = `${network.name}${alias ? ` (${alias})` : ''}`;
-      let quote = null; // what to send, as it stands on screen: the amount, Copy, the wallet form and what is said of them come from it alone
+      let quote = null; // what to send, as it stands on screen: the amount, Copy and what is said of them come from it alone
       let copiedAt = -Infinity;
       let quotedAt = 0;
-      let form = null; // the wallet form
       let tiers = timesOf(network);
       const number = () => W.fromAtomic(quote.atomic, asset.decimals);
       const place = h('div', { class: 'tu-place' });
-      const wallet = h('div', { class: 'tu-paybox' });
       const facts = h('div', { class: 'tu-facts' });
       const soon = h('p', { class: 'tu-soon' });
       const liveBox = h('div', { class: 'tu-livebox' });
       const same = kept?.network.network === network.network && kept.asset.asset === asset.asset ? kept : null;
-      live = { box: liveBox, before: same?.before ?? (list.now().loaded ? old(list.now().rows, network, asset) : null), network, asset, sent: same?.sent ?? [], round: same ? same.round + 1 : 0, soon, fits: () => drawFits(), facts: () => drawFacts() };
+      live = { box: liveBox, before: same?.before ?? (list.now().loaded ? old(list.now().rows, network, asset) : null), network, asset, soon, fits: () => drawFits(), facts: () => drawFacts() };
       const over = (micro, lim = limits()) => !lim.used && lim.most !== null && micro > lim.most;
       const usual = (micro) => (limits().used || over(micro) ? null : usualWait(tiers, sizeOf(micro, asset, limits().most)) ?? (network.expected_seconds === null ? null : wait(network.expected_seconds)));
       function drawFacts() {
@@ -719,7 +595,6 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
         amount = micro;
         copiedAt = -Infinity;
         live.asked = null;
-        live.round++;
         drawLive(list.now());
         drawSum(true);
         const chip = panel.querySelector('[data-change=amount]');
@@ -727,11 +602,10 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
         chip.setAttribute('aria-label', `Change amount: ${dollars(micro)}`);
         say(`Send ${value.textContent} on ${network.name}.`);
       }
-      /** The coins on screen stay while they are reviewed, on their way, just copied or under the pointer, as long as their price is not too old. */
+      /** The coins on screen stay while they are on their way, just copied or under the pointer, as long as their price is not too old. */
       function held() {
-        if (form?.reviewing() && quote.atomic === null) return true; // typed by hand
         if (quote.atomic === null || (!asset.stable && Date.now() - quote.checked > PRICE_MAX_MS)) return false;
-        return Boolean(form?.reviewing()) || live.paid || Date.now() - copiedAt < COPIED_MS || ((sumBox.matches(':hover') || sumBox.contains(document.activeElement)) && Date.now() - quotedAt < HELD_MS);
+        return live.paid || Date.now() - copiedAt < COPIED_MS || ((sumBox.matches(':hover') || sumBox.contains(document.activeElement)) && Date.now() - quotedAt < HELD_MS);
       }
       function drawSum(picked = false) {
         if (picked || !quote || !held()) {
@@ -745,7 +619,6 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
         under.textContent = asset.stable ? fee : known ? `About ${dollars(quote.micro)} at the price of ${clock(quote.at)}. ${fee}` : `Your wallet or exchange shows how much ${ticker} that is.`;
         drawFits();
         drawFacts();
-        form?.sync(picked);
       }
       /** Only when not all of the amount can be added now; nothing about a payment that is on its way already. */
       function drawFits() {
@@ -777,7 +650,7 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
       body.replaceChildren(
         h('header', { class: 'tu-head' }, pairMark(asset.asset, network.network), h('div', {}, title,
           h('p', { class: 'tu-warning', role: 'note' }, h('strong', { text: `Send only ${ticker}, only on ${network.name}.` }), ` Choose ${where} in your wallet or exchange too. Sent any other way, the money can be lost.${former ? ` ${coinName(asset.asset)} is the coin formerly called ${former}; some wallets still show the old name.` : ''}${network.family === 'ton' ? ' No memo or comment is needed.' : ''}`))),
-        liveBox, place, wallet,
+        liveBox, place,
         h('details', { class: 'tu-all' }, h('summary', { text: 'Good to know' }), facts,
           asset.contract ? h('p', { class: 'muted' }, `Token contract of ${ticker}, only to check that yours is the right one. Never send to the contract itself.`, h('code', { class: 'tu-code', text: asset.contract })) : null));
 
@@ -807,7 +680,6 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
       /** The place of the QR code until it is drawn, as high as with it, so nothing moves then. */
       function qrPlace() { return h('div', { class: 'tu-qrbox' }, h('div', { class: 'tu-qrframe is-empty' }), h('p', { class: 'muted', 'aria-hidden': 'true', text: '\u00a0' })); }
       function start() {
-        const found = walletsFor(network).catch(() => []);
         const code = vendored().catch(() => null);
         const load = async () => {
           const label = () => h('p', { class: 'tu-label', id: 'tu-address-label', text: `Your ${network.name} address` });
@@ -871,11 +743,6 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
             sumBox, label(), text, copy)));
           say(`Your ${network.name} address is ready.`);
           code.then((d) => { qr.replaceChildren(...(d ? [h('div', { class: 'tu-qrframe' }, qrCode(d, address)), h('p', { class: 'muted', text: 'Address only, without the amount' })] : [h('p', { class: 'muted', text: 'The QR code could not be loaded. Copy the address instead.' })])); });
-          const wallets = await found;
-          if (here() && wallets.length) {
-            form = payForm({ network, asset, address, wallets, quote: () => quote, usual });
-            wallet.replaceChildren(form.box);
-          }
         };
         load();
       }

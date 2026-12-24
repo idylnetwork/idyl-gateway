@@ -128,19 +128,11 @@
 .tu-folded:not([open]) { padding-block: 18px; }
 .tu-folded > summary + .muted { margin: 10px 0; }
 
-/* from a wallet */
+/* notes: a problem, a state */
 .tu-note, .ac-body .tu-note[role=status] { color: var(--bone); }
 .tu-note:empty { display: none; }
 .tu-note[role=alert] { color: #ffac96; }
 div.tu-note { display: grid; gap: 10px; justify-items: start; }
-.tu-pay { display: flex; flex-direction: column; align-items: start; gap: 14px; padding-top: 18px; border-top: 1px solid var(--line); }
-.tu-pay dd .tu-code { display: block; }
-.tu-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 12px; align-items: end; width: 100%; }
-.tu-fields.is-known { grid-template-columns: minmax(0, 320px) auto; justify-content: start; }
-.tu-fields label { display: grid; gap: 6px; color: var(--bone-2); font-size: 13px; }
-.tu-fields :is(input, select) { height: 44px; min-width: 0; width: 100%; padding: 0 12px; color: var(--bone); border: 1px solid var(--line-strong); border-radius: 10px; background: var(--ink-950); font: inherit; font-size: 16px; }
-.tu-fields [aria-invalid] { border-color: #ffac96; }
-.tu-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 
 /* every payment so far */
 .tu-history { display: grid; gap: 14px; justify-items: start; }
@@ -172,7 +164,6 @@ div.tu-note { display: grid; gap: 10px; justify-items: start; }
   .is-loading .tu-own > .tu-value { min-height: 3.2em; } /* an address takes two lines here: nothing moves when it comes */
   .tu-qrbox { padding: 18px 18px 18px 0; }
   .tu-cells { grid-template-columns: minmax(0, 1fr); gap: 14px; }
-  .tu-fields, .tu-fields.is-known { grid-template-columns: minmax(0, 1fr); }
 }
 /* a phone: the QR code stands above the amount and the address, in sight at once */
 @container (max-width: 470px) {

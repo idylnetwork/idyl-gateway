@@ -5,7 +5,7 @@ body { overflow: hidden; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 /* The focus ring is for the keyboard. Browsers also show it on a list or a text field after a click (dom.js installInputMark). */
 :root:is([data-input=mouse], [data-input=touch], [data-input=pen]) :focus-visible { outline: none !important; }
-:root:is([data-input=mouse], [data-input=touch], [data-input=pen]) :is(.wc-si-email, .ac-field, .ac-filters, .tu-fields) :is(input, select):focus:not([aria-invalid=true]) { border-color: #768193; }
+:root:is([data-input=mouse], [data-input=touch], [data-input=pen]) :is(.wc-si-email, .ac-field, .ac-filters) :is(input, select):focus:not([aria-invalid=true]) { border-color: #768193; }
 :root[data-input=keys] .wc-composer:has(textarea:focus) { border-color: var(--bone-2); }
 @media (scripting: none) { .wc-boot { display: none; } }
 .wc-late { visibility: hidden; font-size: 13px; animation: wc-late 0s 20s forwards; } /* for a load that never ends */
