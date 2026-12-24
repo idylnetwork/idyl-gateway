@@ -54,13 +54,30 @@ function usable(pem, t) {
   }
 }
 let jwksCache = null; // { at, keys }
+let jwksLoading = null; // the one fetch under way: all routes wait for it
+/** NVIDIA replaces its signing keys several times a day, one server after the other. */
+const JWKS_MISS_RETRY_MS = 10_000;
 
 const fail = (reason) => {
   throw new CheckFailed('gpu', reason);
 };
 
-export async function fetchJwks({ fetch = pqFetch, now = Date.now } = {}) {
-  if (jwksCache && now() - jwksCache.at < JWKS_TTL_MS) return jwksCache.keys;
+/**
+ * NVIDIA's signing keys, kept for an hour. kids: the keys an answer names. One that is not in the kept list means that
+ * NVIDIA has new keys: the list is read again at once, but not within JWKS_MISS_RETRY_MS of the last read. A kid that is
+ * still missing then fails in verifyJwt ('jwt_key'), as before: a key is only ever taken from NVIDIA's list.
+ */
+export async function fetchJwks({ fetch = pqFetch, now = Date.now, kids = [] } = {}) {
+  const age = jwksCache ? now() - jwksCache.at : Infinity;
+  const missing = () => kids.some((kid) => !jwksCache.keys.some((k) => k?.kid === kid));
+  if (age < JWKS_TTL_MS && (age < JWKS_MISS_RETRY_MS || !missing())) return jwksCache.keys;
+  jwksLoading ??= loadJwks({ fetch, now }).finally(() => {
+    jwksLoading = null;
+  });
+  return jwksLoading;
+}
+
+async function loadJwks({ fetch, now }) {
   let r;
   try {
     r = await fetch(`${NRAS_URL}/.well-known/jwks.json`, { signal: AbortSignal.timeout(30_000) });
@@ -72,6 +89,20 @@ export async function fetchJwks({ fetch = pqFetch, now = Date.now } = {}) {
   if (!Array.isArray(j?.keys) || j.keys.length === 0) fail('jwks_format');
   jwksCache = { at: now(), keys: j.keys };
   return j.keys;
+}
+
+/** The key ids an NRAS answer names, unchecked: only to see whether the kept list is too old. */
+function kidsOf(tokens) {
+  const kids = new Set();
+  for (const t of [tokens?.[0]?.[1], ...Object.values(tokens?.[1] ?? {})]) {
+    try {
+      const { kid } = JSON.parse(Buffer.from(t.split('.')[0], 'base64url').toString('utf8'));
+      if (typeof kid === 'string') kids.add(kid);
+    } catch {
+      // verifyNrasTokens refuses it
+    }
+  }
+  return [...kids];
 }
 
 /**
@@ -95,7 +126,7 @@ export async function attestGpus({ nonce, arch, evidenceList, fetch = pqFetch, n
   }
   if (!r.ok) fail(`nras_http_${r.status}`);
   const tokens = await r.json().catch(() => null);
-  const jwks = await fetchJwks({ fetch, now });
+  const jwks = await fetchJwks({ fetch, now, kids: kidsOf(tokens) });
   const v = verifyNrasTokens(tokens, { nonce, jwks, now: now(), expectCount: evidenceList.length });
   return { tokens, ...v, keys: nrasKeysUsed(tokens, jwks), crl: await crl }; // for the evidence
 }
@@ -103,4 +134,5 @@ export async function attestGpus({ nonce, arch, evidenceList, fetch = pqFetch, n
 /** Test hook: clear the JWKS cache. */
 export function _resetJwksCache() {
   jwksCache = null;
+  jwksLoading = null;
 }
