@@ -23,6 +23,8 @@ export const ERR = Object.freeze({
   NO_ROUTE: 'no_route', // G3, R-C4
   PROVIDER_CHECK: 'provider_check_failed', // G4
   PROVIDER_REFUSED: 'provider_refused',
+  NOT_SENT: 'request_not_sent', // v0.19: our own check before sending (provider-tee OWN_REFUSALS.request)
+  TOO_LONG: 'too_long', // v0.19: more than the model's context window
   RATE_LIMITED: 'rate_limited', // R-P7 (IDYL's own limit and the provider's)
   FIRST_TOKEN_TIMEOUT: 'first_token_timeout', // R-B3
   TOTAL_TIMEOUT: 'total_timeout', // R-B3

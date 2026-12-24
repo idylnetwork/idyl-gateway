@@ -5,13 +5,16 @@
  * What chat() throws (interface with B, gateway.js PROVIDER_CODES): code ∈ 'rejected' | 'rate_limited' | 'error' |
  * 'unavailable' (the provider refuses everybody's requests now, balance.js; nothing billed).
  * usage = what the provider billed, when known ({input_tokens, output_tokens}; {0,0} = billed nothing).
+ * why = for a refusal of our own, made before the provider had the whole request: a word of OWN_REFUSALS (constants.js), never
+ * anything from the request. Absent: the provider answered so (`http`), or it is not known.
  */
 export class ProviderError extends Error {
-  constructor(code, usage) {
+  constructor(code, usage, why) {
     super(code);
     this.name = 'ProviderError';
     this.code = code;
     if (usage) this.usage = usage;
+    if (why) this.why = why;
   }
 }
 

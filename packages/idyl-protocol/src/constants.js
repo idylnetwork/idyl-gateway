@@ -8,7 +8,7 @@ export const PROTOCOL_VERSION = 1;
  * request without `proto` comes from a client of v0.3 or earlier (PROTO_ASSUMED_WHEN_ABSENT). A gateway answers each
  * client only with fields and ops of that client's version (resultFor): the compatibility rule.
  */
-export const PROTOCOL_MINOR = 17;
+export const PROTOCOL_MINOR = 19;
 export const PROTO_ASSUMED_WHEN_ABSENT = 3;
 
 const MIN = 60_000;

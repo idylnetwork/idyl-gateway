@@ -127,9 +127,9 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
       return (async function* () {
         // Policy 2026-12-15 (11): Tinfoil is used for model question and answer only; a paid extra (web search,
         // documents, any non-function tool) is refused before any POST, so Tinfoil's export covers all it bills.
-        if (paidExtra(req)) throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 });
+        if (paidExtra(req)) throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 }, 'paid_extra');
         const effort = req?.reasoning_effort;
-        if (effort !== undefined && !EFFORTS.includes(effort)) throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 });
+        if (effort !== undefined && !EFFORTS.includes(effort)) throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 }, 'effort');
         const body = Buffer.from(JSON.stringify(upstreamBody(req, handle.upstream, { ...(effort === undefined ? {} : { reasoning_effort: effort }), ...(cacheSalt ? { cache_salt: cacheSalt } : {}) })));
         let res;
         try {
@@ -148,7 +148,7 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
           // Connect-stage failures happen before the POST is written: nothing sent, nothing billed. Any later failure
           // may come after the body was sent, so usage stays unknown.
           if (e?.code === 'tls_pin') {
-            const err = new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 });
+            const err = new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 }, 'tls_pin');
             err.binding = true; // G4 binding failed at request time: api drops the route's entries
             throw err;
           }

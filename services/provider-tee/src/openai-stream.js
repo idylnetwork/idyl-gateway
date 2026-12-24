@@ -17,7 +17,7 @@ export function upstreamBody(request, upstreamModel, extra = {}) {
   if (Array.isArray(out.messages)) {
     out.messages = out.messages.map((m) => (Array.isArray(m?.tool_calls) ? { ...m, tool_calls: m.tool_calls.map((c) => (c && typeof c === 'object' ? (({ index, ...rest }) => rest)(c) : c)) } : m));
   }
-  if (!Number.isSafeInteger(out.max_tokens) || out.max_tokens <= 0) throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 });
+  if (!Number.isSafeInteger(out.max_tokens) || out.max_tokens <= 0) throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 }, 'max_tokens');
   return { ...out, ...extra, stream: true, stream_options: { include_usage: true } };
 }
 
@@ -25,14 +25,28 @@ export function upstreamBody(request, upstreamModel, extra = {}) {
  * The error for an upstream HTTP status (never its body): 4xx refused before inference (nothing billed), 5xx usage
  * unknown. `.http` = the status, for the API's route and key handling (R-P4, R-P7, section 7). `body` is read for one word
  * only: whether the provider refuses for lack of our balance (`.balance`, balance.js). That is no fault of the request:
- * 'unavailable'.
+ * 'unavailable'. And for one yes or no: whether it refuses because the request is longer than the model's context window (`.too_long`).
  */
 export function httpError(status, body = null) {
   const balance = balanceRefusal(status, status === 402 || status === 429 ? refusalCode(body) : null);
   if (balance) return Object.assign(new ProviderError('unavailable', { input_tokens: 0, output_tokens: 0 }), { http: status, balance });
   const e = status < 500 ? new ProviderError(statusCode(status), { input_tokens: 0, output_tokens: 0 }) : new ProviderError(statusCode(status));
   e.http = status;
+  if ([400, 413, 422].includes(status) && saysTooLong(body)) e.too_long = true;
   return e;
+}
+
+// What the engines behind the providers say (vLLM, SGLang), and OpenAI's own code for it.
+const TOO_LONG = /\b(?:maximum (?:context|model) length|model'?s? (?:maximum )?context (?:length|window))\b[^\d]{0,20}\d/i; // always with its figure
+/** Only the error's own code and the start of its message are looked at: a body may repeat what the request said. */
+function saysTooLong(body) {
+  try {
+    const said = JSON.parse(String(body));
+    const e = said?.error && typeof said.error === 'object' ? said.error : said;
+    return e?.code === 'context_length_exceeded' || (typeof e?.message === 'string' && TOO_LONG.test(e.message.slice(0, 300)));
+  } catch {
+    return false;
+  }
 }
 
 /** Nothing could be sent (connect, TLS group, DNS): nothing billed; `.unreachable` for the API (section 7). */

@@ -306,12 +306,13 @@ export class Archive {
     }
   }
 
-  /** Day files present, ascending. */
+  /** Day files present, ascending; none when nothing was archived yet. Any other error throws: "cannot be read" is not "no records". */
   days() {
     try {
       return fs.readdirSync(this.dir).map((f) => DAY_FILE.exec(f)?.[1]).filter(Boolean).sort();
-    } catch {
-      return [];
+    } catch (e) {
+      if (e?.code === 'ENOENT') return [];
+      throw new LedgerError('archive_unavailable', 'archive folder unreadable');
     }
   }
 
@@ -363,6 +364,13 @@ export class Archive {
   async ofAccount(day, account_id, check = null) {
     const out = [];
     for await (const r of this.#records(day, account_id, check)) if (r.account_id === account_id) out.push(r);
+    return out;
+  }
+
+  /** Every charge of one day, one per request (the later line when a crash left two): id → { account_id, amount, finished_at }. */
+  async charges(day, check = null) {
+    const out = new Map();
+    for await (const { request_id, account_id, amount, finished_at } of this.#records(day, null, check)) out.set(request_id, { account_id, amount, finished_at });
     return out;
   }
 

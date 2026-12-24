@@ -228,11 +228,15 @@ export const loginMethodsFor = (methods, proto) => (methods ?? []).filter((m) =>
 // spent: charged in this calendar month (UTC); held: reserved by requests still running; last_used_at: null = never.
 const API_KEY_FIELDS = { id: T.hex(16), label: T.str(256), created_at: T.int(0), revoked: T.bool(), last_used_at: T.nullable(T.int(0)), limit: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0) };
 
+// v0.18: what the account's requests took from its balance, exact. charged: in all; requests: how many did, in all; recent: both
+// for the last `days` UTC days, today included (since: where they begin). null: not known exactly, so nothing to show.
+const AccountUsage = T.obj({ charged: T.int(0), requests: T.nullable(T.int(0)), recent: T.nullable(T.obj({ days: T.int(1), since: T.int(0), requests: T.int(0), charged: T.int(0) })) });
+
 /** Result shapes ('result' frame d). */
 export const RESULTS = Object.freeze({
   catalog: T.obj({ offerings: T.arr(Offering, 1024) }),
   // owed_usd_micro (v0.12): how far below zero the balance is, only when it is (a top-up was taken back); the balance then reads 0.
-  account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), owed_usd_micro: T.opt(T.int(1)), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16), terms: T.opt(T.obj({ version: TermsVersion, sign_in: T.bool(), top_up: T.bool() })) }),
+  account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), owed_usd_micro: T.opt(T.int(1)), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16), terms: T.opt(T.obj({ version: TermsVersion, sign_in: T.bool(), top_up: T.bool() })), usage: T.opt(AccountUsage) }),
   task: T.obj({ task_id: T.hex(16), budget_cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0), closed: T.bool() }),
   // v0.5: op task.get. Integer USD micro-units; no content, no request ids.
   'task.status': T.obj({ cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0), status: T.oneOf('open', 'closed') }),
@@ -342,7 +346,7 @@ export const SESSION_OPS = Object.freeze(['account', 'keys.list', 'keys.create',
  * so every shape stays closed per version. Every future result field is added here.
  */
 export const RESULT_FIELDS_SINCE = Object.freeze({
-  account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }],
+  account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }],
   'login.methods': [{ path: ['terms_version'], since: 15 }],
   'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }],
   catalog: [{ path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],

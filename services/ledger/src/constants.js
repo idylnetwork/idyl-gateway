@@ -72,6 +72,11 @@ export const RECORD_KEEP_MS = REFUSAL_KEEP_MS;
 /** How often old records are archived, and at most how many per state mutation (bounded event-loop time). */
 export const ARCHIVE_INTERVAL_MS = 60 * 1000;
 export const ARCHIVE_BATCH = 1000;
+/** Counting the archive for the exact totals (first start, or after a release without them): waits before it is tried again when
+ * a file cannot be read, how long one day's file may take, and how long the counting runs before others have their turn. */
+export const TOTALS_RETRY_MS = Object.freeze([1_000, 10_000, 60_000, 600_000, 600_000]);
+export const TOTALS_DAY_MS = 120_000;
+export const TOTALS_STEP_MS = 10;
 /** Archived records kept in memory after a lookup (most recently used). */
 export const ARCHIVE_CACHE_MAX = 1000;
 

@@ -30,9 +30,33 @@ export const D_LOG_EVENTS = Object.freeze([
   'route_recheck_due', 'slow_for_unconfigured_route_dropped', 'session_renewal',
 ]);
 
+/** Why provider-tee refused a request itself (its constants.js OWN_REFUSALS; a test holds the two together). */
+export const OWN_REFUSALS = Object.freeze({
+  request: Object.freeze(['field', 'max_tokens', 'messages', 'tools', 'tool_choice', 'parallel_tool_calls', 'param', 'effort', 'message_field', 'role', 'content', 'reasoning', 'tool_call', 'call_unanswered', 'result_unmatched', 'empty_message', 'last_message', 'body', 'paid_extra', 'not_text', 'tools_mode', 'encrypt']),
+  moment: Object.freeze(['route_down', 'check_gone', 'account', 'key_gone', 'key_moved', 'probe_slot', 'signal', 'session_ended', 'session_ended_cut', 'not_marked', 'tls_pin', 'own_wait']),
+});
+const HTTP_NAMED = Object.freeze([400, 401, 402, 403, 404, 408, 409, 413, 422, 429]);
+/**
+ * too_long: a 400, 413 or 422 because the request is longer than the model's context window: it may be by our upper
+ * bound, and the provider said so (its words alone may repeat the request's) or our count is certain. over_window: it may be, and the provider gave no such reason.
+ */
+export const CHAT_REFUSALS = Object.freeze([...OWN_REFUSALS.request, ...OWN_REFUSALS.moment, ...HTTP_NAMED.map((n) => `http_${n}`), 'http_4xx', 'http_5xx', 'too_long', 'over_window', 'unreachable', 'no_balance', 'error', 'other']);
+/** The one word a failed provider call before any answer is counted under. e: provider-tee's error; over: false | 'maybe' | 'surely', longer than the window by our count. */
+export function chatRefusal(e, over = false) {
+  if (typeof e?.why === 'string') return CHAT_REFUSALS.includes(e.why) ? e.why : 'other';
+  if (Number.isInteger(e?.http)) {
+    if ([400, 413, 422].includes(e.http) && over) return e.too_long === true || over === 'surely' ? 'too_long' : 'over_window';
+    if (HTTP_NAMED.includes(e.http)) return `http_${e.http}`;
+    return e.http >= 500 ? 'http_5xx' : e.http >= 400 ? 'http_4xx' : 'other';
+  }
+  if (e?.unreachable === true) return 'unreachable';
+  return e?.code === 'unavailable' ? 'no_balance' : e?.code === 'error' ? 'error' : 'other';
+}
+
 /** Section 10: counts by reason. Label values must be in the enum given. */
 const COUNTERS = Object.freeze({
   refused: REASONS, // Refused, per guard / reason
+  chat_refusal: new Set(CHAT_REFUSALS), // why a provider call failed before any answer: our own rule, or the provider's HTTP status
   ended: STATES, // end state reached
   proof: PROOFS, // proof by value
   unverified: null,
@@ -63,7 +87,7 @@ const COUNTERS = Object.freeze({
     'accepted_list_conflict', 'key_banned', 'key_pool_exhausted', 'reconcile_loss', 'replay_store_failed', 'billing_public_ids_missing', 'accepted_archive_failed', 'maintenance_mode', 'vm_boot_id_missing', 'result_shape_refused',
     // Gateway: R-C1 route not used (sold below its cost) or cached price dropped, R-G6 answer from a machine in its TCB grace, E5
     // route down after first-token timeouts
-    'offering_price_below_cost', 'cached_price_below_cost', 'tcb_grace', 'own_refusal_store_failed',
+    'offering_price_below_cost', 'cached_price_below_cost', 'tcb_grace', 'own_refusal_store_failed', 'usage_totals_failed', 'usage_totals_mismatch',
     // R-G3.6: the anchor did not take a release list the gateway accepted (anchor-wiring.js; offered again later)
     'anchor_release_list_offer_failed', 'release_list_checker_refused',
     'mail_send_failed', // email sign-in: the mail service did not take a code (mailer.js); a warning

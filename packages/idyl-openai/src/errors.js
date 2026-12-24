@@ -39,6 +39,8 @@ const TABLE = Object.freeze({
   anchor_unavailable: [503, 'server_error', 'The service cannot take new requests at the moment. Nothing was charged.', 'service_unavailable', true],
   draining: [503, 'server_error', 'The service is restarting. Nothing was charged.', 'service_unavailable', true],
   provider_refused: [502, 'server_error', 'The model did not accept this request.', 'request_refused', false],
+  request_not_sent: [400, 'invalid_request_error', 'This model cannot take this request as it is, so it was not sent. Nothing was charged. Check the messages and tools, or use another model.', 'request_not_sent', false],
+  too_long: [400, 'invalid_request_error', "The messages, together with the answer asked for (max_tokens), are longer than this model's context window. Nothing was charged. Send fewer messages, lower max_tokens, or use a model with a larger context_window in GET /v1/models.", 'context_length_exceeded', false],
   provider_error: [502, 'server_error', 'The model stopped before the answer was complete.', 'answer_incomplete', false],
   first_token_timeout: [504, 'server_error', 'The model did not start to answer in time.', 'timeout', false],
   total_timeout: [504, 'server_error', 'The answer took too long and was cut.', 'timeout', false],

@@ -16,6 +16,7 @@
 //   ownFailures(route, account_id) → whether this account's own requests keep failing there: it takes another route, if one passes
 //   rateLimited(route, account_id?) → whether new requests should take another route now (R-P7); no account: the open catalog
 //   countInput(route, request)    → integer upper bound (R-B1)
+//   countInputAtLeast(request, enough) → integer lower bound, counted up to `enough` (synchronous)
 //   supportsTools(route)          → boolean: native tools (R-A4); toolsMode(route) → 'native'|'text'|'none'
 //   acceptedList()                → signed AcceptedList in force (served at /v1/accepted-list) | null
 //   acceptedListVersion(), tcbPolicyVersion()
@@ -42,7 +43,7 @@ import { createAcceptedList } from './accepted-list.js';
 import { MEASURED_ROUTE_PARAMS } from './route-params.js';
 import { evaluateMachine } from '../../../packages/idyl-provider-verify/src/g4.js';
 import { encodeEvidence } from '../../../packages/idyl-provider-verify/src/evidence.js';
-import { countInputUpperBound } from './count.js';
+import { countInputUpperBound, countInputAtLeast } from './count.js';
 import { createKeyPool, keyIdOf } from './key-pool.js';
 import { createSlowRoutes, PROBE_SOURCE, SLOW_COOLDOWN_MS } from './slow-routes.js';
 import { createOwnFailures } from './own-failures.js';
@@ -706,34 +707,34 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     const route = routes.get(routeArg?.id);
     return (async function* () {
       // I2: forwarded ⇒ G4 for the enclave key used, result age ≤ 1 h. Re-checked here, right before the one POST.
-      if (!route || statusOf(route.id) !== 'up') throw new ProviderError('rejected', NOTHING_BILLED);
+      if (!route || statusOf(route.id) !== 'up') throw new ProviderError('rejected', NOTHING_BILLED, 'route_down');
       const entries = validEntries(route);
       const entry = entries.find((e) => e.enclave_key === enclave?.enclave_key);
-      if (!entry) throw new ProviderError('rejected', NOTHING_BILLED);
+      if (!entry) throw new ProviderError('rejected', NOTHING_BILLED, 'check_gone');
       // R-B1/I4: the input bound counts text only, so a non-text content part (image, audio, file) is refused before
       // any POST. R-A4: tools are forwarded only on a route measured to pass them.
-      if (!textOnly(request)) throw new ProviderError('rejected', NOTHING_BILLED);
+      if (!textOnly(request)) throw new ProviderError('rejected', NOTHING_BILLED, 'not_text');
       // On a 'text' or 'none' route every native tool field is refused (the app carries tool calls in the message text there).
-      if (route.tools !== 'native' && usesNativeTools(request)) throw new ProviderError('rejected', NOTHING_BILLED);
-      if (request?.tools !== undefined && !Array.isArray(request.tools)) throw new ProviderError('rejected', NOTHING_BILLED); // R-B1 counts arrays
+      if (route.tools !== 'native' && usesNativeTools(request)) throw new ProviderError('rejected', NOTHING_BILLED, 'tools_mode');
+      if (request?.tools !== undefined && !Array.isArray(request.tools)) throw new ProviderError('rejected', NOTHING_BILLED, 'tools'); // R-B1 counts arrays
       // Probes and measurements run on a separate probe key (a user pool key carries only ledger traffic, so a probe's
       // billing row can never be matched to a user's request, R-B4 b / R-B6). No probe key → refused.
       let key;
       if (opts.probe === true) {
         // a probe is never an account's request: no account id, no recorded key id
-        if (opts.account_id !== undefined || opts.key_id !== undefined) throw new ProviderError('rejected', NOTHING_BILLED);
+        if (opts.account_id !== undefined || opts.key_id !== undefined) throw new ProviderError('rejected', NOTHING_BILLED, 'account');
         key = probeKeys.get(route.provider) ?? null;
-        if (!key) throw new ProviderError('rejected', NOTHING_BILLED);
+        if (!key) throw new ProviderError('rejected', NOTHING_BILLED, 'key_gone');
       } else {
         // R-P4: the key comes from the account's slot. No account id → fail closed (never one shared key for everyone).
-        if (typeof opts.account_id !== 'string' || opts.account_id.length === 0) throw new ProviderError('rejected', NOTHING_BILLED);
+        if (typeof opts.account_id !== 'string' || opts.account_id.length === 0) throw new ProviderError('rejected', NOTHING_BILLED, 'account');
         key = keyPools.get(route.provider).keyFor(opts.account_id);
-        if (!key) throw new ProviderError('rejected', NOTHING_BILLED);
+        if (!key) throw new ProviderError('rejected', NOTHING_BILLED, 'key_gone');
       }
       // R-B6: the caller should pass the key id it recorded (keyIdFor at forward time). A key banned or moved since then
       // → refused before the POST, so the recorded provider_key_id is always the key the request used. The key id is
       // also returned on the final event and on a ProviderError thrown after this point (key_id).
-      if (opts.key_id !== undefined && opts.key_id !== key.id) throw new ProviderError('rejected', NOTHING_BILLED);
+      if (opts.key_id !== undefined && opts.key_id !== key.id) throw new ProviderError('rejected', NOTHING_BILLED, 'key_moved');
       // R-P2: the signer is judged against the entries in force when the request was sent (a long answer or a list
       // reload during it must not turn a valid proof invalid).
       const known = new Set(entries.map((e) => e.enclave_key));
@@ -742,10 +743,10 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       // R-P7: a key backing off after a 429 (or with nothing left until its reset) → Refused before any POST, nothing
       // billed, route up; the account keeps its key (R-P4: only a ban moves accounts)
       const payer = opts.probe === true ? undefined : opts.account_id;
-      if (keyLimits.blockedUntil(route.provider, key.id, route.id) || (payer !== undefined && keyLimits.ownWaitUntil(route.provider, key.id, route.id, payer))) throw Object.assign(new ProviderError('rate_limited', NOTHING_BILLED), { key_id: key.id });
+      if (keyLimits.blockedUntil(route.provider, key.id, route.id) || (payer !== undefined && keyLimits.ownWaitUntil(route.provider, key.id, route.id, payer))) throw Object.assign(new ProviderError('rate_limited', NOTHING_BILLED, 'own_wait'), { key_id: key.id });
       // E5: a half-open route lets one request through as its probe; the others are refused before forwarding
       const claim = slow.claim(route.id, opts.probe === true ? PROBE_SOURCE : sourceOf(opts.account_id));
-      if (!claim) throw Object.assign(new ProviderError('rejected', NOTHING_BILLED), { key_id: key.id });
+      if (!claim) throw Object.assign(new ProviderError('rejected', NOTHING_BILLED, 'probe_slot'), { key_id: key.id });
       // Our balance there ran out: one request at a time tries again (balance.js)
       const pay = balances.claim(route.provider, key.id, { probe: opts.probe === true });
       if (!pay.ok) {
@@ -771,7 +772,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         } catch {
           // a malformed signal: refused before forwarding, the slot freed with no bar
           if (!rec.settled) ((rec.settled = true), slow.release(claim, { forwarded: false }));
-          throw Object.assign(new ProviderError('rejected', NOTHING_BILLED), { key_id: key.id });
+          throw Object.assign(new ProviderError('rejected', NOTHING_BILLED, 'signal'), { key_id: key.id });
         }
         const sent = { seq: ++authSeq, at: now() }; // an answer counts from when its request was sent (keyAuthFailed)
         let responded = false;
@@ -1109,6 +1110,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     async countInput(_route, request) {
       return countInputUpperBound(request);
     },
+    countInputAtLeast,
     /**
      * R-P7: whether new requests of this account should take another route now, because its key for this one backs off
      * after a 429, or it waits there for its own ones (rate-limits.js; nobody else is moved). No account (the open catalog): whether any key in use does, so nobody pays more than it shows.

@@ -63,98 +63,110 @@ function textOf(content) {
   return null;
 }
 
+/** The name sent for an earlier call whose tool name cannot be sent: such a name is always one the model made up. */
+export const UNKNOWN_TOOL = 'unknown_tool';
+
+/** The clear request (before E2EE), or null when it must be refused: `body` of clearRequest. */
+export const normalizeRequest = (req, upstream, sessionId) => clearRequest(req, upstream, sessionId).body ?? null;
+
 /**
- * The clear request (before E2EE) or null when it must be refused; nothing is dropped silently (the receipt covers
- * what was sent). E2EE v2.1 (Phala's E2EE spec §10.5) encrypts message content, reasoning and tool-call arguments (in
+ * { body }: the clear request (before E2EE), or { why }: it must be refused, by which rule (OWN_REFUSALS.request). Nothing is dropped
+ * silently (the receipt covers what was sent). One thing is replaced: the name of an earlier call that is no possible tool name
+ * (below). E2EE v2.1 (Phala's E2EE spec §10.5) encrypts message content, reasoning and tool-call arguments (in
  * the request history and in the answer); tool definitions, tool names and tool_choice stay readable inside the
  * hybrid TLS channel pinned to the attested gateway enclave (§10.8: covered by the body digest), the same enclave the
  * E2EE layer ends in. Other readable fields (stop, response_format, names...) are refused.
  */
-export function normalizeRequest(req, upstream, sessionId) {
-  if (!req || typeof req !== 'object') return null;
+export function clearRequest(req, upstream, sessionId) {
+  const no = (why) => ({ why });
+  if (!req || typeof req !== 'object') return no('messages');
   for (const [k, v] of Object.entries(req)) {
     if (v === undefined || PASSED_BY_GATEWAY.has(k)) continue;
-    if (!['messages', 'max_tokens', 'reasoning_effort', 'tools', 'tool_choice', 'parallel_tool_calls', ...NUMERIC].includes(k)) return null; // stop, response_format, functions, ...
+    if (!['messages', 'max_tokens', 'reasoning_effort', 'tools', 'tool_choice', 'parallel_tool_calls', ...NUMERIC].includes(k)) return no('field'); // stop, response_format, functions, ...
   }
-  if (!Number.isSafeInteger(req.max_tokens) || req.max_tokens <= 0) return null;
-  if (!Array.isArray(req.messages) || req.messages.length === 0) return null;
+  if (!Number.isSafeInteger(req.max_tokens) || req.max_tokens <= 0) return no('max_tokens');
+  if (!Array.isArray(req.messages) || req.messages.length === 0) return no('messages');
   const isObj = (o) => !!o && typeof o === 'object' && !Array.isArray(o);
   const only = (o, keys) => isObj(o) && Object.keys(o).every((k) => keys.includes(k));
   const NAME = /^[A-Za-z0-9_-]{1,64}$/; // tool names travel readable: bounded
   let tools;
-  if (req.tools !== undefined) {
-    if (!Array.isArray(req.tools) || req.tools.length === 0 || req.tools.length > 128) return null;
+  if (req.tools !== undefined && !(Array.isArray(req.tools) && req.tools.length === 0)) { // an empty list: no tools
+    if (!Array.isArray(req.tools) || req.tools.length > 128) return no('tools');
     tools = [];
     for (const t of req.tools) {
-      if (!only(t, ['type', 'function']) || t.type !== 'function' || !only(t.function, ['name', 'description', 'parameters', 'strict'])) return null;
+      if (!only(t, ['type', 'function']) || t.type !== 'function' || !only(t.function, ['name', 'description', 'parameters', 'strict'])) return no('tools');
       const f = t.function;
-      if (typeof f.name !== 'string' || !NAME.test(f.name) || (f.description !== undefined && typeof f.description !== 'string')) return null;
-      if (f.parameters !== undefined && !isObj(f.parameters)) return null;
-      if (f.strict !== undefined && typeof f.strict !== 'boolean') return null;
+      if (typeof f.name !== 'string' || !NAME.test(f.name) || (f.description !== undefined && typeof f.description !== 'string')) return no('tools');
+      if (f.parameters !== undefined && !isObj(f.parameters)) return no('tools');
+      if (f.strict !== undefined && typeof f.strict !== 'boolean') return no('tools');
       tools.push({ type: 'function', function: f });
     }
   }
   if (req.tool_choice !== undefined) {
     const c = req.tool_choice;
     const named = only(c, ['type', 'function']) && c.type === 'function' && only(c.function, ['name']) && typeof c.function.name === 'string';
-    if (!tools || !(['auto', 'none', 'required'].includes(c) || (named && tools.some((t) => t.function.name === c.function.name)))) return null;
+    if (!tools || !(['auto', 'none', 'required'].includes(c) || (named && tools.some((t) => t.function.name === c.function.name)))) return no('tool_choice');
   }
-  if (req.parallel_tool_calls !== undefined && (typeof req.parallel_tool_calls !== 'boolean' || !tools)) return null;
+  if (req.parallel_tool_calls !== undefined && (typeof req.parallel_tool_calls !== 'boolean' || !tools)) return no('parallel_tool_calls');
   const messages = [];
-  const callIds = new Set(); // every call id seen (unique across the history)
   const open = new Set(); // calls of the last assistant message not yet answered: each answered once, right after it
   const ID = /^[A-Za-z0-9_.:-]{1,64}$/; // call ids travel readable (E2EE v2.1 seals arguments, not ids): bounded
   for (const [i, m] of req.messages.entries()) {
-    if (!isObj(m)) return null;
-    if (m.function_call !== undefined) return null;
-    if (Object.keys(m).some((k) => !['role', 'content', 'reasoning', 'reasoning_content', 'tool_calls', 'tool_call_id'].includes(k))) return null;
+    if (!isObj(m)) return no('messages');
+    if (m.function_call !== undefined) return no('message_field');
+    if (Object.keys(m).some((k) => !['role', 'content', 'reasoning', 'reasoning_content', 'tool_calls', 'tool_call_id'].includes(k))) return no('message_field');
     const role = m.role === 'developer' ? 'system' : m.role;
-    if (!['system', 'user', 'assistant', 'tool'].includes(role) || (role === 'system' && i !== 0)) return null;
-    if (role !== 'tool' && open.size > 0) return null; // a call left unanswered
+    if (!['system', 'user', 'assistant', 'tool'].includes(role) || (role === 'system' && i !== 0)) return no('role');
+    if (role !== 'tool' && open.size > 0) return no('call_unanswered'); // a call left unanswered
     const content = textOf(m.content ?? '');
-    if (content === null) return null;
+    if (content === null) return no('content');
     const out = { role, content };
     for (const k of ['reasoning_content', 'reasoning']) {
       if (m[k] == null) continue;
-      if (typeof m[k] !== 'string') return null;
+      if (typeof m[k] !== 'string') return no('reasoning');
       out[k] = m[k];
     }
     if (m.tool_calls !== undefined) {
-      if (!tools || role !== 'assistant' || !Array.isArray(m.tool_calls) || m.tool_calls.length === 0) return null;
+      // The history may hold calls of tools that are not offered any more (turned off, another access level, a name the model
+      // made up), and ids used again in a later step: other providers take them, so a conversation must not end here.
+      if (role !== 'assistant' || !Array.isArray(m.tool_calls) || m.tool_calls.length === 0) return no('tool_call');
       out.tool_calls = [];
       for (const c of m.tool_calls) {
-        if (!only(c, ['id', 'type', 'function', 'index']) || c.type !== 'function' || typeof c.id !== 'string' || !ID.test(c.id) || callIds.has(c.id)) return null;
-        if (c.index !== undefined && !(Number.isSafeInteger(c.index) && c.index >= 0)) return null;
-        if (!only(c.function, ['name', 'arguments']) || typeof c.function.name !== 'string' || !tools.some((t) => t.function.name === c.function.name) || typeof c.function.arguments !== 'string') return null;
-        callIds.add(c.id);
+        if (!only(c, ['id', 'type', 'function', 'index']) || c.type !== 'function' || typeof c.id !== 'string' || !ID.test(c.id) || open.has(c.id)) return no('tool_call');
+        if (c.index !== undefined && !(Number.isSafeInteger(c.index) && c.index >= 0)) return no('tool_call');
+        if (!only(c.function, ['name', 'arguments']) || typeof c.function.name !== 'string' || typeof c.function.arguments !== 'string') return no('tool_call');
         open.add(c.id);
-        out.tool_calls.push({ id: c.id, type: 'function', function: { name: c.function.name, arguments: c.function.arguments } }); // streaming `index` dropped
+        // Some models garble a tool's name ("functions.read_file"); the app answered that call with an error and keeps it. Names travel
+        // readable and bounded, so such a one is not sent; a fixed word in its place keeps the conversation going.
+        const name = NAME.test(c.function.name) ? c.function.name : UNKNOWN_TOOL;
+        out.tool_calls.push({ id: c.id, type: 'function', function: { name, arguments: c.function.arguments } }); // streaming `index` dropped
       }
     }
     if (role === 'tool') {
-      if (typeof m.tool_call_id !== 'string' || !open.has(m.tool_call_id)) return null; // answers an open call of the previous assistant, once
+      if (typeof m.tool_call_id !== 'string' || !open.has(m.tool_call_id)) return no('result_unmatched'); // answers an open call of the previous assistant, once
       open.delete(m.tool_call_id);
       out.tool_call_id = m.tool_call_id;
-    } else if (m.tool_call_id !== undefined) return null;
-    if (!content.trim() && (role === 'user' || role === 'system')) return null;
+    } else if (m.tool_call_id !== undefined) return no('message_field');
+    if (!content.trim() && (role === 'user' || role === 'system')) return no('empty_message');
     messages.push(out);
   }
-  if (open.size > 0 || messages.length === 0 || !['user', 'tool'].includes(messages.at(-1).role)) return null;
+  if (open.size > 0) return no('call_unanswered');
+  if (messages.at(-1).role === 'system' || messages.at(-1).role === 'assistant') return no('last_message');
   const body = { model: upstream, messages, stream: true, stream_options: { include_usage: true }, max_tokens: req.max_tokens };
   if (tools) body.tools = tools;
   if (req.tool_choice !== undefined) body.tool_choice = req.tool_choice;
   if (req.parallel_tool_calls !== undefined) body.parallel_tool_calls = req.parallel_tool_calls;
   for (const k of NUMERIC) {
     if (req[k] === undefined) continue;
-    if (typeof req[k] !== 'number' || !Number.isFinite(req[k])) return null;
+    if (typeof req[k] !== 'number' || !Number.isFinite(req[k])) return no('param');
     body[k] = req[k];
   }
   if (req.reasoning_effort !== undefined) {
-    if (!EFFORTS.includes(req.reasoning_effort)) return null;
+    if (!EFFORTS.includes(req.reasoning_effort)) return no('effort');
     body.reasoning_effort = req.reasoning_effort;
   }
   body.provider = { aci_session_ids: [sessionId], aci_verified: true };
-  return body;
+  return { body };
 }
 
 /**
@@ -193,7 +205,7 @@ const WRITE_MIN_MS = 11_000;
 const SENT_BEFORE_END_MS = 6_000;
 const uploadMs = (bytes) => Math.min(8, Math.floor(bytes / 1_000_000)) * 1000;
 /** The session is over, or too close to its end, for this request. nothing_sent: not one byte of it left (api.js may take the next session). */
-const sessionEnded = (nothingSent) => Object.assign(new ProviderError('rejected', NOTHING_BILLED), { session_ended: true, nothing_sent: nothingSent });
+const sessionEnded = (nothingSent) => Object.assign(new ProviderError('rejected', NOTHING_BILLED, nothingSent ? 'session_ended' : 'session_ended_cut'), { session_ended: true, nothing_sent: nothingSent });
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -279,8 +291,8 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
 
     chat(handle, req, signal, { key, now = Date.now, onResponse, onSend, cacheSalt } = {}) {
       return (async function* () {
-        const clear = normalizeRequest(req, handle.upstream, handle.session_id);
-        if (!clear) throw new ProviderError('rejected', NOTHING_BILLED); // refused before any network or key use
+        const { body: clear, why } = clearRequest(req, handle.upstream, handle.session_id);
+        if (!clear) throw new ProviderError('rejected', NOTHING_BILLED, why); // refused before any network or key use
         if (cacheSalt) clear.cache_salt = cacheSalt; // cache-salt.js: covered by the receipt's request digest like the rest
         const clearText = JSON.stringify(clear);
         const leftMs = () => Math.min(handle.session_expires_at, handle.keyset.not_after) * 1000 - now();
@@ -384,11 +396,11 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
             return;
           }
           if (e?.code === 'write_refused' || e?.code === 'write_late') {
-            if (wire.unsendable) throw new ProviderError('rejected', NOTHING_BILLED);
+            if (wire.unsendable) throw new ProviderError('rejected', NOTHING_BILLED, 'not_marked');
             throw sessionEnded(e.code === 'write_refused' && !wire.marked);
           }
           if (e?.code === 'tls_pin') {
-            const err = new ProviderError('rejected', NOTHING_BILLED);
+            const err = new ProviderError('rejected', NOTHING_BILLED, 'tls_pin');
             err.binding = true; // G4 binding failed at request time: api drops the route's entries
             throw err;
           }
@@ -396,7 +408,7 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
           // POST attempted, e.g. a body the SDK will not encrypt): refused, nothing billed, not a provider failure.
           // Any later failure may come after the body was sent: usage unknown.
           if (BEFORE_WRITE_CODES.has(e?.code)) throw unreachableError();
-          if (wire.posts === 0) throw new ProviderError('rejected', NOTHING_BILLED);
+          if (wire.posts === 0) throw new ProviderError('rejected', NOTHING_BILLED, 'encrypt');
           throw new ProviderError('error');
         }
         const receiptId = typeof wire.headers['x-receipt-id'] === 'string' ? wire.headers['x-receipt-id'] : null;

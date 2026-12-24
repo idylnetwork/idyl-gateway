@@ -58,6 +58,8 @@ export const REFUSAL_TEXT = Object.freeze({
   price_changed: 'The price of this model went up before this message was accepted, so it was not sent on. You were not charged. The new price is shown now: send the message again to use it.',
   provider_check_failed: 'The provider’s secure enclave could not be verified, so nothing was forwarded. You were not charged.',
   provider_refused: 'The model’s provider refused this request.',
+  request_not_sent: 'IDYL can’t pass this conversation on to this model, so nothing was sent. You were not charged. Pick another model to go on, or start a new conversation.',
+  too_long: 'This conversation is too long for this model, so it was not answered. You were not charged. Pick a model with a larger context window, or start a new conversation.',
   rate_limited: 'Too many requests right now, so this message was not answered. You were not charged. Send it again in a moment.',
   first_token_timeout: 'The model did not start answering in time.',
   anchor_unavailable: 'IDYL cannot take new requests right now. Try again shortly.',
@@ -191,3 +193,5 @@ export const EXAMPLE_PROMPTS = Object.freeze([
   'Explain what a secure enclave is in two paragraphs.',
   'Give me three ideas for a quick weeknight dinner.',
 ]);
+/** Beside the exact totals of requests and charges. */
+export const TOTALS_NOTE = 'Only requests that cost something count.';

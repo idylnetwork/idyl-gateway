@@ -11,8 +11,6 @@
 import { refusalText } from './text.js';
 import { modelName } from './model-info.js';
 
-const DAY = 24 * 3600 * 1000;
-export const SUMMARY_DAYS = 7;
 export const USAGE_PAGE = 25;
 /** The networks' state is asked for again after this long. */
 const TOPUP_TTL = 30_000;
@@ -25,6 +23,9 @@ const UNDERWAY = new Set(['seen', 'confirming', 'processing', 'queued', 'checkin
 export const topupWord = (t) => (t.enabled && t.up ? (t.paused ? 'paused' : true) : false);
 
 export const SIGN_OUT_WAIT = 10_000;
+
+/** What the account's requests cost, as the gateway counted it: { charged_micro, requests|null, recent: { days, requests, charged_micro }|null }; null from a gateway that does not say. Never added up here. */
+const usageOf = (u) => (u ? { charged_micro: u.charged, requests: u.requests, recent: u.recent && { days: u.recent.days, requests: u.recent.requests, charged_micro: u.recent.charged } } : null);
 
 /** The catalog's offerings as the Models page shows them (listModels). */
 export const modelsOf = (offerings) => offerings.map((o) => ({
@@ -83,7 +84,7 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     const m = mem;
     const a = await answered((signal) => op('account', {}, signal)).catch((e) => { if (m === mem && e?.code !== 'auth_failed') onBalance(false); throw e; });
     if (m === mem) onBalance(true);
-    return { account_id: a.account_id, balance_micro: a.balance_usd_micro, owed_micro: a.owed_usd_micro ?? 0, sign_in_methods: a.login_methods, terms: a.terms ?? null };
+    return { account_id: a.account_id, balance_micro: a.balance_usd_micro, owed_micro: a.owed_usd_micro ?? 0, sign_in_methods: a.login_methods, terms: a.terms ?? null, usage: usageOf(a.usage) };
   });
 
   /**
@@ -186,17 +187,11 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     getAccount: run(async () => ok(await account())),
 
     /**
-     * Home: { account, topup (as getTopup), recent: [request] (at most 5), older (more may exist before what was read), summary: { days, requests, charge_micro, complete } }.
-     * complete false: more requests in these days than were read, so show the figures as "at least".
+     * Home: { account (its `usage`: the exact totals), topup (as getTopup), recent: [request] (at most 5), older (more may exist before what was read) }.
      */
     getHome: run(async () => {
-      const [a, u, t] = await Promise.all([account(), usage({ limit: 100 }), topupState()]);
-      const since = now() - SUMMARY_DAYS * DAY;
-      const rows = u.requests.filter((r) => r.at >= since);
-      return ok({
-        account: a, topup: topupWord(t), recent: u.requests.slice(0, 5), older: u.cursor !== null,
-        summary: { days: SUMMARY_DAYS, requests: rows.length, charge_micro: rows.reduce((n, r) => n + r.charge_micro, 0), complete: !u.cursor || u.cursor.finished_at <= since },
-      });
+      const [a, u, t] = await Promise.all([account(), usage({ limit: 5 }), topupState()]);
+      return ok({ account: a, topup: topupWord(t), recent: u.requests, older: u.cursor !== null });
     }),
 
     /** { keys: [{ id, label, created_at, revoked, last_used_at|null, limit_micro|null, spent_micro (this month) }], active, max_active, api_url|null }, newest first */
@@ -225,9 +220,14 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     /**
      * { requests: [{ id, at, model, tokens_in, tokens_cached (of tokens_in), tokens_out, charge_micro, outcome: 'settled'|'unverified'|'refused'|
      *   'restart', refund_pending }], cursor }: pass cursor back for older ones, null = no more.
+     * The first page (no cursor given) also has `account`, with the exact totals, unless that could not be read.
      * 'empty' with a cursor: nothing in the days read so far, older ones may exist.
      */
-    getUsage: run(async (o) => { const u = await usage(o); return ok(u, u.requests); }),
+    getUsage: run(async (o) => {
+      if (o?.cursor) { const u = await usage(o); return ok(u, u.requests); }
+      const [u, a] = await Promise.all([usage(o), account().catch(() => null)]);
+      return ok({ ...u, ...(a ? { account: a } : {}) }, u.requests);
+    }),
 
     /** { account, credits: [{ amount_micro, at, taken_back_micro }], more, topup: { enabled, up, networks } } */
     getBilling: run(async () => {

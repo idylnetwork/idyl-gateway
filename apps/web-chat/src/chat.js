@@ -8,7 +8,7 @@
 //   - R-K1 label from the proof at the end; cut answers marked; R-B7 charge and balance from the settlement frame.
 // One turn at a time per conversation.
 
-/** Below this many output tokens an answer is not worth asking for (Desktop answer-limit.js). */
+/** The shortest answer asked for (Desktop answer-limit.js). */
 export const MIN_ANSWER_TOKENS = 2048;
 const inputBound = (bytes) => Math.ceil(bytes * 1.15) + 1024;
 const byteLength = (s) => new TextEncoder().encode(s).length;
@@ -18,13 +18,13 @@ export const NO_LIMIT = 'none';
 export const CAP_CHOICES = Object.freeze([500_000, 2_000_000, 5_000_000, 20_000_000, NO_LIMIT]);
 export const DEFAULT_CAP = 2_000_000;
 
-/** max_tokens for an answer, or null: the offering's default (Desktop's rule). */
+/** max_tokens for an answer, or null: the offering's default (Desktop's rule: with little left of the window still MIN_ANSWER_TOKENS). */
 export function answerLimit(off, { messages, roomMicro }) {
   const want = off?.default_max_tokens;
   if (!Number.isInteger(want) || want <= MIN_ANSWER_TOKENS) return null;
   const bytes = byteLength(JSON.stringify(messages));
   let n = want;
-  if (Number.isSafeInteger(off.context_window)) n = Math.min(n, off.context_window - Math.ceil(bytes / 3) - 1024);
+  if (Number.isSafeInteger(off.context_window)) n = Math.max(MIN_ANSWER_TOKENS, Math.min(n, off.context_window - Math.ceil(bytes / 3) - 1024));
   if (Number.isFinite(roomMicro) && off.price_out > 0) n = Math.min(n, Math.floor((roomMicro * 1e6 - inputBound(bytes) * (off.price_in || 0)) / off.price_out));
   return n >= want || n < MIN_ANSWER_TOKENS ? null : n;
 }

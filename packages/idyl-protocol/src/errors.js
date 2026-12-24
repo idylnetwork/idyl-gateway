@@ -66,6 +66,10 @@ export const ERROR_CODES = Object.freeze({
   // no deposit address before the account accepted the version in force for top-ups.
   terms_not_current: { where: 'gateway', retry: 'ask', rule: 'read `account` again for the version in force' },
   terms_required: { where: 'gateway', retry: 'ask', rule: 'terms.accept with where top_up, then ask again' },
+  // v0.19: IDYL's own check before sending: this model's route cannot carry the request as it is. Nothing was sent, charge 0.
+  request_not_sent: { where: 'gateway', retry: 'no', rule: 'section 4 (after admission; the same request is refused again, another model may take it)' },
+  // v0.19: the messages, with the longest answer asked for, are longer than the model's context window. Charge 0.
+  too_long: { where: 'gateway', retry: 'no', rule: 'section 4 (after admission; a model with a larger window, or fewer messages)' },
   internal: { where: 'gateway', retry: 'new_id', rule: 'protocol' },
   // Client-side stream checks.
   cut: { where: 'client', retry: 'new_id', rule: 'R-G8' },
@@ -91,6 +95,8 @@ export const ERROR_CODES_SINCE = Object.freeze({
   key_limit_reached: { since: 14, fallback: 'no_funds' }, // a post-admission code an older client knows
   terms_not_current: { since: 15, fallback: 'bad_request' },
   terms_required: { since: 15, fallback: 'topup_unavailable' }, // only topup.address answers it, which v0.12 brought
+  request_not_sent: { since: 19, fallback: 'provider_refused' }, // what older clients were sent for it
+  too_long: { since: 19, fallback: 'provider_refused' }, // the same
 });
 /** The code a client of protocol minor version `proto` is sent for `code` (itself, or the fallback it knows). */
 export const errorCodeFor = (code, proto) => {

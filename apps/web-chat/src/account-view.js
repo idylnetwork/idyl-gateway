@@ -305,6 +305,19 @@ export function createAccountView({ api, actions, gatewayState }) {
     : (...body) => card('Balance added', ...body))(credits.length ? table('Balance added', ['When', 'Amount'], credits.map((c) => [when(c.at), fmtMicro(c.amount_micro) + (!c.taken_back_micro ? '' : c.taken_back_micro >= c.amount_micro ? ' (taken back)' : ` (${fmtMicro(c.taken_back_micro)} taken back)`)])) : note('Nothing added yet.'),
     more ? note('Only the newest are shown.') : null);
 
+  /** The exact totals the gateway gave with the account, in a sentence; nothing from one that does not say. */
+  const inAll = (u) => (u.requests === null ? `${fmtMicro(u.charged_micro)} charged in total.` : `In total ${num(u.requests)} ${u.requests === 1 ? 'request' : 'requests'}, ${fmtMicro(u.charged_micro)} charged.`);
+  const totals = (a, more = '') => (a?.usage ? h('p', { class: 'ac-totals' }, h('strong', { class: 'tnum', text: inAll(a.usage) }), h('span', { class: 'muted', text: ` ${T.TOTALS_NOTE}${more}` })) : none());
+  /** Home's card: the last days, and in total. */
+  const usageCard = ({ usage: u }) => {
+    const r = u?.recent;
+    const link = h('a', { href: '#billing/activity', text: 'Activity →' });
+    if (!u) return card(h('span', { class: 'ac-heading' }, 'Activity', link), note('Every request and its cost is listed there.'));
+    return card(h('span', { class: 'ac-heading' }, r ? `Last ${r.days} days` : 'In total', link),
+      facts(r ? [['Requests', num(r.requests)], ['Charged', fmtMicro(r.charged_micro)]] : [...(u.requests === null ? [] : [['Requests', num(u.requests)]]), ['Charged', fmtMicro(u.charged_micro)]]),
+      r ? totals({ usage: u }, ' Days are in UTC.') : note(T.TOTALS_NOTE));
+  };
+
   /** The history of requests: { el, got(answer) }. A newer first page goes on top of what is shown, older pages stay; its own loading, empty, error and "Show older". */
   function usageList(page) {
     const mine = turn;
@@ -382,22 +395,18 @@ export function createAccountView({ api, actions, gatewayState }) {
     home: {
       load: () => api.getHome(),
       took: ({ topup }) => actions.setTopup(topup),
-      render: ({ account: a, topup, recent, older, summary: s }) => {
-        const least = s.complete ? '' : 'at least ';
-        return [
-          h('div', { class: 'ac-overview' }, balanceCard(a, topup === 'paused' ? 'paused' : topup ? 'link' : null),
-            card(h('span', { class: 'ac-heading' }, 'Last ' + s.days + ' days', h('a', { href: '#billing/activity', text: 'Activity →' })),
-              facts([['Requests', least + num(s.requests)], ['Charged', least + fmtMicro(s.charge_micro)]]))),
-          card(h('span', { class: 'ac-heading' }, 'Recent requests', h('a', { href: '#billing/activity', text: 'View all →' })),
-            recent.length ? usageTable(recent) : h('div', { class: 'ac-empty' },
-              h('strong', { text: older ? 'No requests in the latest days.' : 'No requests yet.' }),
-              note('Your model, token counts and charges will appear here.'),
-              h('a', { href: '#chat', text: 'Start a chat →' }))),
-          h('div', { class: 'ac-account' }, h('span', { class: 'muted', text: 'Account ID' }),
-            copyValue(a.account_id),
-            h('a', { href: T.DESKTOP_URL, target: '_blank', rel: 'noopener noreferrer', text: 'Get IDYL Desktop ↗' })),
-        ];
-      },
+      render: ({ account: a, topup, recent, older }) => [
+        h('div', { class: 'ac-overview' }, balanceCard(a, topup === 'paused' ? 'paused' : topup ? 'link' : null),
+          usageCard(a)),
+        card(h('span', { class: 'ac-heading' }, 'Recent requests', h('a', { href: '#billing/activity', text: 'View all →' })),
+          recent.length ? usageTable(recent) : h('div', { class: 'ac-empty' },
+            h('strong', { text: older ? 'No requests in the latest days.' : 'No requests yet.' }),
+            note('Your model, token counts and charges will appear here.'),
+            h('a', { href: '#chat', text: 'Start a chat →' }))),
+        h('div', { class: 'ac-account' }, h('span', { class: 'muted', text: 'Account ID' }),
+          copyValue(a.account_id),
+          h('a', { href: T.DESKTOP_URL, target: '_blank', rel: 'noopener noreferrer', text: 'Get IDYL Desktop ↗' })),
+      ],
     },
     models: {
       seed: () => { const offerings = actions.offerings(); return offerings.length ? { models: modelsOf(offerings), offerings } : null; }, // the chat reads the same list
@@ -410,9 +419,10 @@ export function createAccountView({ api, actions, gatewayState }) {
       render: (page) => {
         const chart = redrawn(chargeChart(page.requests) ?? none());
         const list = usageList(page);
+        const sum = redrawn(totals(page.account));
         return {
-          nodes: [chart.el, card('Request history', note('Token counts and charges are shown without your messages or replies.'), list.el)],
-          update: (p) => { chart.update(chargeChart(p.requests) ?? none()); list.got({ data: p }); },
+          nodes: [chart.el, card('Request history', note('Token counts and charges are shown without your messages or replies.'), sum.el, list.el)],
+          update: (p) => { chart.update(chargeChart(p.requests) ?? none()); sum.update(totals(p.account)); list.got({ data: p }); },
         };
       },
     },
@@ -463,13 +473,15 @@ export function createAccountView({ api, actions, gatewayState }) {
         addCards(first);
         const balance = redrawn(balanceCard(first.account, 'here'));
         const added = redrawn(addedNow(first));
+        const sum = redrawn(totals(first.account));
         const list = usageList(kept.get('activity')?.data);
         onUsage = list.got;
         if (usageNow) list.got(usageNow);
         return {
-          nodes: [balance.el, ...drawn.cards, added.el, card('Charges', note('Each row shows a request and its cost. IDYL keeps no prompt or answer.'), list.el)],
+          nodes: [balance.el, ...drawn.cards, added.el, card('Charges', note('Each row shows a request and its cost. IDYL keeps no prompt or answer.'), sum.el, list.el)],
           update: (d) => {
             balance.update(balanceCard(d.account, 'here'));
+            sum.update(totals(d.account));
             addCards(d);
             added.update(addedNow(d));
           },

@@ -55,6 +55,22 @@ export const TOOL_COVERAGE = Object.freeze({ near: 'e2e', tinfoil: 'channel', ph
 export const REFUSED_PARAMS = Object.freeze({ phala: Object.freeze(['stop', 'response_format']) });
 
 /**
+ * Why chat() refused a request itself (ProviderError.why): the gateway counts these words and tells the client that IDYL did not
+ * send it, never that the provider refused. Fixed words, no content.
+ * request: this route cannot carry the request as it is; the same request is refused again.
+ * moment: the route, its session or our key for it cannot be used now; another try may pass.
+ */
+export const OWN_REFUSALS = Object.freeze({
+  request: Object.freeze([
+    'field', 'max_tokens', 'messages', 'tools', 'tool_choice', 'parallel_tool_calls', 'param', 'effort', 'message_field', 'role', 'content', 'reasoning',
+    'tool_call', 'call_unanswered', 'result_unmatched', 'empty_message', 'last_message', // phala.js
+    'body', // near-fields.js: any of its rules
+    'paid_extra', 'not_text', 'tools_mode', 'encrypt',
+  ]),
+  moment: Object.freeze(['route_down', 'check_gone', 'account', 'key_gone', 'key_moved', 'probe_slot', 'signal', 'session_ended', 'session_ended_cut', 'not_marked', 'tls_pin', 'own_wait']),
+});
+
+/**
  * R-P2 / G4: a provider check is reused at most 1 hour per (route, enclave key). Per-provider ages below that bound
  * follow product R15 (review I1: 10 / 10 / 60 min). Never above CACHE_MAX_AGE_MS.
  */

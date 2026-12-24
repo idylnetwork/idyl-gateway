@@ -24,7 +24,9 @@ export function googleAnswerOf(body) {
 
 export function googleReturnPage(answer) {
   const data = Object.entries(answer).map(([k, v]) => ` data-${k === 'id_token' ? 'token' : k}="${v}"`).join('');
-  return `<!doctype html><html lang="en"${data}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="color-scheme" content="dark"><title>IDYL</title><script type="module" src="${SCRIPT}"></script></head><body><p>Finishing your sign-in… <a href="${WEB_HOME}">Back to IDYL</a></p></body></html>`;
+  // Looks like the web chat's own first screen (its index.html), which follows at once: no bare page in between.
+  const css = ['fonts', 'idyl', 'web-chat'].map((f) => `<link rel="stylesheet" href="${WEB_HOME}styles/${f}.css">`).join('');
+  return `<!doctype html><html lang="en"${data}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>IDYL</title><link rel="icon" href="${WEB_HOME}mark.svg" type="image/svg+xml">${css}<script type="module" src="${SCRIPT}"></script></head><body><div class="wc wc-boot"><div class="wc-signin"><div class="wc-connect"><div><span class="wc-gw is-checking" role="status"><span class="dot warn"></span>Signing you in…</span></div><p class="wc-late"><a class="wc-link" href="${WEB_HOME}">Taking too long? Back to IDYL</a></p></div></div></div></body></html>`;
 }
 
 /** (req, res, readBody) for GOOGLE_RETURN_PATH. `readBody(req, limit)` → Buffer | null (server.js). */

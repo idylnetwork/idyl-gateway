@@ -10,7 +10,7 @@ import { upstreamBody } from '../openai-stream.js';
 
 const NOTHING = Object.freeze({ input_tokens: 0, output_tokens: 0 });
 const refuse = () => {
-  throw new ProviderError('rejected', NOTHING);
+  throw new ProviderError('rejected', NOTHING, 'body');
 };
 
 /** Top-level fields a request may carry. model/stream/stream_options/store are IDYL's own (replaced, never forwarded). */
@@ -77,7 +77,8 @@ export function nearUpstreamBody(body, upstreamModel) {
     shape(body.tool_choice.function, ['name']);
     text(body.tool_choice.function.name);
   }
-  const ids = new Set();
+  const ids = new Set(); // every call so far
+  const open = new Set(); // those without a result yet: an id may be used again in a later step (as on the other routes), once its call is answered
   const messages = body.messages.map((m) => {
     shape(m, ['role', 'content', 'name', 'reasoning_content', 'reasoning', 'tool_calls', 'tool_call_id']);
     if (!ROLES.includes(m.role)) refuse();
@@ -98,16 +99,18 @@ export function nearUpstreamBody(body, upstreamModel) {
         // client's own SSE adds it and then refused it back). Integer only, dropped.
         shape(call, ['id', 'type', 'function', 'index']);
         if (call.index !== undefined && !(Number.isSafeInteger(call.index) && call.index >= 0)) refuse();
-        if (call.type !== 'function' || typeof call.id !== 'string' || !call.id || ids.has(call.id)) refuse();
+        if (call.type !== 'function' || typeof call.id !== 'string' || !call.id || open.has(call.id)) refuse();
         shape(call.function, ['name', 'arguments']);
         text(call.function.name);
         text(call.function.arguments);
         ids.add(call.id);
+        open.add(call.id);
       }
       out.tool_calls = m.tool_calls.map(({ index, ...call }) => call);
     }
     if (m.role === 'tool') {
       if (!ids.has(m.tool_call_id)) refuse(); // a tool result needs its call earlier in this request
+      open.delete(m.tool_call_id);
     } else if (m.tool_call_id !== undefined) refuse();
     return out;
   });

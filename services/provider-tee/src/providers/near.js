@@ -262,7 +262,7 @@ export function createModule({
           return;
         }
         if (e?.code === 'tls_pin') {
-          const err = new ProviderError('rejected', NOTHING);
+          const err = new ProviderError('rejected', NOTHING, 'tls_pin');
           err.binding = true; // G4 binding failed at request time: api drops the route's entries
           throw err;
         }

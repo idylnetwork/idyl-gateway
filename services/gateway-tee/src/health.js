@@ -78,6 +78,7 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     memory: { heap_mb: Math.round(process.memoryUsage().heapUsed / 2 ** 20), tables: gateway.memory?.() ?? null },
     alerts,
     refused,
+    chat_refusals: labelled('chat_refusal'), // why provider calls failed before any answer (observe.js CHAT_REFUSALS): our own rule or the HTTP status
   };
 }
 
@@ -108,7 +109,7 @@ export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 't
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */
 export const COUNT_ONLY_ALERTS = new Set(['route_probe_ok', 'provider_balance_back']);
 /** Refusal reasons that point at a provider (section 10: "any provider check failure spike"). */
-export const PROVIDER_REFUSALS = Object.freeze(['provider_check_failed', 'provider_refused', 'provider_error', 'no_route', 'first_token_timeout']);
+export const PROVIDER_REFUSALS = Object.freeze(['provider_check_failed', 'provider_refused', 'request_not_sent', 'provider_error', 'no_route', 'first_token_timeout']);
 
 /**
  * Operator alert rules over a health report (pure; deploy/gateway-tee/alerts.mjs). `previous` = the last report

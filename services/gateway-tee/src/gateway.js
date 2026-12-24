@@ -13,7 +13,7 @@
 import { ERR, P, openEnvelope, plainError, signEvidence, settlementFields } from './protocol.js';
 import { RequestFsm, S } from './state.js';
 import { pickRoute, publicCatalog, publicStatusOf, usesNativeTools, shownPrice, priceOf, dearer, rateLimitedOnly } from './routing.js';
-import { createCounters, createLogger } from './observe.js';
+import { createCounters, createLogger, chatRefusal, OWN_REFUSALS } from './observe.js';
 import {
   REPLAY_WINDOW_MS,
   FIRST_TOKEN_TIMEOUT_MS,
@@ -635,6 +635,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         return refuseEarly(ctx, ERR.INTERNAL);
       }
       ctx.counted.input_tokens = inputTokens;
+      // Longer than the window of every route of this model, whichever is up: said before anything is reserved or sent. Only
+      // when certain (count.js countInputAtLeast); a request that may fit goes on, and the provider decides.
+      const windows = offering.routes.map((id) => routes.get(id)).filter(Boolean).map((r) => r.context_window);
+      const largest = windows.length > 0 && windows.every(Number.isSafeInteger) ? Math.max(...windows) : Infinity;
+      if (inputTokens >= largest && atLeast(probe, largest) >= largest) return refuseUnreserved(ctx, account, ERR.TOO_LONG);
 
       // RouteCheck's G3 + R-C2, decided here so that the reservation holds the price of the route that will serve: one
       // route (5.4), never dearer than the price the catalog shows this account at this moment, whatever the request asks
@@ -742,6 +747,15 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
   }
 
+  /** The fewest tokens this input can be (provider-tee), counted up to `enough`; 0 when it cannot be said. */
+  function atLeast(request, enough) {
+    try {
+      return providers.countInputAtLeast?.(request, enough) ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+
   function noteGrace(enclave) {
     if (enclave?.tcb_grace !== true) return;
     tcbGraceAt = now();
@@ -789,6 +803,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     let tokensArrived = false; // the provider generated output, whether or not it reached the client
     let final = null;
     let providerError = null;
+    let refusal = null; // observe.js chatRefusal: the word for a provider call that failed
     let streamed = false;
     let waited = false; // part of the first-token time went by waiting for a new session: says nothing about the provider's speed
     let iter = null;
@@ -800,7 +815,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       fsm.to(S.Streaming);
     };
     out.onFirstData = startStreaming; // Forwarding → Streaming: the first data frame actually sent
-    const fromProvider = (e) => Object.assign(new Error('provider'), { code: e?.code, usage: e?.usage, fromProvider: true });
+    const fromProvider = (e) => Object.assign(new Error('provider'), { code: e?.code, usage: e?.usage, why: e?.why, http: e?.http, unreachable: e?.unreachable, too_long: e?.too_long === true, fromProvider: true });
 
     try {
       // R-B3: after an abort the stream is read to its close, but bounded by abortRead, also for a next()
@@ -861,6 +876,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       if (markError) throw markError; // the ledger refused the mark: nothing was sent
       if (!e?.fromProvider) throw e; // a gateway-side failure: internalEnd, after the finally aborted upstream
       providerError = PROVIDER_CODES.has(e.code) ? e.code : 'error';
+      const room = route.context_window - (upstream.max_tokens ?? 0); // for the input; NaN (no window known) compares false
+      refusal = chatRefusal(e, ctx.counted.input_tokens > room && (atLeast(upstream, room + 1) > room ? 'surely' : 'maybe'));
       const billed = safeUsage(e.usage); // U1: a malformed usage counts as absent
       if (e.usage && !billed) counters.inc('usage_malformed');
       if (billed && !final?.usage) final = { ...final, usage: billed }; // what the provider billed, if it said
@@ -907,7 +924,16 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
               ? ERR.NO_ROUTE // the provider takes nobody's requests now (provider-tee balance.js)
               : cutReason === 'client_disconnected' || cutReason === ERR.INTERNAL
                 ? ERR.INTERNAL // no protocol code for "client gone"; nobody reads this frame
-                : ERR.PROVIDER_REFUSED;
+                : refusal === 'too_long'
+                  ? ERR.TOO_LONG
+                  : OWN_REFUSALS.request.includes(refusal)
+                    ? ERR.NOT_SENT // our own check before sending: never blamed on the provider
+                    : refusal === 'tls_pin'
+                      ? ERR.PROVIDER_CHECK // not the machine that was verified (G4 binding)
+                      : OWN_REFUSALS.moment.includes(refusal)
+                        ? ERR.NO_ROUTE
+                        : ERR.PROVIDER_REFUSED;
+      if (refusal && !cutReason) counters.inc('chat_refusal', refusal);
       fsm.to(S.Refused);
       // Section 4/7: "charge = what the provider billed (usually 0)"; R-B0. The provider's report; else, if it
       // generated tokens, our count (R-B2); else {0,0}.
@@ -1334,7 +1360,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     if (ctx.request.op === 'result') return opResult(ctx, account);
     // v0.11: the account's history and sign-ins belong to a signed-in person, never to an API key; v0.14: nor its balance
     if (P.SESSION_OPS.includes(ctx.request.op) && account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
-    if (ctx.request.op === 'account') return opResultFrame(ctx, accountResult(await ledger.account(account.id), P.requestProto(ctx.request), termsVersion));
+    if (ctx.request.op === 'account') return opResultFrame(ctx, accountResult(await ledger.account(account.id), P.requestProto(ctx.request), termsVersion, ledger.usageTotals?.(account.id)));
     if (ctx.request.op === 'evidence.get') return opEvidencePart(ctx, account);
     if (ctx.request.op === 'task.get') return opTaskGet(ctx, account);
     if (Object.hasOwn(ACCOUNT_READS, ctx.request.op)) return opAccountRead(ctx, account);
@@ -1720,7 +1746,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
 
 /** idyl-protocol's account result shape from the ledger's account view, for a client of version `proto` (v0.9: no
  *  'google' for an older client, whose closed shape would refuse it). */
-function accountResult(a, proto, termsVersion) {
+function accountResult(a, proto, termsVersion, usage) {
   const terms = acceptedOf(termsVersion, a.terms);
   return {
     account_id: a.account_id ?? a.id,
@@ -1730,6 +1756,7 @@ function accountResult(a, proto, termsVersion) {
     login_methods: P.loginMethodsFor(a.login_methods, proto),
     blocked_providers: a.blocked_providers ?? [],
     ...(terms ? { terms } : {}),
+    ...(proto >= 18 && usage?.charged >= 0 ? { usage } : {}),
   };
 }
 

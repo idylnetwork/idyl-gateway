@@ -77,7 +77,7 @@ export const settlementOf = (f) => ({ request_id: f.request_id, charge: f.charge
  * or a proof that differs between settlement and evidence.
  */
 /** Section 4: refusals after Admitted (settled, charge = what the provider billed, usually 0). */
-export const POST_ADMISSION_CODES = Object.freeze(['no_funds', 'agent_cap', 'key_limit_reached', 'no_route', 'provider_check_failed', 'provider_refused', 'rate_limited', 'first_token_timeout', 'total_timeout', 'provider_error']);
+export const POST_ADMISSION_CODES = Object.freeze(['no_funds', 'agent_cap', 'key_limit_reached', 'no_route', 'provider_check_failed', 'provider_refused', 'request_not_sent', 'too_long', 'rate_limited', 'first_token_timeout', 'total_timeout', 'provider_error']);
 /** Codes that may cut an answer after its first token (section 4: provider error, 10 min; 'internal' = gateway fault). */
 export const CUT_CODES = Object.freeze(['total_timeout', 'provider_error', 'internal']);
 /**

@@ -471,7 +471,7 @@ function shell(config) {
       h('aside', { class: 'wc-side' },
         h('a', { class: 'wc-brand', href: '#home', 'aria-label': 'IDYL home' }, mark(32),
           h('span', { class: 'wc-word', text: 'idyl' })),
-        toggle, sections,
+        toggle, sections, h('a', { id: 'side-balance', class: 'wc-side-balance', href: '#billing' }),
         h('div', { id: 'side-chat', class: 'wc-side-chat', hidden: true },
           h('button', { class: 'wc-new', type: 'button', onclick: () => { openConv(null); $('#prompt').focus(); } }, icon('new'), 'New chat'),
           h('div', { class: 'wc-history-title', text: 'Conversations' }),
@@ -505,12 +505,16 @@ function setGw(g) {
 
 function renderTop() {
   const a = state.account;
+  const amount = a ? fmtMicro(a.balance_usd_micro) : '—';
   const old = state.balanceOld ? T.balanceOldText(state.balanceAt && new Date(state.balanceAt).toLocaleTimeString('en-US', { timeStyle: 'short' })) : null;
   $('#top').replaceChildren(
     h('div', { dataset: { gw: '' } }, gwChip()),
     h('div', { class: 'wc-top-right' },
-      h('a', { class: 'wc-balance', href: '#billing', title: old ?? 'Billing' }, 'Balance ', h('strong', { class: 'tnum', text: a ? fmtMicro(a.balance_usd_micro) : '—' }), old ? h('small', { class: 'wc-old', text: 'not updated' }) : null),
+      h('a', { class: 'wc-balance', href: '#billing', title: old ?? 'Billing' }, 'Balance ', h('strong', { class: 'tnum', text: amount }), old ? h('small', { class: 'wc-old', text: 'not updated' }) : null),
       a && a.balance_usd_micro === 0 && !old && state.topup !== false && state.topup !== 'paused' ? h('a', { class: 'btn-gold btn-sm wc-add', href: '#billing', text: 'Top up' }) : null));
+  const side = $('#side-balance');
+  side.title = old ?? 'Billing';
+  side.replaceChildren(h('span', { text: 'Balance ' }), h('strong', { class: 'tnum', text: amount }), ...(old ? [h('small', { class: 'wc-old', text: 'not updated' })] : []));
   const empty = $('#no-funds'); // said before the first message is written, not after it was refused
   empty.hidden = !old && a?.balance_usd_micro !== 0;
   empty.replaceChildren(...(empty.hidden ? [] : old ? [old, ' ', h('button', { type: 'button', class: 'wc-link', onclick: (ev) => { ev.target.disabled = true; refreshAccount().then(renderTop); }, text: 'Try again' })]

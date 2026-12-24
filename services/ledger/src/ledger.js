@@ -18,6 +18,7 @@ import { reconcile as reconcileRecords } from './reconcile.js';
 import { VersionedDisk, writeFileDurable } from './disk.js';
 import { Journal } from './journal.js';
 import { readRestoreMarker, clearRestoreMarker, RESTORE_MARKER, RESTORE_MARKER_TTL_MS, sealVersion, keyOf, ROLLBACK_CHANGED_FILE } from './backup.js';
+import { NO_CHARGES, addTotals, chargedOf, countCharge, heldOf, proveTotals, recentOf, wellFormed } from './usage-totals.js';
 import { canonicalWithParts, changedAccounts, sealNote } from './snapshots.js';
 import { LedgerError, SimulatedCrash } from './errors.js';
 import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, plausibleUsage, isCount, isAmount, inputBound } from './money.js';
@@ -95,6 +96,7 @@ const ID_MAPS = ['accounts', 'sessions', 'reservations', 'records', 'tasks', 'pa
 /** Every id-keyed map of the state has a null prototype, so no key can resolve to Object.prototype members. */
 function hardenState(st) {
   for (const k of ID_MAPS) st[k] = Object.assign(Object.create(null), st[k] ?? {});
+  if (wellFormed(st.usage_totals)) st.usage_totals.accounts = Object.assign(Object.create(null), st.usage_totals.accounts);
   return st;
 }
 
@@ -111,6 +113,7 @@ export function emptyState() {
     margins: {}, // offering_id → input margin permille, raised after a loss (I4)
     tail_factors: {}, // route_id → R-B4 (c) tail factor permille, raised by R-B6
     refusals: {}, // request_id → refused-at-reserve record (R-B7), kept for the replay window only
+    usage_totals: { n: 0, done: true, accounts: Object.create(null) }, // totals of the charged requests (usage-totals.js)
     losses: [], // { request_id, offering_id, amount, out_of_range?, amount_exact? (decimal string), at }   (I4)
   };
 }
@@ -151,7 +154,7 @@ const keyView = (s, k, now) => ({ id: k.id, label: k.label, created_at: k.create
 const taskSnapshot = (t) => (t ? { task_id: t.task_id, budget_cap: t.budget_cap, spent: t.spent, held: t.held } : undefined);
 
 export class Ledger {
-  constructor({ dir, anchor, catalog, providers = null, bootId, vmBootId = readVmBootId(), now = Date.now, genesis = false, onAlert = () => {}, faults = {}, signinDomain = 'idylnetwork.com', abuseReportKeys = {}, abuseReportsPerProvider = C.ABUSE_REPORTS_PER_PROVIDER, snapshots = null, archive = {}, checkpointIntervalMs = C.CHECKPOINT_INTERVAL_MS, journalIntervalMs = C.JOURNAL_INTERVAL_MS, anchorRetryMs = C.ANCHOR_RETRY_MS, recoveryRecheckMs = C.RECOVERY_RECHECK_MS, headCheckMs = C.HEAD_CHECK_MS }) {
+  constructor({ dir, anchor, catalog, providers = null, bootId, vmBootId = readVmBootId(), now = Date.now, genesis = false, onAlert = () => {}, faults = {}, signinDomain = 'idylnetwork.com', abuseReportKeys = {}, abuseReportsPerProvider = C.ABUSE_REPORTS_PER_PROVIDER, snapshots = null, archive = {}, checkpointIntervalMs = C.CHECKPOINT_INTERVAL_MS, journalIntervalMs = C.JOURNAL_INTERVAL_MS, anchorRetryMs = C.ANCHOR_RETRY_MS, recoveryRecheckMs = C.RECOVERY_RECHECK_MS, headCheckMs = C.HEAD_CHECK_MS, totalsRetryMs = C.TOTALS_RETRY_MS, totalsDayMs = C.TOTALS_DAY_MS }) {
     if (!dir || !anchor || !catalog) throw new TypeError('dir, anchor and catalog are required');
     if (typeof bootId !== 'string' || !bootId) throw new TypeError('bootId (the VM boot id) is required');
     // R-B4 (c) "only the process died, the VM lived": keyed on the VM's boot id (the kernel's, same for every
@@ -180,6 +183,9 @@ export class Ledger {
       this.archiveOpts = { keepMs, intervalMs, batch, cacheMax };
     } else this.archiveOpts = null;
     this.archive = null; // opened at boot
+    this.totalsRetryMs = totalsRetryMs;
+    this.totalsDayMs = totalsDayMs;
+    this.totalsSeen = null; // request ids, while old charges are counted (#fillTotals)
     this.archiving = false;
     // keys (`map\nid`) removed since the last checkpoint without any change to their account: archived records and
     // pruned refusals. The change note of the next version does not list their accounts (policy (12) rollback).
@@ -342,6 +348,7 @@ export class Ledger {
     this.working = hardenState(JSON.parse(text));
     this.committed = hardenState(JSON.parse(text));
     this.#rebuildIndexes();
+    this.#openTotals(head.n);
     if (this.snapshots) {
       // the base for the next change note, and the head itself in the sink (the option may be new, or the last put
       // happened on another VM): "the newest snapshot always equals the anchor's head" from the first version on
@@ -376,6 +383,7 @@ export class Ledger {
     this.#every(this.intervals.headCheck, () => this.checkHead().catch(() => {}));
     this.#every(C.REFUSAL_PRUNE_MS, () => this.pruneRefusals());
     if (this.archive) this.#every(this.archiveOpts.intervalMs, () => void this.archiveTick());
+    this.totalsFilled = this.#fillTotals(); // not awaited: a start does not wait for it (tests do)
     return this;
   }
 
@@ -515,6 +523,8 @@ export class Ledger {
   #rebuildIndexes() {
     this.byMethod = new Map(); // 'wallet:<id>' | 'email:<hash>' → account_id
     this.byKey = new Map(); // secretHash(api key) → { account_id, key_id }
+    this.eventsOf = new Map(); // account_id → its payment event ids; an event is never removed
+    for (const [id, e] of Object.entries(this.working.payment_events)) this.#indexEvent(id, e.account_id);
     this.byProviderRequest = new Map(); // provider + '\n' + provider_request_id → request_id
     for (const a of Object.values(this.working.accounts)) {
       for (const m of a.login_methods) this.byMethod.set(`${m.type}:${m.id}`, a.id);
@@ -596,6 +606,7 @@ export class Ledger {
     try {
       if (!this.inflight) {
         if (this.seq === this.committedSeq) return;
+        this.working.usage_totals.n = this.n + 1; // this version's totals are kept by this code (#openTotals)
         let text;
         let parts = null;
         let changed = null;
@@ -1080,6 +1091,7 @@ export class Ledger {
       if (task) rec.task_after = taskSnapshot(task);
       delete s.reservations[request_id];
       s.records[request_id] = rec;
+      this.#count(s, rec, 0);
       if (prid && rec.provider) this.byProviderRequest.set(`${rec.provider}\n${prid}`, request_id);
       return { rec, loss: c.loss };
     });
@@ -1391,6 +1403,7 @@ export class Ledger {
           rec.refund_rule = 'pending';
           s.recoveries[res.request_id] = { price_in: res.price_in, price_out: res.price_out, ...cachedPriceField(res), margin_permille: res.margin_permille, route_id: info.route_id, provider: info.provider, provider_key_id: info.provider_key_id, forwarded_at: info.forwarded_at, provider_request_id: info.provider_request_id, input_tokens: info.input_tokens, max_tokens: info.max_tokens, out_tokens: info.out_tokens, vm_lived: info.vm_lived, deadline: info.deadline, ...(info.restored ? { estimate: info.estimate, offering_id: info.offering_id, started_at: info.started_at, restored: info.restored } : {}) };
         } else this.#applyRefund(s, rec, rule);
+        this.#count(s, rec, 0); // a pending one in full, as the balance lost it
         if (task) rec.task_after = taskSnapshot(task);
       }
     });
@@ -1469,7 +1482,10 @@ export class Ledger {
       const { seq } = this.#mutate((s) => {
         if (!s.recoveries[request_id]) return;
         delete s.recoveries[request_id];
-        this.#applyRefund(s, s.records[request_id], rule);
+        const rec = s.records[request_id];
+        const was = rec.amount;
+        this.#applyRefund(s, rec, rule);
+        this.#count(s, rec, was); // on the day the request finished
       });
       await this.#anchored(seq);
     }
@@ -1671,6 +1687,7 @@ export class Ledger {
       if (!Number.isSafeInteger(s.accounts[account_id].balance_usd_micro + amount)) throw new LedgerError('bad_request', 'amount');
       s.accounts[account_id].balance_usd_micro += amount;
       s.payment_events[event_id] = { account_id, amount, applied_at: this.now(), ...(before_final ? { before_final: true } : {}) };
+      this.#indexEvent(event_id, account_id);
       return { applied: true };
     });
     await this.#anchored(seq);
@@ -2251,10 +2268,143 @@ export class Ledger {
     };
   }
 
+  /**
+   * What the account was charged in all, and in the last USAGE_DAYS days (UTC, today included), exact:
+   *   { charged, requests, recent: { days, since, requests, charged } }, or null for an unknown account.
+   * A request counts once it took something from the balance: refused, failed or refunded in full, it does not.
+   * `charged` comes from the money itself (chargedOf). requests and recent are the kept counters, and null whenever
+   * they are not proven by it: still being counted after the first start, or part of the old records is gone.
+   */
+  usageTotals(account_id) {
+    id32(account_id, 'account_id');
+    const s = this.committed;
+    if (!s.accounts[account_id]) return null;
+    const charged = chargedOf(s, account_id, this.eventsOf.get(account_id), heldOf(s, account_id).get(account_id));
+    const totals = s.usage_totals;
+    if (!wellFormed(totals) || !totals.done || totals.n !== this.n) return { charged, requests: null, recent: null };
+    const a = totals.accounts[account_id] ?? NO_CHARGES;
+    if (a.charged !== charged) {
+      if (!this.totalsDoubt) this.#emit({ type: 'usage_totals_mismatch' });
+      this.totalsDoubt = true;
+      return { charged, requests: null, recent: null };
+    }
+    const recent = recentOf(a, this.now());
+    return { charged, requests: a.gap_until === undefined ? a.requests : null, recent };
+  }
+
+  /**
+   * Boot: the kept totals are right if this code wrote the version that was opened, which it says in the version itself
+   * (`n`). Another one, of a release that knows no totals or knew them and was replaced for a while, is counted again:
+   * the records in the state here, the archive in #fillTotals.
+   */
+  #openTotals(n) {
+    const kept = this.working.usage_totals;
+    if (wellFormed(kept) && kept.done && (kept.n === n || n === 0)) return;
+    this.working.usage_totals = { n: 0, done: false, accounts: Object.create(null) };
+    for (const r of Object.values(this.working.records)) countCharge(this.working.usage_totals, r, 0);
+    this.totalsSeen = new Set(Object.keys(this.working.records)); // ids counted from the state, these and every one that ends until the archive is counted
+  }
+
+  /** rec's charge was `was` (0: it is new); in the mutation that changed the balance. */
+  #count(s, rec, was) {
+    this.totalsSeen?.add(rec.request_id);
+    countCharge(s.usage_totals, rec, was);
+  }
+
+  /**
+   * Adds what the archive holds, then lets the totals be shown. Starts, charges and the archive go on meanwhile: what was
+   * counted from the state (totalsSeen) is not counted again when it is found in the archive. Reading yields between lines,
+   * the counting every TOTALS_STEP_MS. Files that cannot be read are tried again after each of `totalsRetryMs`, with an alert
+   * each time; those that still cannot be read are left out, and proveTotals finds the accounts they are missing from.
+   */
+  async #fillTotals() {
+    if (this.working.usage_totals.done) return;
+    const stopped = () => this.halted || this.fenced || this.closed || !this.serving; // the next start counts again
+    const old = { accounts: Object.create(null) };
+    try {
+      let left = null; // days not read yet; null: not even listed
+      for (let i = 0; ; i++) {
+        let failed = null;
+        try {
+          left ??= this.archive?.days() ?? [];
+        } catch (e) {
+          failed = e;
+        }
+        const again = [];
+        while (left?.length) {
+          const day = left.shift();
+          try {
+            let n = 0;
+            for (const [id, r] of await this.#archivedDay(day)) {
+              if (!this.totalsSeen.has(id)) countCharge(old, r, 0);
+              if (++n % 5000 === 0) await new Promise((next) => { setImmediate(next); });
+            }
+          } catch (e) {
+            failed = e;
+            again.push(day);
+            if (e?.late) break; // the disk hangs: the other days wait for the next time too
+          }
+          if (stopped()) return;
+        }
+        if (left) left = [...left, ...again]; // the ones that failed last
+        if (!failed) break;
+        this.#emit({ type: 'usage_totals_failed', error: failed.message });
+        if (i >= this.totalsRetryMs.length) break;
+        await new Promise((next) => { setTimeout(next, this.totalsRetryMs[i]).unref?.(); });
+        if (stopped()) return;
+      }
+      const ids = Object.keys(this.working.accounts); // a newer one is counted whole already
+      for (let i = 0, seq; ;) {
+        if (stopped()) return;
+        ({ seq } = this.#mutate((s) => {
+          const held = heldOf(s);
+          for (const end = performance.now() + C.TOTALS_STEP_MS; i < ids.length && performance.now() < end; i++) {
+            const id = ids[i];
+            addTotals(s.usage_totals, id, old.accounts[id]);
+            proveTotals(s.usage_totals, id, chargedOf(s, id, this.eventsOf.get(id), held.get(id)), this.now());
+          }
+          s.usage_totals.done = i >= ids.length;
+        }));
+        if (i < ids.length) await new Promise((next) => { setImmediate(next); });
+        else {
+          this.totalsSeen = null;
+          await this.#anchored(seq).catch(() => {}); // fenced or halted meanwhile: said elsewhere
+          return;
+        }
+      }
+    } catch (e) {
+      this.#emit({ type: 'usage_totals_failed', error: e?.message });
+    }
+  }
+
+  /** One archived day, id → { account_id, amount, finished_at }; a read that takes longer than totalsDayMs has failed. */
+  async #archivedDay(day) {
+    let timer;
+    let late = false;
+    try {
+      return await Promise.race([
+        this.archive.charges(day, () => { if (late) throw new Error('given up'); }),
+        new Promise((_, no) => { timer = setTimeout(() => { late = true; no(Object.assign(new Error('archive: a day took too long to read'), { late })); }, this.totalsDayMs); timer.unref?.(); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** The account's payment events in state `s`: [event_id, event]. By the index, so nobody's reads go through everybody's payments. */
+  #eventsOf(s, account_id) {
+    return (this.eventsOf.get(account_id) ?? []).filter((id) => s.payment_events[id]).map((id) => [id, s.payment_events[id]]);
+  }
+  #indexEvent(event_id, account_id) {
+    const own = this.eventsOf.get(account_id);
+    if (own) own.push(event_id);
+    else this.eventsOf.set(account_id, [event_id]);
+  }
+
   /** R-B8: balance added to the account, newest first, and what of it was taken back. The event id stays inside (it is the team's or processor's). */
   credits(account_id, { limit = 100 } = {}) {
     id32(account_id, 'account_id');
-    const all = Object.values(this.committed.payment_events).filter((e) => e.account_id === account_id).sort((a, b) => b.applied_at - a.applied_at);
+    const all = this.#eventsOf(this.committed, account_id).map(([, e]) => e).sort((a, b) => b.applied_at - a.applied_at);
     return { credits: all.slice(0, limit).map((e) => ({ amount: e.amount, at: e.applied_at, ...(e.taken_back ? { taken_back: e.taken_back.reduce((n, x) => n + x.amount, 0) } : {}) })), more: all.length > limit };
   }
 
@@ -2267,7 +2417,7 @@ export class Ledger {
     id32(account_id, 'account_id');
     const acct = this.committed.accounts[account_id];
     if (!acct) return null;
-    const all = Object.entries(this.committed.payment_events).filter(([, e]) => e.account_id === account_id).sort(([, a], [, b]) => b.applied_at - a.applied_at);
+    const all = this.#eventsOf(this.committed, account_id).sort(([, a], [, b]) => b.applied_at - a.applied_at);
     const kind = (id) => (/^(cps|paid):/.test(id) ? 'paid' : id.startsWith('gift:') ? 'gift' : 'unmarked');
     return {
       account_id, status: acct.status, balance_usd_micro: acct.balance_usd_micro, terms: (acct.terms ?? []).map((x) => ({ ...x })),
@@ -2289,8 +2439,8 @@ export class Ledger {
     if (typeof prefix !== 'string' || !prefix) throw new LedgerError('bad_request', 'prefix');
     if (account_id !== null) id32(account_id, 'account_id');
     const out = [];
-    for (const [event_id, e] of Object.entries(this.working.payment_events)) {
-      if (!event_id.startsWith(prefix) || (account_id !== null && e.account_id !== account_id)) continue;
+    for (const [event_id, e] of account_id === null ? Object.entries(this.working.payment_events) : this.#eventsOf(this.working, account_id)) {
+      if (!event_id.startsWith(prefix)) continue;
       out.push({ event_id, account_id: e.account_id, amount: e.amount, applied_at: e.applied_at, anchored: Object.hasOwn(this.committed.payment_events, event_id), before_final: e.before_final === true, asked_back: !!e.asked_back, taken_back: (e.taken_back ?? []).reduce((n, x) => n + x.amount, 0), takes: (e.taken_back ?? []).map((x) => ({ ...x })) });
     }
     return out;
