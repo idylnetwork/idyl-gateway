@@ -41,6 +41,19 @@
 .tu-choice-name { min-width: 0; overflow-wrap: normal; }
 .tu-choice-name b { font-weight: 550; font-size: 16px; }
 .tu-choice-side { flex: none; margin-left: auto; text-align: right; color: var(--mute); font-size: 13.5px; }
+/* IDYL's own token: first, marked by a line and its bonus; its day and where to get it below it */
+.tu-choice.is-own { border-color: #63dfb273; background: linear-gradient(90deg, #63dfb21c, #63dfb208 70%); }
+button.tu-choice.is-own:hover { border-color: var(--meadow); background: linear-gradient(90deg, #63dfb22b, #63dfb212 70%); }
+div.tu-choice.is-own::after { display: none; }
+div.tu-choice.is-own { cursor: default; }
+.tu-choice.is-full { border-color: var(--line); background: none; }
+.tu-choice.is-full > * { opacity: .55; }
+.tu-choice.is-own small { color: var(--bone-2); font-size: 13px; }
+.tu-plus { display: inline-block; padding: 3px 10px; border-radius: 999px; background: #63dfb226; color: var(--meadow); font: 600 14px/1.4 var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tu-own-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 9px 18px 12px; color: var(--mute); font-size: 13px; }
+.tu-own-foot p { flex: 1 1 220px; margin: 0; }
+.tu-own-foot a { white-space: nowrap; }
+.tu-extra { color: var(--meadow); font-size: 13.5px; }
 
 /* how much */
 .tu-sums { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }

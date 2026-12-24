@@ -5,6 +5,9 @@
 // deposit, one account, all accounts. Each may be Infinity (the config's "none"): then a deposit is credited whole, at once.
 // With a number, a deposit above what is free now is credited in parts.
 //
+// IDYL's own token has two more, `limits.token`: one account and all accounts, for payments in it (`token` on them). It counts towards the others as
+// every coin does. When there is no room for it, payments in other coins go past it.
+//
 // Accounts take turns: next is the one that was given least in these 24 hours, among equals the one whose deposit came first;
 // each account's own deposits go in order of arrival. So nobody's many or large deposits hold up somebody else's.
 //
@@ -43,22 +46,29 @@ function heap(list, before) {
 }
 
 /**
- * @param {object[]} queue   in order of arrival: { id, account, identity, amount, done } (micro-USD; done = credited so far)
- * @param {object[]} recent  what the ledger applied: { account_id, identity, amount, applied_at }; older ones are ignored
+ * @param {object[]} queue   in order of arrival: { id, account, identity, amount, done, token? } (micro-USD; done = credited so far)
+ * @param {object[]} recent  what the ledger applied: { account_id, identity, amount, applied_at, token? }; older ones are ignored
  * @returns {{ id, offset, amount }[]}  what to credit now; never more than the limits leave
  */
 export function creditsNow(queue, recent, at, limits) {
   const since = at - DAY;
   let all = 0;
   let small = 0;
+  let tokens = 0;
+  let noTokens = false; // a payment in it waits for room of all accounts: the ones behind it do too, or small ones would keep it waiting for ever
+  const tokensOf = new Map();
   const ofAccount = new Map();
   const smallOf = new Map();
   const { min_usd_micro: min = 0, small_credits_day: most = Infinity, account_small_credits_day: mostOf = Infinity } = limits;
   const ofDeposit = new Map();
   const of = (m, k) => m.get(k) ?? 0;
   const add = (m, k, n) => m.set(k, of(m, k) + n);
-  const count = (account, identity, amount) => {
+  const count = (account, identity, amount, token) => {
     all += amount;
+    if (token) {
+      tokens += amount;
+      add(tokensOf, account, amount);
+    }
     add(ofAccount, account, amount);
     add(ofDeposit, identity, amount);
     if (amount < min) {
@@ -66,9 +76,10 @@ export function creditsNow(queue, recent, at, limits) {
       add(smallOf, account, 1);
     }
   };
-  for (const e of recent) if (e.applied_at >= since) count(e.account_id, e.identity, e.amount);
+  for (const e of recent) if (e.applied_at >= since) count(e.account_id, e.identity, e.amount, e.token);
   // a window frees up in crumbs: a part is a tenth of the largest one at least, or the whole rest
-  const least = Math.max(1, min, Math.floor(limits.single_usd_micro / 10));
+  const usual = Math.max(1, min, Math.floor(limits.single_usd_micro / 10));
+  const leastToken = Math.min(usual, Math.max(1, min)); // the page offers what is left from the minimum on: a payment worth a few cents more by now does not wait a day for them
   const lines = new Map(); // account → its deposits, and where it is in them
   queue.forEach((q, place) => {
     if (q.amount - q.done <= 0) return;
@@ -81,17 +92,21 @@ export function creditsNow(queue, recent, at, limits) {
     const line = turns.pop();
     const { q } = line.list[line.next];
     const left = q.amount - q.done;
+    const least = q.token ? leastToken : usual;
     const need = Math.min(left, least);
+    const ownToken = q.token ? (limits.token?.account_day_usd_micro ?? 0) - of(tokensOf, q.account) : Infinity;
+    const allToken = q.token ? (limits.token?.total_day_usd_micro ?? 0) - tokens : Infinity;
+    if (ownToken >= need && allToken < need) noTokens = true;
     const own = limits.single_usd_micro - of(ofDeposit, q.identity);
     const account = limits.account_day_usd_micro - of(ofAccount, q.account);
-    if (own >= need && !(left < min && (small >= most || of(smallOf, q.account) >= mostOf))) { // else only this deposit waits
+    if (own >= need && ownToken >= need && !(q.token && noTokens) && !(left < min && (small >= most || of(smallOf, q.account) >= mostOf))) { // else only this deposit waits
       if (account < need) continue; // and the later ones of this account behind it
       const total = limits.total_day_usd_micro - all;
       if (total < need) break; // whoever is next waits for it, and everyone behind too, or small ones would keep it waiting for ever
-      let amount = Math.min(left, own, account, total);
+      let amount = Math.min(left, own, account, total, ownToken, allToken);
       if (left - amount > 0 && left - amount < min && left - min >= least) amount = left - min;
       out.push({ id: q.id, offset: q.done, amount });
-      count(q.account, q.identity, amount);
+      count(q.account, q.identity, amount, q.token);
     }
     line.next++;
     if (line.next < line.list.length) turns.push(line);
@@ -109,7 +124,7 @@ export function creditTimes(queue, recent, at, limits, steps = 400) {
     for (const p of creditsNow(open, window, at, limits)) {
       const q = byId.get(p.id);
       q.done += p.amount;
-      window.push({ account_id: q.account, identity: q.identity, amount: p.amount, applied_at: at });
+      window.push({ account_id: q.account, identity: q.identity, amount: p.amount, applied_at: at, token: q.token });
       if (q.done >= q.amount) done.set(q.id, at);
     }
     if (!window.length) break;

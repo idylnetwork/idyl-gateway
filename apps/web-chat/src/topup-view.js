@@ -4,7 +4,7 @@
 // network they did not choose. Only what the ledger added is ever called credited; amounts, addresses and networks are shown as the gateway gave them.
 import { h, fmtMicro } from './dom.js';
 import * as W from './topup.js';
-import { backMark, checkMark, coinMark, coinName, coinRank, copyMark, doneMark, formerName, networkMark, noticeMark, pairMark, tickerOf } from './topup-marks.js';
+import { backMark, checkMark, coinMark, coinName, coinRank, copyMark, doneMark, formerName, networkMark, noticeMark, pairMark, setOwnLogo, symbolOf, tickerOf } from './topup-marks.js';
 import { SUPPORT_MAIL, TOPUP_AWAY } from './text.js';
 import { topupTerms } from './legal.js';
 
@@ -13,12 +13,15 @@ const LOOK_GAP_MS = 3_000; // coming back to the tab looks at once, but not agai
 const SLOW_MS = 4_000;
 const LIVE_MAX = 3; // payments beside the address; all of them are in the list below
 const ADDRESS_WAIT_MS = 25_000;
+const TOKEN_PAGE = 'https://idylnetwork.com/token.html'; // where to buy IDYL's own token: our own page, never an address from an answer
 const SVG = 'http://www.w3.org/2000/svg';
 
 // ------------------------------------------------------------------------------------------------ words
 const mins = (s) => Math.max(1, Math.round(s / 60));
 const wait = (s) => (s < 60 ? 'under a minute' : s < 3600 ? `about ${mins(s)} minute${mins(s) === 1 ? '' : 's'}` : `about ${Math.round(s / 3600)} h`);
 const dollars = (micro) => fmtMicro(micro).replace(/\.00$/, '');
+/** A time of an answer, or null when it cannot be right: then none is said. */
+const sane = (ms, now = Date.now()) => (Number.isFinite(ms) && ms > Date.UTC(2020, 0) && ms < now + 366 * 86_400_000 ? ms : null);
 /** A moment as short as it can be said: the time alone when it is today. */
 export function clock(ms, now = Date.now()) {
   const day = (x) => new Date(x).toDateString();
@@ -60,13 +63,14 @@ const DAILY = (cap) => (cap ? `up to ${dollars(cap)} in any 24 hours` : 'in part
  * `cap`: micro-USD one account is credited in 24 hours at most, null: no such limit.
  */
 export function statusNote(d, { smallest = null, early = null, cap = null, now = Date.now() } = {}) {
+  d = { ...d, expected_at: sane(d.expected_at, now), seen_at: sane(d.seen_at, now) };
   if (d.reason === 'below_minimum' && smallest) return `Too small to be credited: the smallest amount is ${smallest}. Small payments are not added together.`;
   if (d.status === 'seen' || d.status === 'confirming') {
     const later = d.expected_at !== null && d.expected_at > now; // the account's day holds back all or a part of it
     const why = UNTIL_FINAL[d.waits_final]?.(early, later ? '' : ' in full') ?? null;
     const rest = later ? ` Your balance gets ${DAILY(cap)}, so all of this payment is there by about ${clock(d.expected_at, now)}, by itself.` : '';
-    if (d.expected_seconds === null || d.seen_at === null) return (why ?? 'Credited automatically once the network confirms it.') + rest;
-    const end = d.seen_at + d.expected_seconds * 1000;
+    const end = d.expected_seconds === null || d.seen_at === null ? null : sane(d.seen_at + d.expected_seconds * 1000, now);
+    if (end === null) return (why ?? 'Credited automatically once the network confirms it.') + rest;
     if (later) return `${why ? `${why} ` : ''}${now < end ? `Confirmed around ${clock(end, now)}.` : 'The network takes longer than usual. Nothing is lost.'}${rest}`;
     return (why ? `${why} ` : '') + (now < end ? `Expected around ${clock(end, now)}, ${wait((end - now) / 1000)} from now.` : 'This one takes longer than usual. Nothing is lost: it is credited automatically.');
   }
@@ -117,7 +121,9 @@ const PRICE_MAX_MS = 10 * 60_000; // an older price is none
 const PRICE_POLL_MS = 60_000;
 const HELD_MS = 5 * 60_000; // no longer than this under a resting pointer
 const COPIED_MS = 2 * 60_000; // what was just copied stays on screen
-const valueAt = (atomic, a) => Number((atomic * BigInt(a.price.usd_micro)) / 10n ** BigInt(a.decimals));
+/** A coin's price in 1e-8 dollars, IDYL's own token in its finer figure: { e8, at }, or null. */
+const priceOf = (a) => (a.own?.price ? { e8: BigInt(a.own.price.usd_e8), at: a.own.price.at } : a.price ? { e8: BigInt(a.price.usd_micro) * 100n, at: a.price.at } : null);
+const valueAt = (atomic, a) => Number((atomic * priceOf(a).e8) / 10n ** BigInt(a.decimals + 2));
 /**
  * What to send for `micro` dollars, the one value everything on the address screen says: { micro, atomic, at, checked }. `atomic`: units of the coin, null
  * without a price of now; `at`: the time of the price they were worked out from; `checked`: of the last price they still fitted. A stablecoin: exactly
@@ -127,18 +133,18 @@ const valueAt = (atomic, a) => Number((atomic * BigInt(a.price.usd_micro)) / 10n
 export function quoteOf(micro, a, { most = null, shown = null, now = Date.now() } = {}) {
   const unit = 10n ** BigInt(a.decimals);
   if (a.stable) return { micro, atomic: (BigInt(micro) * unit) / 1_000_000n, at: null, checked: null };
-  if (!a.price || now - a.price.at > PRICE_MAX_MS) return { micro, atomic: null, at: null, checked: null };
-  const { at } = a.price;
+  const known = priceOf(a);
+  if (!known || sane(known.at, now) === null || now - known.at > PRICE_MAX_MS) return { micro, atomic: null, at: null, checked: null };
+  const { at, e8: price } = known;
   const top = most !== null && micro <= most ? most : Infinity; // a larger sum is said to be larger, and is sent whole
   if (shown?.atomic && shown.micro === micro) {
     const value = valueAt(shown.atomic, a);
     if (value >= micro && value <= Math.min(top, micro * 1.02)) return { ...shown, checked: at };
   }
-  const price = BigInt(a.price.usd_micro);
-  const need = (BigInt(micro) * unit + price - 1n) / price;
+  const need = (BigInt(micro) * unit * 100n + price - 1n) / price;
   const step = 10n ** BigInt(Math.max(0, need.toString().length - 4));
   const up = ((need + step - 1n) / step) * step;
-  return { micro, atomic: valueAt(up, a) <= top ? up : ((BigInt(top) * unit) / price / step) * step, at, checked: at };
+  return { micro, atomic: valueAt(up, a) <= top ? up : ((BigInt(top) * unit * 100n) / price / step) * step, at, checked: at };
 }
 /** `micro` for the waiting times: a coin's price may move a little before it is credited, but what fits the day still does. */
 export const sizeOf = (micro, a, most) => (a.stable ? micro : most !== null && micro <= most ? Math.min(most, Math.round(micro * 1.01)) : Math.round(micro * 1.01));
@@ -151,6 +157,28 @@ export function smallestOf(a, dust) {
   const least = `${W.fromAtomic(a.minimum_atomic, a.decimals)} ${tickerOf(a.asset)}`;
   return dust && !a.stable ? `${dollars(dust)}, and at least ${least}` : least;
 }
+// IDYL's own token (`own` on its asset): a bonus on top, and a day of its own.
+const percent = (bps) => `${bps / 100}%`;
+/** What `micro` dollars paid in it add on top, by the gateway's rule: the promo's rate as far as it goes for this account, then the ordinary one. */
+export function bonusOn(own, micro) {
+  const promo = own.promo ? Math.min(micro, own.promo.left_usd_micro) : 0;
+  return Math.floor((promo * (own.promo?.bps ?? 0)) / 10_000) + Math.floor(((micro - promo) * own.bonus_bps) / 10_000);
+}
+/** The same in words, or null when there is none. */
+export function bonusWords(own) {
+  const usual = own.bonus_bps ? `+${percent(own.bonus_bps)} credit` : null;
+  if (!own.promo) return usual && `${usual} on every top-up`;
+  const { bps, left_usd_micro: left, per_account_usd_micro: all } = own.promo;
+  return `+${percent(bps)} credit on your ${left < all ? 'next' : 'first'} ${dollars(left)}${usual ? `, then +${percent(own.bonus_bps)}` : ''}`;
+}
+/** Why nothing more can be added in it now, or null. */
+export function ownFull(own, now = Date.now()) {
+  const { used, account_day_usd_micro: cap } = own.day;
+  const at = sane(own.day.free_at, now);
+  if (!used) return null;
+  return `${used === 'account' ? `Your ${dollars(cap)} in $IDYL for 24 hours are used or on their way` : used === 'any' ? 'What your account can add in 24 hours is used, in any coin' : '$IDYL top-ups are used up for everyone right now'}. ${at > now ? `Open again from about ${clock(at, now)}.` : 'It opens again by itself.'}`;
+}
+
 /** For our own tests with small payments: ?topup-test on the address lets this page choose less than the minimum. */
 const testing = () => new URLSearchParams(globalThis.location?.search ?? '').has('topup-test');
 
@@ -171,6 +199,8 @@ export function qrCode(deps, text) {
 }
 /** The address, its first and last characters brighter: those are the ones people compare. */
 const addressParts = (a) => [h('b', { text: a.slice(0, 6) }), a.slice(6, -6), h('b', { text: a.slice(-6) })];
+/** What a payment brought in all, its bonus included. */
+const inBalance = (d) => (d.credited_usd_micro ?? 0) + (d.bonus_usd_micro ?? 0);
 const cells = (rows) => h('dl', { class: 'tu-cells' }, rows.filter(Boolean).map(([k, v, sub]) => h('div', {}, h('dt', { text: k }), h('dd', {}, v, sub ? h('small', { text: sub }) : null))));
 const outside = (url, text, label) => h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', text, 'aria-label': label });
 const offline = () => globalThis.navigator?.onLine === false;
@@ -227,7 +257,7 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
       if (!s.older.length) s.next = d.next;
       s.loaded = true;
       if (known) {
-        const more = s.rows.filter((x) => x.status !== 'taken_back').map((x) => (x.credited_usd_micro ?? 0) - (known.get(x.id)?.[1] ?? 0)).filter((n) => n > 0);
+        const more = s.rows.filter((x) => x.status !== 'taken_back').map((x) => inBalance(x) - (known.get(x.id)?.[1] ?? 0)).filter((n) => n > 0);
         const back = s.rows.some((x) => x.status === 'taken_back' && known.has(x.id) && known.get(x.id)[0] !== 'taken_back');
         const seen = s.rows.some((x) => !known.has(x.id) && !DONE.has(x.status));
         const words = [more.length ? `${more.map(fmtMicro).join(', ')} added to your balance.` : '', back ? 'A payment was taken back from your balance.' : '', seen ? 'Your payment was seen.' : ''].filter(Boolean).join(' ');
@@ -235,7 +265,7 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
         if (more.length) onMore(); // so crediting goes on
         if (more.length || back) onCredited();
       }
-      known = new Map(s.rows.map((x) => [x.id, [x.status, x.credited_usd_micro ?? 0]]));
+      known = new Map(s.rows.map((x) => [x.id, [x.status, inBalance(x)]]));
     }
     async function more() {
       const r = await api.getDeposits({ cursor: s.next });
@@ -275,13 +305,33 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
     const times = new Map(); // network → its waiting times as topup.address said last: they follow this account's payments
     const timesOf = (n) => times.get(n.network) ?? n.credit_tiers;
     const least = testing() ? dust : min;
-    const limits = () => ({ min: least, cap, ...mostNow({ cap, left: today?.left_usd_micro, min: min ?? 0 }) });
-    const dayUsed = () => `Your ${dollars(cap)} for 24 hours are used. A new payment is safe and is added ${today?.free_at > Date.now() ? `from about ${clock(today.free_at)}` : 'as soon as there is room again'}.`;
+    const ownLimits = ({ day }) => ({ min: least, cap: day.account_day_usd_micro, ...mostNow({ cap: day.account_day_usd_micro, left: day.left_usd_micro, min: min ?? 0 }) });
+    /** Of the coin that was chosen, else of any. */
+    const limits = () => (chosenOwn() ? ownLimits(chosenOwn()) : { min: least, cap, ...mostNow({ cap, left: today?.left_usd_micro, min: min ?? 0 }) });
+    const dayUsed = () => (chosenOwn() ? `${ownFull(chosenOwn()) ?? ''} What you send before that is safe and is added then.` : `Your ${dollars(cap)} for 24 hours are used. A new payment is safe and is added ${today?.free_at > Date.now() ? `from about ${clock(today.free_at)}` : 'as soon as there is room again'}.`);
     let amount = null; // micro-USD the person chose
     const usable = networks.filter((n) => n.assets.length);
     const away = networks.filter((n) => !n.assets.length).map((n) => n.name);
     const symbols = [...new Set(usable.flatMap((n) => n.assets.map((a) => a.asset)))].sort((a, b) => coinRank(a) - coinRank(b) || a.localeCompare(b));
+    const ownAsset = usable.flatMap((n) => n.assets).find((a) => a.own) ?? null; // IDYL's own token; its `own` is kept up to date by freshen()
+    if (ownAsset) setOwnLogo(ownAsset.own.logo);
+    /** `own` of IDYL's token when that is the coin chosen, else null. */
+    const chosenOwn = () => (ownAsset && answered.has('coin') && coin === ownAsset.asset ? ownAsset.own : null);
+    /** Reads prices and what is left in IDYL's own token again. False: no answer. */
+    async function freshen(anew = false) {
+      const r = await api.getNetworks?.(anew ? { now: true } : undefined);
+      if (!r?.data?.up) return false;
+      let own = null;
+      for (const n of r.data.networks) for (const a of n.assets) {
+        const old = nameOf(n.network)?.assets.find((x) => x.asset === a.asset && x.contract === a.contract);
+        if (old) old.price = a.price;
+        if (old && old === ownAsset && a.own) old.own = own = a.own;
+      }
+      if (ownAsset && !own) ownAsset.own = { ...ownAsset.own, gone: true }; // switched off since
+      return true;
+    }
     const nameOf = (id) => networks.find((n) => n.network === id);
+    const capOf = (d) => (ownAsset && d.asset === ownAsset.asset ? ownAsset.own.day.account_day_usd_micro : cap);
     const smallest = (d) => { const a = nameOf(d.network)?.assets.find((x) => x.asset === d.asset); return a ? smallestOf(a, dust) : null; };
     const what = (d) => [h('strong', { text: d.amount ? `${d.amount} ${tickerOf(d.asset)}` : 'Unknown coin' }), ` on ${nameOf(d.network)?.name ?? d.network}`];
     const linkOf = (d) => { const url = W.explorerUrl(nameOf(d.network), d.txid); return url ? outside(url, 'Transaction ↗', 'View this transaction in a public explorer') : null; };
@@ -291,10 +341,10 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
     function historyRow(d) {
       const [label, tone] = STATUS[d.status];
       const part = d.credited_usd_micro && d.status !== 'taken_back' ? d.credited_usd_micro : null;
-      const note = statusNote(d, { smallest: smallest(d), early, cap });
+      const note = statusNote(d, { smallest: smallest(d), early, cap: capOf(d) });
       return h('li', { class: 'tu-row', dataset: { status: d.status } }, pairMark(d.asset ?? '', d.network),
-        h('div', { class: 'tu-what' }, h('p', {}, what(d)), h('p', { class: 'tu-when' }, d.seen_at ? dated(d.seen_at) : null, d.seen_at && linkOf(d) ? ' · ' : null, linkOf(d))),
-        h('div', { class: 'tu-worth' }, part ? h('p', { class: 'tnum', text: `+${fmtMicro(part)}${d.status === 'queued' && d.total_usd_micro ? ` of ${fmtMicro(d.total_usd_micro)}` : ''}` }) : null,
+        h('div', { class: 'tu-what' }, h('p', {}, what(d)), h('p', { class: 'tu-when' }, sane(d.seen_at) ? dated(d.seen_at) : null, sane(d.seen_at) && linkOf(d) ? ' · ' : null, linkOf(d))),
+        h('div', { class: 'tu-worth' }, part ? h('p', { class: 'tnum', text: `+${fmtMicro(part)}${d.status === 'queued' && d.total_usd_micro ? ` of ${fmtMicro(d.total_usd_micro)}` : ''}` }) : null, part && d.bonus_usd_micro ? h('p', { class: 'tnum tu-extra', text: `+${fmtMicro(d.bonus_usd_micro)} bonus` }) : null,
           h('p', { class: `tu-status is-${tone}` }, tone === 'ok' ? doneMark() : null, d.status === 'queued' && part ? 'Partly credited' : label)),
         note ? h('p', { class: 'tu-why', text: note }) : null);
     }
@@ -307,11 +357,11 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
     // -------------------------------------------------------------------------------------------- the payment being made
     let live = null; // { box, before: ids known when the address was opened, asked: ids known when the amount was chosen, none: no address to send to }
     function follow(d) {
-      const note = statusNote(d, { smallest: smallest(d), early, cap });
+      const note = statusNote(d, { smallest: smallest(d), early, cap: capOf(d) });
       const [label, tone] = STATUS[d.status];
       if (d.status === 'credited') {
         return h('div', { class: 'tu-live is-ok', dataset: { status: d.status } }, doneMark(),
-          h('div', {}, h('p', { class: 'tu-live-title', text: label }), h('p', { class: 'muted' }, h('strong', { text: `${fmtMicro(d.credited_usd_micro)} added to your balance` }), ' for ', what(d), note ? `. ${note}` : null)),
+          h('div', {}, h('p', { class: 'tu-live-title', text: label }), h('p', { class: 'muted' }, h('strong', { text: `${fmtMicro(inBalance(d))} added to your balance` }), d.bonus_usd_micro ? ` (${fmtMicro(d.credited_usd_micro)} + ${fmtMicro(d.bonus_usd_micro)} bonus)` : null, ' for ', what(d), note ? `. ${note}` : null)),
           h('a', { class: 'btn-ghost btn-sm', href: '#chat', text: words.start }));
       }
       if (tone === 'bad') return h('div', { class: 'tu-live is-bad', dataset: { status: d.status } }, noticeMark(), h('div', {}, h('p', { class: 'tu-live-title', text: label }), h('p', { class: 'muted' }, what(d)), note ? h('p', { text: note }) : null));
@@ -361,13 +411,13 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
       mark(own ? 'other' : amount === null ? null : String(amount / 1e6));
       function take() {
         const micro = dollarsTyped(input.value);
-        why.textContent = amountRefusal(micro, limits()) ?? '';
+        why.textContent = (chosenOwn() && micro > limits().most ? `In $IDYL the most right now is ${dollars(limits().most)}.` : amountRefusal(micro, limits())) ?? '';
         if (why.textContent) { input.setAttribute('aria-invalid', 'true'); return input.focus(); }
         onPick(micro);
       }
       input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); once(take)(); } });
       input.addEventListener('input', () => { why.textContent = ''; input.removeAttribute('aria-invalid'); });
-      const less = lim.used ? dayUsed() : lim.most !== null && lim.most < cap ? `Your balance gets up to ${dollars(cap)} in any 24 hours, ${dollars(lim.most)} of it right now.` : null;
+      const less = lim.used ? dayUsed() : chosenOwn() ? `In $IDYL up to ${dollars(lim.cap)} in any 24 hours${lim.most < lim.cap ? `, ${dollars(lim.most)} of it right now` : ''}. For more, choose another coin.` : lim.most !== null && lim.most < cap ? `Your balance gets up to ${dollars(cap)} in any 24 hours, ${dollars(lim.most)} of it right now.` : null;
       return h('div', { class: 'tu-amounts' }, h('div', { class: 'tu-sums', role: 'group', 'aria-labelledby': labelled }, tiles), typing, less ? h('p', { class: 'muted tu-less', text: less }) : null);
     }
     /** Scrolls the account page itself and nothing around it: down to an element's end, or (start) to its beginning. */
@@ -479,7 +529,7 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
       return h('nav', { class: 'tu-chips', 'aria-label': 'Your choices' },
         h('button', { type: 'button', class: 'tu-back', 'aria-label': 'Back one step', onclick: once(() => travel(-1)) }, backMark()),
         before.includes('amount') ? chip('amount', dollars(amount), dollars(amount)) : null,
-        before.includes('coin') ? chip('coin', tickerOf(coin), coinMark(coin), tickerOf(coin)) : null,
+        before.includes('coin') ? chip('coin', symbolOf(coin), coinMark(coin), symbolOf(coin)) : null,
         before.includes('network') && offers(coin).length > 1 ? chip('network', nameOf(net).name, networkMark(net), nameOf(net).name) : null);
     }
     let kept = null; // the payment page left last: what was sent there still counts when it opens again
@@ -509,22 +559,55 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
     const row = ({ data, mark, name, sub, side, current, onclick }) => h('li', {}, h('button', { type: 'button', class: 'tu-choice', dataset: data, 'aria-current': current ? 'true' : null, onclick: once(onclick) },
       mark, h('span', { class: 'tu-choice-name' }, h('b', { text: name }), sub ? h('small', { text: sub }) : null),
       h('span', { class: 'tu-choice-side' }, side)));
+    const chooseCoin = (s) => { if (coin !== s) { coin = s; net = null; answered.delete('network'); } answered.add('coin'); forward(); };
+    const buyOwn = () => outside(TOKEN_PAGE, 'Buy $IDYL ↗', 'Buy $IDYL: opens the token page of idylnetwork.com');
+    /** IDYL's own token, first and marked, with what it adds on top. It can be chosen only for what its day still takes; anything else is said here, before an address. */
+    function ownRow() {
+      const li = h('li', { class: 'tu-own-coin' });
+      const draw = () => {
+        const { own, asset } = ownAsset;
+        const lim = ownLimits(own);
+        const full = own.gone ? '$IDYL cannot be used for top-ups right now.' : ownFull(own);
+        const large = !full && amount > lim.most;
+        const inside = [coinMark(asset), h('span', { class: 'tu-choice-name' }, h('b', { text: coinName(asset) }), h('small', { text: bonusWords(own) ?? 'on Solana' })),
+          h('span', { class: 'tu-choice-side' }, bonusWords(own) ? h('span', { class: 'tu-plus', text: `+${percent(own.promo?.bps ?? own.bonus_bps)}` }) : null)];
+        const upTo = `Up to ${dollars(lim.cap)} in any 24 hours${lim.most < lim.cap ? `, ${dollars(lim.most)} of it right now` : ''}`;
+        li.replaceChildren(
+          full || large ? h('div', { class: `tu-choice is-own${full ? ' is-full' : ''}` }, inside)
+            : h('button', { type: 'button', class: 'tu-choice is-own', dataset: { token: asset }, 'aria-current': coin === asset ? 'true' : null, onclick: once(() => chooseCoin(asset)) }, inside),
+          h('div', { class: 'tu-own-foot' }, h('p', { text: full ?? (large ? `${upTo}. You chose ${dollars(amount)}.` : `${upTo}.`) }),
+            large ? h('button', { type: 'button', class: 'btn-ghost btn-sm', id: 'tu-own-fit', text: `Top up ${dollars(lim.most)} in $IDYL`, onclick: once(() => { amount = ownLimits(ownAsset.own).most; chooseCoin(asset); }) }) : null, full ? null : buyOwn()));
+      };
+      draw();
+      const mine = turn;
+      /** Read again while the row is looked at: it may fill up, and open again. */
+      const follow = async (anew) => {
+        const was = JSON.stringify(ownAsset.own);
+        if (!document.hidden) await freshen(anew).catch(() => {});
+        if (mine !== turn || !alive()) return;
+        if (JSON.stringify(ownAsset.own) !== was) draw();
+        setTimeout(follow, PRICE_POLL_MS, false);
+      };
+      follow(true);
+      return li;
+    }
     function askCoin(title) {
       title.textContent = 'Which coin do you send?';
       return [title,
         h('ul', { class: 'tu-choices', 'aria-labelledby': title.id }, symbols.map((s) => {
+          if (s === ownAsset?.asset) return ownRow();
           const on = offers(s);
           return row({ data: { token: s }, mark: coinMark(s), name: coinName(s), sub: [tickerOf(s) === coinName(s) ? null : tickerOf(s), formerName(s) && `was ${formerName(s)}`].filter(Boolean).join(' · '), current: coin === s,
             side: on.length > 1 ? `${on.length} networks` : `on ${on[0].network.name}`,
-            onclick: () => { if (coin !== s) { coin = s; net = null; answered.delete('network'); } answered.add('coin'); forward(); } });
+            onclick: () => chooseCoin(s) });
         })),
         away.length ? h('p', { class: 'muted', text: `Not available right now: ${listed(away)}. Payments already sent there are not lost.` }) : null,
         h('details', { class: 'tu-all' }, h('summary', { text: 'All coins, networks and contracts' }),
-          table('Accepted coins', ['Coin', 'Network', 'Contract'], usable.flatMap((n) => n.assets.map((a) => [tickerOf(a.asset), n.name, a.contract ? h('code', { class: 'tu-code', text: a.contract }) : 'The network’s own coin']))),
+          table('Accepted coins', ['Coin', 'Network', 'Contract'], usable.flatMap((n) => n.assets.map((a) => [symbolOf(a.asset), n.name, a.contract ? h('code', { class: 'tu-code', text: a.contract }) : 'The network’s own coin']))),
           h('p', { class: 'muted', text: 'Only these exact coins count. One with the same name but another contract is not credited. Logos are trademarks of their owners.' }))].filter(Boolean);
     }
     function askNetwork(title) {
-      const t = tickerOf(coin);
+      const t = symbolOf(coin);
       title.textContent = `Which network do you send ${t} on?`;
       return [title, h('p', { class: 'muted tu-lead', text: 'Your wallet or exchange asks the same question when you send. Choose the same network there and here.' }),
         h('ul', { class: 'tu-choices', 'aria-labelledby': title.id }, offers(coin).map(({ network, asset }) => {
@@ -540,6 +623,7 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
       const mine = turn;
       const here = () => mine === turn && alive();
       const ticker = tickerOf(asset.asset);
+      const symbol = symbolOf(asset.asset);
       const alias = aliasOf(network, asset);
       const where = `${network.name}${alias ? ` (${alias})` : ''}`;
       let quote = null; // what to send, as it stands on screen: the amount, Copy and what is said of them come from it alone
@@ -556,15 +640,16 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
       const over = (micro, lim = limits()) => !lim.used && lim.most !== null && micro > lim.most;
       const usual = (micro) => (limits().used || over(micro) ? null : usualWait(tiers, sizeOf(micro, asset, limits().most)) ?? (network.expected_seconds === null ? null : wait(network.expected_seconds)));
       function drawFacts() {
-        if (live.paid && facts.childElementCount) return;
+        if (live.paid && facts.childElementCount && !asset.own) return; // what the next payment in our own token earns changes with this one
         const { micro } = quote;
         const time = usual(micro);
-        const adds = `${asset.stable ? '' : 'about '}${dollars(micro)}`;
+        const adds = `${asset.stable ? '' : 'about '}${dollars(micro)}${asset.own && bonusOn(asset.own, micro) ? ' and its bonus' : ''}`;
         soon.textContent = `${paused ? `Adds ${adds} to your balance when crediting resumes.` : over(micro) ? `Adds ${adds} to your balance, in parts.` : time ? `Adds ${adds} to your balance, usually ${time} after you send.`
-          : limits().used && today?.free_at > Date.now() ? `Adds ${adds} to your balance from about ${clock(today.free_at)}.` : `Adds ${adds} to your balance once the network has confirmed it.`}${network.state === 'delayed' ? ` ${network.name} is slow right now, so it may take longer. Nothing is lost.` : ''}`;
+          : limits().used && !asset.own && today?.free_at > Date.now() ? `Adds ${adds} to your balance from about ${clock(today.free_at)}.` : `Adds ${adds} to your balance once the network has confirmed it.`}${network.state === 'delayed' ? ` ${network.name} is slow right now, so it may take longer. Nothing is lost.` : ''}`;
         facts.replaceChildren(cells([
-          ['What counts', 'The value when it is confirmed', asset.stable ? 'One dollar a coin, or its market value if that is lower.' : `The price of ${ticker} moves until then.`],
-          ['Sent another amount?', 'Nearly any amount is credited', cap ? `Up to ${dollars(cap)} in any 24 hours, the rest later by itself.` : null],
+          ['What counts', 'The value when it is confirmed', asset.stable ? 'One dollar a coin, or its market value if that is lower.' : `The price of ${symbol} moves until then.`],
+          ['Sent another amount?', 'Nearly any amount is credited', limits().cap ? `Up to ${dollars(limits().cap)} in any 24 hours, the rest later by itself.` : null],
+          asset.own && bonusWords(asset.own) ? ['Bonus', bonusWords(asset.own), 'It comes with each payment. If a payment is taken back, so is its bonus.'] : null,
           ['This address', 'Yours alone, and it stays the same', 'Use it as often as you like.'],
         ]));
       }
@@ -572,9 +657,18 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
       // the amount: what to type into the wallet or exchange, to copy, and to change without touching the address
       const value = h('p', { class: 'mono tu-value', id: 'tu-sum', 'aria-labelledby': 'tu-sum-label' });
       const under = h('p', { class: 'muted tu-under' });
+      const extra = asset.own ? h('p', { class: 'tu-extra', id: 'tu-bonus' }) : null;
+      const buy = asset.own ? h('p', { class: 'muted tu-buy' }, 'No $IDYL yet? ', buyOwn()) : null;
+      /** What an amount of our own token brings in all, only while nothing was sent: another payment may take the promo's part first. */
+      function drawOwn() {
+        if (!asset.own) return;
+        const more = live.paid || asset.own.gone ? 0 : bonusOn(asset.own, quote.micro);
+        extra.textContent = more ? `You get about ${dollars(quote.micro + more)} in credit: ${dollars(quote.micro)} + ${dollars(more)} bonus${asset.own.promo ? ', if no other $IDYL payment of yours counts first' : ''}.` : '';
+        buy.hidden = Boolean(asset.own.gone || ownFull(asset.own));
+      }
       const fits = h('div', { class: 'tu-fits', role: 'status' });
       const copySum = h('button', { type: 'button', class: 'btn-ghost btn-sm tu-copy', id: 'tu-copy-sum', 'aria-label': 'Copy amount' }, copyMark(), 'Copy');
-      const sumBox = h('div', { class: 'tu-sum' }, h('p', { class: 'tu-label', id: 'tu-sum-label', text: 'Amount' }), h('div', { class: 'tu-sumrow' }, value, copySum), under, fits);
+      const sumBox = h('div', { class: 'tu-sum' }, h('p', { class: 'tu-label', id: 'tu-sum-label', text: 'Amount' }), h('div', { class: 'tu-sumrow' }, value, copySum), extra, under, buy, fits);
       let undoSum;
       copySum.addEventListener('click', async () => {
         clearTimeout(undoSum);
@@ -613,18 +707,19 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
           quotedAt = Date.now();
         }
         const known = quote.atomic !== null;
-        value.replaceChildren(...(known ? [h('b', { text: number() }), ` ${ticker}`] : [h('b', { text: `${dollars(quote.micro)} worth of ${ticker}` })]));
+        value.replaceChildren(...(known ? [h('b', { text: number() }), ` ${ticker}`] : [h('b', { text: `${dollars(quote.micro)} worth of ${symbol}` })]));
         copySum.hidden = !known; // "50" pasted where ETH is asked for would be 50 ETH
         const fee = 'If your exchange takes its fee out of this, less arrives.';
-        under.textContent = asset.stable ? fee : known ? `About ${dollars(quote.micro)} at the price of ${clock(quote.at)}. ${fee}` : `Your wallet or exchange shows how much ${ticker} that is.`;
+        under.textContent = asset.stable ? fee : known ? `About ${dollars(quote.micro)} at the price of ${clock(quote.at)}. ${fee}` : `Your wallet or exchange shows how much ${symbol} that is.`;
         drawFits();
         drawFacts();
       }
       /** Only when not all of the amount can be added now; nothing about a payment that is on its way already. */
       function drawFits() {
         const lim = limits();
+        drawOwn();
         redraw(fits, live.paid ? '' : JSON.stringify([lim, today, quote.micro]), () => (live.paid ? [] : lim.used ? [h('p', { text: dayUsed() })] : !over(quote.micro, lim) ? [] : [
-          h('p', { text: `Only ${dollars(lim.most)} of it can be added now: your balance gets up to ${dollars(cap)} in any 24 hours. The rest follows by itself.` }),
+          h('p', { text: `Only ${dollars(lim.most)} of it can be added now: your balance gets up to ${dollars(lim.cap)}${asset.own ? ' in $IDYL' : ''} in any 24 hours. The rest follows by itself.` }),
           h('button', { type: 'button', class: 'btn-ghost btn-sm', id: 'tu-fit', text: `Send ${dollars(lim.most)} instead`, onclick: () => { setAmount(limits().most); title.focus({ preventScroll: true }); } })]));
       }
       /** A coin's price, read again while its address is open. The amount never changes under a finger or right after it was copied. */
@@ -633,26 +728,41 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
         clearTimeout(priceTimer);
         if (!here()) return document.removeEventListener('visibilitychange', readPrice);
         if (document.hidden) return; // read when the page is looked at again
-        const r = await api.getNetworks?.();
+        await freshen();
         if (!here()) return;
-        for (const n of r?.data?.networks ?? []) for (const a of n.assets) {
-          const old = nameOf(n.network)?.assets.find((x) => x.asset === a.asset && x.contract === a.contract);
-          if (old) old.price = a.price;
-        }
         clearTimeout(priceTimer);
         priceTimer = setTimeout(readPrice, PRICE_POLL_MS);
+        const was = shut;
+        if (closed()) return;
         drawSum();
+        if (!was) return;
+        say('You can send $IDYL again.');
+        agreed();
       }
-      title.append('Send ', ticker, ' on ', network.name, ...(alias ? [' ', h('span', { class: 'muted', text: alias })] : []));
+      let shut = false; // the notice of closed() stands there
+      /** IDYL's own token has no room now, or was switched off: said in place of the address, unless a payment is on its way already; it goes when there is room again. → is it so */
+      function closed() {
+        const why = !asset.own || (live.paid && !shut) ? null : asset.own.gone ? '$IDYL cannot be used for top-ups right now.' : ownFull(asset.own);
+        const stood = shut;
+        shut = why !== null;
+        if (!why) return false;
+        if (stood && place.querySelector('#tu-own-closed p')?.dataset.why === why) return true;
+        live.none = true;
+        drawLive(list.now());
+        place.replaceChildren(h('div', { class: 'ac-problem', id: 'tu-own-closed', role: 'alert' }, h('p', { dataset: { why }, text: `${why} Do not send any now. What was sent already is not lost: it is added when there is room again.` }),
+          h('button', { type: 'button', class: 'btn-ghost btn-sm', text: 'Choose another coin', onclick: once(() => change('coin')) })));
+        return true;
+      }
+      title.append('Send ', symbol, ' on ', network.name, ...(alias ? [' ', h('span', { class: 'muted', text: alias })] : []));
       drawSum();
       if (!asset.stable) { document.addEventListener('visibilitychange', readPrice); readPrice(); }
       const former = formerName(asset.asset);
       body.replaceChildren(
         h('header', { class: 'tu-head' }, pairMark(asset.asset, network.network), h('div', {}, title,
-          h('p', { class: 'tu-warning', role: 'note' }, h('strong', { text: `Send only ${ticker}, only on ${network.name}.` }), ` Choose ${where} in your wallet or exchange too. Sent any other way, the money can be lost.${former ? ` ${coinName(asset.asset)} is the coin formerly called ${former}; some wallets still show the old name.` : ''}${network.family === 'ton' ? ' No memo or comment is needed.' : ''}`))),
+          h('p', { class: 'tu-warning', role: 'note' }, h('strong', { text: `Send only ${symbol}, only on ${network.name}.` }), ` Choose ${where} in your wallet or exchange too. Sent any other way, the money can be lost.${former ? ` ${coinName(asset.asset)} is the coin formerly called ${former}; some wallets still show the old name.` : ''}${network.family === 'ton' ? ' No memo or comment is needed.' : ''}`))),
         liveBox, place,
         h('details', { class: 'tu-all' }, h('summary', { text: 'Good to know' }), facts,
-          asset.contract ? h('p', { class: 'muted' }, `Token contract of ${ticker}, only to check that yours is the right one. Never send to the contract itself.`, h('code', { class: 'tu-code', text: asset.contract })) : null));
+          asset.contract ? h('p', { class: 'muted' }, `Token contract of ${symbol}, only to check that yours is the right one. Never send to the contract itself.`, h('code', { class: 'tu-code', text: asset.contract })) : null));
 
       agreed();
 
@@ -682,6 +792,11 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
       function start() {
         const code = vendored().catch(() => null);
         const load = async () => {
+          if (asset.own) {
+            await freshen(true);
+            if (!here() || closed()) return;
+            drawSum();
+          }
           const label = () => h('p', { class: 'tu-label', id: 'tu-address-label', text: `Your ${network.name} address` });
           const slow = h('p', { class: 'tu-value', role: 'status', text: 'Getting your address…' });
           place.replaceChildren(h('div', { class: 'tu-address is-loading', 'aria-busy': 'true' }, qrPlace(), h('div', { class: 'tu-own' }, sumBox, label(), slow, h('span', { class: 'tu-ghost' }))));
@@ -708,7 +823,7 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
           const learn = (d) => {
             tiers = d.credit_tiers.length ? d.credit_tiers : network.credit_tiers;
             times.set(network.network, tiers);
-            today = d.day ?? null;
+            today = d.day ? { ...d.day, free_at: sane(d.day.free_at) } : null;
             drawSum();
           };
           learn(r.data);
@@ -719,6 +834,7 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
             const is = open(rows);
             if (is === was) return;
             was = is;
+            if (asset.own && await freshen(true) && here()) drawSum(); // what is on its way has used its part of the promo and of the day
             const again = await api.getTopupAddress(network.network);
             if (here() && again.data?.credit_tiers.length && again.data.address === address) learn(again.data);
           };
@@ -731,7 +847,7 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
             try {
               await copyAddress(address, network.network);
               copy.replaceChildren(checkMark(), 'Copied');
-              say(`Address copied. Send only ${ticker}, only on ${network.name}.`);
+              say(`Address copied. Send only ${symbol}, only on ${network.name}.`);
             } catch {
               globalThis.getSelection()?.selectAllChildren(text);
               copy.textContent = 'Selected: copy it now';

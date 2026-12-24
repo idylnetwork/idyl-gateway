@@ -232,6 +232,13 @@ const API_KEY_FIELDS = { id: T.hex(16), label: T.str(256), created_at: T.int(0),
 // for the last `days` UTC days, today included (since: where they begin). null: not known exactly, so nothing to show.
 const AccountUsage = T.obj({ charged: T.int(0), requests: T.nullable(T.int(0)), recent: T.nullable(T.obj({ days: T.int(1), since: T.int(0), requests: T.int(0), charged: T.int(0) })) });
 
+const OwnToken = T.obj({
+  logo: matching(/^[A-Za-z0-9+/]{4,32768}={0,2}$/, 'a picture in base64'), bonus_bps: T.int(0, 10_000),
+  promo: T.nullable(T.obj({ bps: T.int(1, 10_000), per_account_usd_micro: T.int(1), left_usd_micro: T.int(1) })),
+  day: T.obj({ account_day_usd_micro: T.int(1), left_usd_micro: T.int(0), used: T.nullable(T.oneOf('account', 'any', 'all')), free_at: T.nullable(T.int(0)) }),
+  price: T.opt(T.obj({ usd_e8: T.int(1), at: T.int(0) })),
+});
+
 /** Result shapes ('result' frame d). */
 export const RESULTS = Object.freeze({
   catalog: T.obj({ offerings: T.arr(Offering, 1024) }),
@@ -273,7 +280,7 @@ export const RESULTS = Object.freeze({
   'keys.create': T.obj({ id: T.hex(16), key: T.nonEmpty(256), label: T.str(256), created_at: T.int(0), limit: T.nullable(T.int(1)) }),
   'keys.update': T.obj(API_KEY_FIELDS),
   'keys.revoke': T.obj({ id: T.hex(16), revoked: T.lit(true) }),
-  'credits.list': T.obj({ credits: T.arr(T.obj({ amount: T.int(1), at: T.int(0), taken_back: T.opt(T.int(1)) }), LIMITS.ACCOUNT_LIST_MAX), more: T.bool() }),
+  'credits.list': T.obj({ credits: T.arr(T.obj({ amount: T.int(1), at: T.int(0), taken_back: T.opt(T.int(1)), bonus: T.opt(T.lit(true)) }), LIMITS.ACCOUNT_LIST_MAX), more: T.bool() }),
   'sessions.list': T.obj({ sessions: T.arr(T.obj({ signed_in_at: T.int(0), expires_at: T.int(0), current: T.bool() }), LIMITS.ACCOUNT_LIST_MAX), more: T.bool() }),
   'session.end': T.obj({ ended: T.bool() }),
   'sessions.end_all': T.obj({ ended: T.int(0) }),
@@ -294,13 +301,17 @@ export const RESULTS = Object.freeze({
   // before_final_usd_micro (v0.17): so much of one account may be credited before it is final, all networks together; null: no such sum.
   // price (v0.17): about what one whole coin is worth, micro-USD, and when; absent for a stablecoin and when it is not known or old. Only to show how much of a coin
   // an amount of dollars is: a payment is credited at the rate of the moment it is confirmed.
+  // own (v0.20): only on IDYL's own token, which stands first in its network while it is offered. logo: a small PNG, base64. bonus_bps: credited on top of a
+  // payment in it (hundredths of a percent). promo: as long as it runs for this account, the rate on the next left_usd_micro it pays, in place of bonus_bps; else
+  // null. day: this account's own 24 hours in this coin, with all that is on its way counted: left_usd_micro is the least of its own part, of all accounts' together
+  // and of its day in any coin; used: whose part leaves less than the stated minimum ('any': the account's day in any coin), free_at: when that much is free again (null: not known). price: as `price`, finer.
   // account_day_usd_micro (v0.17): what one account is credited in 24 h at most, the rest following by itself; null: no such limit.
   'topup.networks': T.obj({
     enabled: T.bool(), up: T.bool(), paused: T.bool(), at_once_usd_micro: T.nullable(T.int(1)), min_usd_micro: T.nullable(T.int(1)), dust_usd_micro: T.nullable(T.int(1)), before_final_usd_micro: T.opt(T.nullable(T.int(1))), account_day_usd_micro: T.opt(T.nullable(T.int(1))),
     networks: T.arr(T.obj({
       network: TopupId, name: T.nonEmpty(64), family: TopupId, chain_id: T.nullable(T.int(1)), state: T.oneOf(...TOPUP_NETWORK_STATES),
       expected_seconds: T.nullable(T.int(0)), credit_tiers: Tiers,
-      assets: T.arr(T.obj({ asset: TopupAsset, contract: T.nullable(TopupAddress), decimals: T.int(0, 30), minimum_atomic: Atomic, stable: T.bool(), program: T.opt(T.oneOf('token-2022')), price: T.opt(T.obj({ usd_micro: T.int(1), at: T.int(0) })) }), TOPUP.ASSETS_MAX),
+      assets: T.arr(T.obj({ asset: TopupAsset, contract: T.nullable(TopupAddress), decimals: T.int(0, 30), minimum_atomic: Atomic, stable: T.bool(), program: T.opt(T.oneOf('token-2022')), price: T.opt(T.obj({ usd_micro: T.int(1), at: T.int(0) })), own: T.opt(OwnToken) }), TOPUP.ASSETS_MAX),
     }), TOPUP.NETWORKS_MAX),
   }),
   // credit_tiers: this account's own, payments of it that are still open already counted; empty: not known now.
@@ -311,12 +322,13 @@ export const RESULTS = Object.freeze({
   // may have a part of it already. expected_at: about when the rest is credited, or, for one
   // that is `processing` for `verification`, when a second source is asked next (the whole amount follows by itself), or, for one on its way that the account's
   // day keeps back longer than the network does, about when all of it is credited; expected_seconds: the usual wait on the network for one that is on its way.
+  // bonus_usd_micro (v0.20): what came on top of credited_usd_micro for a payment in IDYL's own token, null for none.
   // final (v0.17): it can never be taken back. A credited payment is money at once, final or not. waits_final: why it waits until then.
   'topup.deposits': T.obj({
     deposits: T.arr(T.obj({
       id: T.nonEmpty(128), network: TopupId, asset: T.nullable(TopupAsset), amount: T.nullable(Decimal), txid: T.nullable(TopupAddress),
       status: T.oneOf(...TOPUP_STATUSES), confirmations: T.nullable(T.int(0)), confirmations_required: T.nullable(T.int(0)),
-      seen_at: T.nullable(T.int(0)), credited_usd_micro: T.nullable(T.int(1)), credited_at: T.nullable(T.int(0)),
+      seen_at: T.nullable(T.int(0)), credited_usd_micro: T.nullable(T.int(1)), credited_at: T.nullable(T.int(0)), bonus_usd_micro: T.opt(T.nullable(T.int(1))),
       reason: T.nullable(T.oneOf(...TOPUP_REASONS)), expected_seconds: T.nullable(T.int(0)), expected_at: T.nullable(T.int(0)), total_usd_micro: T.nullable(T.int(1)),
       final: T.opt(T.bool()), waits_final: T.opt(T.nullable(T.oneOf(...TOPUP_WAITS))),
     }), TOPUP.DEPOSITS_MAX),
@@ -348,12 +360,12 @@ export const SESSION_OPS = Object.freeze(['account', 'keys.list', 'keys.create',
 export const RESULT_FIELDS_SINCE = Object.freeze({
   account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }],
   'login.methods': [{ path: ['terms_version'], since: 15 }],
-  'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }],
+  'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }, { path: ['credits', '*', 'bonus'], since: 20 }],
   catalog: [{ path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
   'usage.list': [{ path: ['entries', '*', 'tokens_cached'], since: 13 }, { path: ['entries', '*', 'api_key_id'], since: 14 }],
-  'topup.networks': [{ path: ['before_final_usd_micro'], since: 17 }, { path: ['account_day_usd_micro'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'price'], since: 17 }],
+  'topup.networks': [{ path: ['before_final_usd_micro'], since: 17 }, { path: ['account_day_usd_micro'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'price'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'own'], since: 20 }],
   'topup.address': [{ path: ['day'], since: 17 }],
-  'topup.deposits': [{ path: ['deposits', '*', 'final'], since: 17 }, { path: ['deposits', '*', 'waits_final'], since: 17 }],
+  'topup.deposits': [{ path: ['deposits', '*', 'final'], since: 17 }, { path: ['deposits', '*', 'waits_final'], since: 17 }, { path: ['deposits', '*', 'bonus_usd_micro'], since: 20 }],
   limits: [{ path: ['active_api_keys'], since: 14 }, { path: ['api_keys_requests_per_minute'], since: 14 }, { path: ['api_keys_concurrent_requests'], since: 14 }, { path: ['api_url'], since: 14 }],
 });
 /** Ops added after v0.3 (a gateway refuses them from an older client with unknown_op). */
@@ -374,6 +386,8 @@ const fieldsAbove = (op, proto) => (Object.hasOwn(RESULT_FIELDS_SINCE, String(re
 /** A copy of result d holding only what a client of protocol minor version `proto` knows (the gateway's side). */
 export function resultFor(op, d, proto) {
   const out = structuredClone(d);
+  // A client that cannot say that IDYL's own token has no room left today is not offered it then: it would show an address for it.
+  if (op === 'topup.networks' && proto < 20) for (const n of out?.networks ?? []) n.assets = n.assets.filter((a) => !['account', 'all'].includes(a.own?.day.used));
   for (const f of fieldsAbove(op, proto)) walk(out, f.path, (o, k) => { if (!Array.isArray(o)) delete o[k]; });
   return out;
 }

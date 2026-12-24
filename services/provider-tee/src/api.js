@@ -849,7 +849,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
               yield ev;
               continue;
             }
-            balances.answered(pay); // it took the request
+            // only an answer says that it took the request: a request cut before one can end with a `final` of the module's own
+            if (ev?.type === 'delta' || (ev?.type === 'final' && !signal?.aborted)) balances.answered(pay);
             if (ev?.type === 'final') {
               final = ev;
               continue;

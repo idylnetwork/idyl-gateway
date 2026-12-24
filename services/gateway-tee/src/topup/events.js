@@ -87,6 +87,9 @@ export function aboutOf(ev) {
   };
 }
 
+/** The highest price of a coin that is believed, 1e-8 USD: of IDYL's own token the operator's, never above the signed one. */
+export const mostRate = (asset) => BigInt(asset.max_rate_e8 ?? asset.max_rate_usd * 100_000_000);
+
 /** The tokens of the measured config, and what does not agree in a value by them. */
 export function valueRules(config) {
   // an asset marked `disabled` is a name kept for later: no contract, nothing accepted, nothing shown
@@ -95,9 +98,17 @@ export function valueRules(config) {
     const a = assetsOf.get(c.network)?.get(contractKey(c.contract));
     return a && a.decimals === c.decimals ? a : null;
   };
+  let own = null; // the contract of IDYL's own token, once the operator has named it (own-token.js)
   return {
     assetsOf,
     assetOf,
+    /** IDYL's own token as one more of `network`'s: `asset` in the config's form, or null. */
+    setOwn(network, asset) {
+      if (!asset) return;
+      own = [network, contractKey(asset.contract)];
+      assetsOf.get(network).set(own[1], asset);
+    },
+    isOwn: (c) => own !== null && c.network === own[0] && c.contract !== null && contractKey(c.contract) === own[1],
     /** Null: `amount` micro-USD is what `atomic` units are worth at a believable price. `terms`: how many rounded values it is the sum of. */
     problem({ amount, atomic, rate, ...c }, terms = 1) {
       const asset = assetOf(c);
@@ -108,7 +119,7 @@ export function valueRules(config) {
       if (diff > slack || diff < -slack) return 'usd_mismatch';
       const r = BigInt(rate);
       // a stablecoin below 1 USD is fine: the service values it off its peg at the market, and that creates no money
-      const most = asset.stable ? 100_000_000n + BigInt(config.stable_deviation_permille) * 100_000n : BigInt(asset.max_rate_usd) * 100_000_000n;
+      const most = asset.stable ? 100_000_000n + BigInt(config.stable_deviation_permille) * 100_000n : mostRate(asset);
       return r < 1n || r > most ? 'price_out_of_range' : null;
     },
   };

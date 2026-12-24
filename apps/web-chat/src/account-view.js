@@ -25,7 +25,7 @@ const OPEN_EVERY = 60_000;
 const none = () => h('div', { hidden: true });
 const METHOD = { wallet: 'Solana wallet', email: 'Email', google: 'Google', passkey: 'Passkey' };
 const OUTCOME = { settled: 'Answered', unverified: 'Answered, unverified', refused: 'Refused', restart: 'Interrupted' };
-const when = (ms) => new Date(ms).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+const when = (ms) => (Number.isNaN(new Date(ms).getTime()) ? '' : new Date(ms).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }));
 const num = (n) => n.toLocaleString('en-US');
 const duration = (ms) => (ms % 60_000 === 0 && ms > 60_000 ? `${ms / 60_000} minutes` : `${ms / 1000} seconds`);
 
@@ -302,7 +302,7 @@ export function createAccountView({ api, actions, gatewayState }) {
         : note(T.TOPUP_AWAY));
   const addedCard = (credits, more, folded) => (folded
     ? (...body) => h('details', { class: 'ac-card tu-folded' }, h('summary', { text: 'Everything added to your balance' }), note('The payments above and any credit from IDYL, in dollars.'), ...body)
-    : (...body) => card('Balance added', ...body))(credits.length ? table('Balance added', ['When', 'Amount'], credits.map((c) => [when(c.at), fmtMicro(c.amount_micro) + (!c.taken_back_micro ? '' : c.taken_back_micro >= c.amount_micro ? ' (taken back)' : ` (${fmtMicro(c.taken_back_micro)} taken back)`)])) : note('Nothing added yet.'),
+    : (...body) => card('Balance added', ...body))(credits.length ? table('Balance added', ['When', 'Amount'], credits.map((c) => [when(c.at), fmtMicro(c.amount_micro) + (c.bonus ? ' bonus' : '') + (!c.taken_back_micro ? '' : c.taken_back_micro >= c.amount_micro ? ' (taken back)' : ` (${fmtMicro(c.taken_back_micro)} taken back)`)])) : note('Nothing added yet.'),
     more ? note('Only the newest are shown.') : null);
 
   /** The exact totals the gateway gave with the account, in a sentence; nothing from one that does not say. */

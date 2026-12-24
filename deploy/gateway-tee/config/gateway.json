@@ -587,6 +587,19 @@
       "account_usd_micro": 500000000,
       "network_usd_micro": 20000000000
     },
+    "own_token": {
+      "asset": "IDYL",
+      "network": "solana",
+      "max_rate_usd": 100,
+      "most": {
+        "account_day_usd_micro": 1000000000,
+        "total_day_usd_micro": 20000000000,
+        "bonus_bps": 2500,
+        "promo_bps": 2500,
+        "promo_account_usd_micro": 120000000,
+        "promo_total_usd_micro": "none"
+      }
+    },
     "networks": [
       {
         "network": "ethereum",
@@ -791,7 +804,7 @@
       }
     ]
   },
-  "terms_version": "2026-12-24",
+  "terms_version": "2026-12-25",
   "plain_api": {
     "name": "api.idylnetwork.com",
     "tls_groups": [

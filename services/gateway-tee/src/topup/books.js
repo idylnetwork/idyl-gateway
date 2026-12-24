@@ -8,9 +8,11 @@
 // The value a transfer was first credited by stands (it is in the ledger's own entries). A service restored from a copy sends the event again
 // with another price, and with its final amount at once instead of the corrections (contract 7.1): both are counted at
 // the first rate, and never come to more than the first value.
-import { ACCOUNT, AGAIN, DIFFERS, EVENT_ID, GONE, aboutOf, contentOf, creditOf, fixOf, str, transferOf, worth } from './events.js';
+import { ACCOUNT, AGAIN, DEPOSIT_ID, DIFFERS, DIGITS, EVENT_ID, GONE, aboutOf, contentOf, creditOf, fixOf, plain, str, transferOf, worth } from './events.js';
 
 const DAY = 24 * 3_600_000;
+const COMING_MAX = 10_000;
+const ENDS = new Set(['deposit.credited', 'deposit.failed', 'deposit.ignored', 'deposit.reversed']); // no longer on its way
 const FIXES_MAX = 200; // corrections of one transfer; more is not an honest service
 
 /**
@@ -29,6 +31,7 @@ export function createBooks({ rules, limits, strict = false, openMax, dismissed,
     said: new Map(), // account → the sum of its credits and corrections as the service sent them, whatever became of them here
     notes: new Map(), // event id → what is no transfer: unreadable, by hand, frozen, of another account
     skipped: false, // there was no room for one: read again when there is
+    coming: new Map(), // deposit id → a payment in IDYL's own token that is on its way: { account, network, contract, decimals, atomic, identity, at }. For the pages only, no money follows it
     dropped: new Set(), // accounts of which a payment was gone from its network once, also if it came back
   };
   let tidied = false;
@@ -176,12 +179,23 @@ export function createBooks({ rules, limits, strict = false, openMax, dismissed,
     b.said.set(account, (b.said.get(account) ?? 0n) + BigInt(usd));
   }
 
+  /** A deposit the service has seen and not credited yet, from its stream or its list. */
+  b.arriving = (d, at = now()) => {
+    if (!plain(d) || !str(d.id, DEPOSIT_ID) || !transferOf(d) || !str(d.customer_external_id, ACCOUNT) || !str(d.token_contract, /^[A-Za-z0-9:_-]{1,128}$/) || !str(d.amount_atomic, DIGITS)) return;
+    const c = { account: d.customer_external_id, network: d.network, contract: d.token_contract, decimals: d.decimals, atomic: BigInt(d.amount_atomic), identity: transferOf(d), at: b.coming.get(d.id)?.at ?? at };
+    if (!rules.isOwn(c) || !rules.assetOf(c) || b.tx.has(c.identity)) return;
+    b.coming.set(d.id, c);
+    if (b.coming.size > COMING_MAX) b.coming.delete(b.coming.keys().next().value);
+  };
+
   /** One event. `fresh`: it is read for the first time as far as this process knows. `alert(name)`. */
   b.apply = (ev, applied, fresh, alert) => {
     const say = (what, onlyFresh = false) => { if (!onlyFresh || fresh || now() - when(ev) < DAY) alert(what); };
     const known = str(ev.id, EVENT_ID) && !(ev.id in Object.prototype);
     const id = known ? ev.id : `seq-${ev.seq}`;
     sum(ev, id);
+    if (['deposit.detected', 'deposit.confirmed', 'deposit.review'].includes(ev.type)) b.arriving(ev.data?.deposit, when(ev));
+    else if (ENDS.has(ev.type) && typeof ev.data?.deposit?.id === 'string') b.coming.delete(ev.data.deposit.id);
     if (!known) note(ev, id, 'malformed', null, contentOf(ev), applied, say);
     else if (ev.type === 'deposit.credited') credit(ev, id, applied, say);
     else if (ev.type === 'deposit.corrected') corrected(ev, id, applied, say);

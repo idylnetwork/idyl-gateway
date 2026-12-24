@@ -26,6 +26,7 @@
 export const RETRY_MS = 60_000;
 export const RETRY_MAX_MS = 5 * 60_000;
 const RETRY_STEP_MS = 15_000;
+export const TRY_MAX_MS = 10 * 60_000; // a try that says nothing for this long is over; the gateway cuts one long before
 const RELAPSE_MS = 15 * 60_000; // empty again this soon after it came back: the wait goes on doubled
 export const LOW_WINDOW_MS = 5 * 60_000;
 const NOT_OURS = new Set(['provider_error']);
@@ -64,6 +65,8 @@ export function createBalances({ now = Date.now, onAlert = () => {}, keysOf = ()
   const low = new Map(); // provider → Map(source → { at, need })
   const nameOf = (provider, key) => (key ? `${provider} ${key}` : provider);
   const allKeys = (provider) => [probeKeyOf(provider), ...keysOf(provider)].filter(Boolean);
+  /** Is a try of it under way? One whose module never ends does not hold up the next one for ever. */
+  const trying = (s) => s.trying !== null && now() - s.trying.at < TRY_MAX_MS;
   const kept = () => onChange([...out.values()].map(({ provider, key, since, need }) => ({ provider, key, since, ...(need ? { need } : {}) })));
   const add = (provider, key, more) => out.set(nameOf(provider, key), { provider, key: key ?? null, since: now(), until: now(), wait: RETRY_MS, trying: null, refused: new Set(), tried: new Set(), need: null, least: 1, quiet: false, ...more });
   for (const { provider, key, since, need } of restored) add(provider, key, { since, need: need ?? null });
@@ -93,8 +96,8 @@ export function createBalances({ now = Date.now, onAlert = () => {}, keysOf = ()
         const keys = allKeys(provider);
         for (const s of [...out.values()]) if (s.provider === provider && s.key && !keys.includes(s.key)) (out.delete(nameOf(provider, s.key)), kept()); // no account is on that key any more
         const mine = [...out.values()].filter((s) => s.provider === provider);
-        const s = mine.find((x) => !x.key) ?? mine.filter((x) => t >= x.until && !x.trying).sort((a, b) => a.until - b.until)[0];
-        if (!s || s.trying || t < s.until || keys.length === 0 || !ready(provider)) continue;
+        const s = mine.find((x) => !x.key) ?? mine.filter((x) => t >= x.until && !trying(x)).sort((a, b) => a.until - b.until)[0];
+        if (!s || trying(s) || t < s.until || keys.length === 0 || !ready(provider)) continue;
         const key = s.key ?? keys.find((k) => !s.tried.has(k)) ?? [...s.tried].find((k) => keys.includes(k));
         s.tried.delete(key);
         s.tried.add(key);
@@ -107,7 +110,7 @@ export function createBalances({ now = Date.now, onAlert = () => {}, keysOf = ()
     claim(provider, key, { probe = false } = {}) {
       const both = [out.get(provider), out.get(nameOf(provider, key))].filter(Boolean);
       const s = both[0];
-      if (s && (!probe || s.trying)) return { ok: false };
+      if (s && (!probe || trying(s))) return { ok: false };
       const c = { ok: true, s, both, probe, provider, key, at: now() };
       if (s) s.trying = c;
       return c;

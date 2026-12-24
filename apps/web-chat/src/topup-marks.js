@@ -6,6 +6,7 @@ const SVG = 'http://www.w3.org/2000/svg';
 
 /** [id, name, ticker, former name if people still meet it] */
 const COINS = [
+  ['IDYL', '$IDYL', 'IDYL'],
   ['USDT', 'Tether', 'USDT'],
   ['USDC', 'USD Coin', 'USDC'],
   ['BTC', 'Bitcoin', 'BTC'],
@@ -21,6 +22,8 @@ export const coinRank = (id) => { const at = COINS.findIndex((c) => c[0] === id)
 export const coinName = (id) => coinOf(id)?.[1] ?? id;
 /** What a person reads for a coin's symbol. */
 export const tickerOf = (id) => coinOf(id)?.[2] ?? id;
+/** The same where no number stands before it: our own token is “$IDYL” there, since “IDYL” alone is also the company; “2500 IDYL” keeps the dollar sign away from a number of tokens. */
+export const symbolOf = (id) => (id === 'IDYL' ? coinName(id) : tickerOf(id));
 
 export const formerName = (id) => coinOf(id)?.[3] ?? null;
 
@@ -110,7 +113,14 @@ function logo(key, cls) {
   for (const [fill, d] of parts) svg.append(node('path', { d, fill: fill === 'SOL' ? `url(#${id})` : fill, ...(key === 'USDT' ? { 'fill-rule': 'evenodd' } : {}) }));
   return svg;
 }
-export const coinMark = (id, cls = 'tu-mark') => logo(id, cls);
+let ownLogo = null; // of IDYL's own token: the one logo that is not in this file, as the gateway gave it (a small PNG it checked byte by byte)
+export const setOwnLogo = (base64) => { ownLogo = `data:image/png;base64,${base64}`; };
+export function coinMark(id, cls = 'tu-mark') {
+  if (id !== 'IDYL' || !ownLogo) return logo(id, cls);
+  const img = document.createElement('img');
+  Object.assign(img, { src: ownLogo, alt: '', className: cls, decoding: 'async', draggable: false });
+  return img;
+}
 export const networkMark = (id, cls = 'tu-mark') => logo(OF_NETWORK[id] ?? id, id === 'base' ? `${cls} is-square` : cls); // Base's logo is a square and stays one
 /** A coin with its network in the corner; alone where the network's own logo is the same. */
 export function pairMark(coin, network) {

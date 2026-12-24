@@ -22,6 +22,9 @@
 //       "assets": [{ "asset": "USDC", "contract": "0x…", "decimals": 6, "stable": true },
 //                  { "asset": "ETH", "contract": null, "decimals": 18, "stable": false, "max_rate_usd": 20000 }] }]
 //   }
+//     "own_token": { "asset": "IDYL", "network": "solana", "max_rate_usd": n, "most": { "account_day_usd_micro": n, "total_day_usd_micro": n, "bonus_bps": n, "promo_bps": n,
+//       "promo_account_usd_micro": n, "promo_total_usd_micro": n | "none" } }   (optional: the empty place for IDYL's own token. Which token it is, its sums in 24 h (one account,
+//       all accounts) and its bonus are the operator's to say later, up to `most`: own-token.js)
 // More tokens, SPL ones too, are more lines here. A Solana token of the newer token program says "program": "token-2022".
 // { "asset": "<symbol>", "disabled": true } keeps a name for later: nothing else is said of it, nothing is accepted.
 // The API key's secret is the CVM secret IDYL_TOPUP_KEY (env.js). max_rate_usd: a price above it is not believed.
@@ -41,6 +44,8 @@ export const ADDRESS_RE = Object.freeze({
 /** A contract as it is compared: hex forms have no case, base58 ones do. */
 export const contractKey = (c) => (c === null ? '' : /^(?:0x|0:|-1:)/.test(c) ? c.toLowerCase() : c);
 
+/** A bonus of IDYL's own token is never more than this, whatever is signed: 25 %. */
+const OWN_BPS_MAX = 2_500;
 /** A measured limit that does not limit is written out as this word. */
 export const NO_CAP = 'none';
 const CAPS = ['single_usd_micro', 'account_day_usd_micro', 'total_day_usd_micro'];
@@ -73,7 +78,7 @@ export function topupConfigProblem(config) {
   const bad = (what) => `topup_bad: ${what}`;
   const open = plain(t) ? [['url', t.url], ['key_id', t.key_id], ['answer_key', t.answer_key], ...(Array.isArray(t.manifest_keys) ? t.manifest_keys : []).map((k, i) => [`manifest_keys[${i}].key`, k?.key])].filter(([, v]) => typeof v === 'string' && v.startsWith('<')).map(([k]) => k) : [];
   if (open.length) return bad(`still open: ${open.join(', ')} (deploy/launch/topups-on.mjs puts them in)`);
-  if (!only(t, 'url', 'key_id', 'answer_key', 'environment', 'manifest_keys', 'limits', 'alarms', 'stable_deviation_permille', 'final_only', 'before_final', 'networks')) return bad('unknown field, or not an object');
+  if (!only(t, 'url', 'key_id', 'answer_key', 'environment', 'manifest_keys', 'limits', 'alarms', 'stable_deviation_permille', 'final_only', 'before_final', 'networks', 'own_token')) return bad('unknown field, or not an object');
   let u = null;
   try {
     u = new URL(t.url);
@@ -135,6 +140,16 @@ export function topupConfigProblem(config) {
       if (!int(a.decimals, 0, 30) || typeof a.stable !== 'boolean') return bad(`${n.network} ${a.asset}: decimals or stable`);
       if (a.stable ? a.max_rate_usd !== undefined || a.contract === null : !int(a.max_rate_usd, 1, 100_000_000)) return bad(`${n.network} ${a.asset}: a coin that is not a stablecoin needs max_rate_usd, a stablecoin has none`);
     }
+  }
+  if (t.own_token !== undefined) {
+    const o = t.own_token;
+    const m = o?.most;
+    const n = t.networks.find((x) => x.network === o?.network);
+    if (!only(o, 'asset', 'network', 'max_rate_usd', 'most') || o.asset !== 'IDYL' || n?.family !== 'solana') return bad('own_token: asset IDYL on a solana network of this config');
+    if (n.assets.length >= P.TOPUP.ASSETS_MAX || t.networks.some((x) => x.assets.some((a) => a.asset === o.asset))) return bad('own_token: no room for it, or a token of this name is there');
+    if (!int(o.max_rate_usd, 1, 100_000_000)) return bad('own_token: max_rate_usd');
+    if (!only(m, 'account_day_usd_micro', 'total_day_usd_micro', 'bonus_bps', 'promo_bps', 'promo_account_usd_micro', 'promo_total_usd_micro') || !int(m.account_day_usd_micro, l.min_usd_micro) || m.account_day_usd_micro > caps[1] || !int(m.total_day_usd_micro, m.account_day_usd_micro) || m.total_day_usd_micro > caps[2]) return bad('own_token.most: account_day_usd_micro and total_day_usd_micro, within those of limits');
+    if (!int(m.bonus_bps, 0, OWN_BPS_MAX) || !int(m.promo_bps, 0, OWN_BPS_MAX) || !int(m.promo_account_usd_micro, 1) || !(m.promo_total_usd_micro === NO_CAP || int(m.promo_total_usd_micro, 1))) return bad(`own_token.most: bonus_bps and promo_bps up to ${OWN_BPS_MAX}, promo_account_usd_micro, promo_total_usd_micro or "none"`);
   }
   return null;
 }

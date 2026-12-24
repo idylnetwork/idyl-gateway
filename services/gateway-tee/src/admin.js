@@ -1,7 +1,7 @@
 // Admin endpoint: POST /v1/admin on the gateway's TLS listener (TLS ends in the enclave, R-G4). Operator actions on
 // the ledger that no user op covers:
 //   grant          R-B8 pilot top-up: { event_id, account_id, amount } applied once per event_id
-//                  (`cps:` ids belong to crypto top-ups and are refused here)
+//                  (`cps:` and `bonus:` ids belong to crypto top-ups and are refused here)
 //   accountCredits  what was added to an account (paid, gift or unmarked) and the Terms it accepted; read only
 //   revokeKeys     { account_id, key_id } revokes that API key of the account, { account_id, all: true } every one; they are
 //                  refused from then on. After a rollback a key revoked later than the copy works again
@@ -11,6 +11,10 @@
 //   topupPause     { paused } the one switch: true stops all automatic credits and take-backs, false starts them again
 //   topupDismiss   { event_id } closes one without crediting it (or the rest of it), for good; { reason, count } all open ones
 //                  with that reason, if there are exactly count of them
+//   topupToken     IDYL's own token as a coin: { mint, program, decimals, logo (PNG, base64), state: off | soon | live, bonus_bps, promo, account_day_usd_micro,
+//                  total_day_usd_micro, max_price_e8 }, within the measured config's `own_token`; the first call needs the first five, later ones say only what
+//                  changes. Mint, program and decimals can never be changed (topup/own-token.js)
+//   topupTokenShow  what is set now, and what was credited in it in 24 hours; read only
 //   setStatus      G1 account status: { account_id, status: active | suspended }
 //   blockProvider  R-P5 / E6 abuse report: { provider, provider_request_id } blocks that account for that provider only
 //   providerReport R-P5: { provider, provider_request_id, issued_at (ms), signature (ed25519, 128 hex) } a provider's
@@ -60,10 +64,11 @@ import { addressKey } from './address.js';
 import { ADMIN_AUTH_FAILURES_PER_MINUTE, ADMIN_MAX_BODY } from './constants.js';
 import { planRecovery, RECOVERY_OPS, RECOVERY_CODES } from './recovery.js';
 import { HOLD_REASONS } from './topup/topup.js';
+import { tokenPayloadOk } from './topup/own-token.js';
 import { PROVIDERS } from '../../provider-tee/src/constants.js';
 
 export const ADMIN_PATH = '/v1/admin';
-export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
 /** Ledger refusal codes passed back to the operator (anything else is `internal`). */
 export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_key', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
 /** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
@@ -71,8 +76,9 @@ export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account
 export const ADMIN_LIST_CODES = Object.freeze(['list_signature', 'list_expired', 'list_malformed', 'list_version', 'no_release_keys']);
 /** provider-tee's refusals for provider ops: not_in_review (clearReview on a route not in review, or unknown to provider-tee). */
 export const ADMIN_PROVIDER_CODES = Object.freeze(['not_in_review']);
-/** Crypto top-ups (topup/topup.js): off here, nothing open with that event id or reason, or another number of them than given. */
-export const ADMIN_TOPUP_CODES = Object.freeze(['topup_off', 'topup_unavailable', 'no_such_hold', 'amount_differs']);
+/** Crypto top-ups (topup/topup.js): off here, nothing open with that event id or reason, or another number of them than given;
+ *  token_*: no place for one in the measured config, the first call did not say all, another mint than the one set, not a mint (or one of another coin), not a plain small PNG, above the measured limits, live without a highest price that is believed. */
+export const ADMIN_TOPUP_CODES = Object.freeze(['topup_off', 'topup_unavailable', 'no_such_hold', 'amount_differs', 'token_no_place', 'token_incomplete', 'token_fixed', 'token_mint', 'token_logo', 'token_limits', 'token_price']);
 /** grant: a new event id must say whether the credit was paid for. */
 export const ADMIN_GRANT_CODES = Object.freeze(['event_id_unmarked']);
 export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_GRANT_CODES]);
@@ -120,7 +126,7 @@ function plan(op, p) {
   const only = (...k) => Object.keys(p).every((x) => k.includes(x));
   switch (op) {
     case 'grant':
-      if (!only('event_id', 'account_id', 'amount') || !keyId(p.event_id) || p.event_id.startsWith('cps:') || !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)) || !int(p.amount, 1)) return null;
+      if (!only('event_id', 'account_id', 'amount') || !keyId(p.event_id) || /^(cps|bonus):/.test(p.event_id) || !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)) || !int(p.amount, 1)) return null;
       return async (l) => { // awaited: in maintenance the ledger's stand-in refuses with a promise
         // `gift:` or `paid:` for a new one, so that every credit says what it was; an older id is a retry and changes nothing
         if (!/^(gift|paid):./.test(p.event_id) && !(await l.knowsEvent(p.event_id))) throw Object.assign(new Error('event id'), { code: 'event_id_unmarked' });
@@ -153,6 +159,12 @@ function plan(op, p) {
     case 'topupPause':
       if (!only('paused') || typeof p.paused !== 'boolean') return null;
       return (_l, x) => topupOf(x).topupPause({ paused: p.paused });
+    case 'topupToken':
+      if (!tokenPayloadOk(p)) return null;
+      return (_l, x) => topupOf(x).topupToken(p);
+    case 'topupTokenShow':
+      if (Object.keys(p).length) return null;
+      return (_l, x) => topupOf(x).topupTokenShow();
     case 'topupDismiss':
       if (only('reason', 'count') && HOLD_REASONS.includes(p.reason) && int(p.count, 1)) return (_l, x) => topupOf(x).topupDismiss({ reason: p.reason, count: p.count });
       if (!only('event_id') || !keyId(p.event_id)) return null;

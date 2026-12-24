@@ -22,6 +22,7 @@ import { NO_CHARGES, addTotals, chargedOf, countCharge, heldOf, proveTotals, rec
 import { canonicalWithParts, changedAccounts, sealNote } from './snapshots.js';
 import { LedgerError, SimulatedCrash } from './errors.js';
 import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, plausibleUsage, isCount, isAmount, inputBound } from './money.js';
+import * as B from './bonus.js';
 import * as C from './constants.js';
 import * as A from './accounts.js';
 
@@ -108,7 +109,7 @@ export function emptyState() {
     reservations: {}, // request_id → Reservation (state 'held' only; ended ones become records)
     records: {}, // request_id → RequestRecord
     tasks: {}, // task_id → AgentTask
-    payment_events: {}, // event_id → { account_id, amount, applied_at, before_final?: true, asked_back?: { at, by }, taken_back?: [{ amount, at, by }] }   (R-B8); beside it topups_paused_at?: ms, topups_clock_doubt?: true
+    payment_events: {}, // event_id → { account_id, amount, applied_at, before_final?: true, asked_back?: { at, by }, taken_back?: [{ amount, at, by }] }   (R-B8); beside it topups_paused_at?: ms, topups_clock_doubt?: true, topup_token?: { mint, program, decimals, logo, state, … } (setTopupToken); own_token?: true, and `bonus:<event_id>` beside it with bonus: { bps, promo_bps, promo_paid }
     recoveries: {}, // request_id → pending R-B4 (b) recovery
     margins: {}, // offering_id → input margin permille, raised after a loss (I4)
     tail_factors: {}, // route_id → R-B4 (c) tail factor permille, raised by R-B6
@@ -1672,22 +1673,32 @@ export class Ledger {
    * Each event id applies once. `before_final`: the payment behind it is not final on its network yet; only such an
    * event can ever be taken back (takeBack). Decided here, once, when the event is applied: a later call with the same id
    * changes nothing.
+   * `own_token` (a crypto top-up in IDYL's own token; the event is marked as one): { bps, promo: { bps, per_account_usd_micro, until, total_usd_micro } | null }. What is added on
+   * top is an event of its own, `bonus:<event_id>`, written in the same step, so there is never one without the other. The rates of that
+   * moment are kept with it. The promo's rate, in place of the ordinary one, is for the first per_account_usd_micro an account pays, counted here.
    */
-  async grant({ event_id, account_id, amount, before_final = false } = {}) {
+  async grant({ event_id, account_id, amount, before_final = false, own_token = null } = {}) {
     if (typeof event_id !== 'string' || !EVENT_ID.test(event_id)) throw new LedgerError('bad_request', 'event_id');
     safeKey(event_id, 'event_id');
     id32(account_id, 'account_id');
     if (!isAmount(amount)) throw new LedgerError('bad_request', 'amount');
     if (typeof before_final !== 'boolean') throw new LedgerError('bad_request', 'before_final');
+    if (own_token !== null && (!B.bonusRuleOk(own_token) || event_id.startsWith(B.BONUS) || !EVENT_ID.test(B.BONUS + event_id))) throw new LedgerError('bad_request', 'own_token');
     if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
     const { result, seq } = this.#mutate((s) => {
       const prior = s.payment_events[event_id];
       if (prior) return { applied: false, prior };
       if (!s.accounts[account_id]) throw new LedgerError('unknown_account');
-      if (!Number.isSafeInteger(s.accounts[account_id].balance_usd_micro + amount)) throw new LedgerError('bad_request', 'amount');
-      s.accounts[account_id].balance_usd_micro += amount;
-      s.payment_events[event_id] = { account_id, amount, applied_at: this.now(), ...(before_final ? { before_final: true } : {}) };
+      const terms = own_token && B.bonusTerms(s, this.#eventsOf(s, account_id), own_token, amount, this.now());
+      const more = terms ? B.bonusOn(terms, amount) : 0;
+      if (!Number.isSafeInteger(s.accounts[account_id].balance_usd_micro + amount + more)) throw new LedgerError('bad_request', 'amount');
+      s.accounts[account_id].balance_usd_micro += amount + more;
+      s.payment_events[event_id] = { account_id, amount, applied_at: this.now(), ...(before_final ? { before_final: true } : {}), ...(own_token ? { own_token: true } : {}) };
       this.#indexEvent(event_id, account_id);
+      if (more > 0) {
+        s.payment_events[B.BONUS + event_id] = { account_id, amount: more, applied_at: this.now(), bonus: terms };
+        this.#indexEvent(B.BONUS + event_id, account_id);
+      }
       return { applied: true };
     });
     await this.#anchored(seq);
@@ -1702,6 +1713,7 @@ export class Ledger {
    * TAKE_BACK_MAX_AGE_MS old now or when askBack was called for it, the same account, in all at most what that event added.
    * The balance may fall below zero; then every paid request is refused (G2) until top-ups have made it up. A reservation held
    * at that moment settles as usual. Kept on the event itself (a list of { amount, at, by }), so it is anchored with the balance.
+   * Its bonus goes back with it, in the same step: what is left of the bonus is what the rest of the payment earns at the same rates.
    * `by`: the id of the event that asked for it: each takes once, so a second call changes nothing. At most TAKES_PER_EVENT_MAX steps.
    */
   async takeBack({ event_id, account_id, amount, by } = {}) {
@@ -1718,14 +1730,72 @@ export class Ledger {
       if (takes.some((x) => x.by === by)) return false;
       if (amount > ev.amount - takes.reduce((n, x) => n + x.amount, 0)) throw new LedgerError('bad_request', 'amount');
       if (takes.length >= C.TAKES_PER_EVENT_MAX || !ev.before_final || (!ev.asked_back && this.now() - ev.applied_at > C.TAKE_BACK_MAX_AGE_MS)) throw new LedgerError('final_event');
-      if (!Number.isSafeInteger(acct.balance_usd_micro - amount)) throw new LedgerError('bad_request', 'amount');
+      if (!Number.isSafeInteger(acct.balance_usd_micro - 2 * amount)) throw new LedgerError('bad_request', 'amount'); // a bonus is less than its payment
       acct.balance_usd_micro -= amount;
       ev.taken_back = [...takes, { amount, at: this.now(), by }];
+      this.#trueBonus(s, event_id, by);
       delete ev.asked_back; // carried out: a later one must be asked for in time again
       return true;
     });
     await this.#anchored(seq);
     return { event_id, applied, account_id, amount: this.committed.payment_events[event_id].taken_back.find((x) => x.by === by).amount, balance_usd_micro: this.committed.accounts[account_id].balance_usd_micro };
+  }
+
+  /** The bonus of an event comes down to what is left of the event. It never goes up. → was there anything to take */
+  #trueBonus(s, event_id, by) {
+    const e = s.payment_events[B.BONUS + event_id];
+    const more = e?.bonus ? B.netOf(e) - B.bonusOn(e.bonus, B.netOf(s.payment_events[event_id])) : 0;
+    if (more <= 0) return false;
+    s.accounts[e.account_id].balance_usd_micro -= more;
+    e.taken_back = [...(e.taken_back ?? []), { amount: more, at: this.now(), by }];
+    return true;
+  }
+
+  /**
+   * After a release that does not know bonuses ran in between (rollback): it may have taken a payment back and left its bonus. Puts every such
+   * bonus right. → how many
+   */
+  async trueBonuses() {
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const off = Object.keys(this.working.payment_events).filter((id) => {
+      const e = this.working.payment_events[id];
+      return e.bonus && B.netOf(e) > B.bonusOn(e.bonus, B.netOf(this.working.payment_events[id.slice(B.BONUS.length)]));
+    });
+    if (!off.length) return 0;
+    const { seq } = this.#mutate((s) => { for (const id of off) this.#trueBonus(s, id.slice(B.BONUS.length), 'after_rollback'); });
+    await this.#anchored(seq);
+    return off.length;
+  }
+
+  /** How much of what an account paid was at a promo's rate so far, less what was taken back. */
+  promoPaid(account_id) {
+    id32(account_id, 'account_id');
+    return B.promoPaid(this.working, this.#eventsOf(this.working, account_id));
+  }
+  /** What `promo` still has for this account and for all: { own, all } in micro-USD of payments credited from now on. */
+  promoLeft(account_id, promo) {
+    id32(account_id, 'account_id');
+    return B.promoLeft(this.working, this.#eventsOf(this.working, account_id), promo);
+  }
+
+  /**
+   * IDYL's own token as a coin for top-ups: { mint, program, decimals, logo, state, bonus_bps, promo }, or null while there is none. The operator's
+   * (gateway, topup/own-token.js, which checks every value); kept here so that it is anchored, and no lost side file can make room for another token.
+   * The mint, its program and its decimals are said once: this ledger never takes others.
+   */
+  topupToken() {
+    return structuredClone(this.committed.topup_token ?? null);
+  }
+  async setTopupToken(token) {
+    if (!token || typeof token.mint !== 'string' || !token.mint) throw new LedgerError('bad_request', 'token');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const { seq } = this.#mutate((s) => {
+      const was = s.topup_token;
+      if (was && ['mint', 'program', 'decimals'].some((k) => was[k] !== token[k])) throw new LedgerError('token_fixed');
+      s.topup_token = structuredClone(token);
+    });
+    await this.#anchored(seq);
+    return this.topupToken();
   }
 
   /**
@@ -2405,12 +2475,12 @@ export class Ledger {
   credits(account_id, { limit = 100 } = {}) {
     id32(account_id, 'account_id');
     const all = this.#eventsOf(this.committed, account_id).map(([, e]) => e).sort((a, b) => b.applied_at - a.applied_at);
-    return { credits: all.slice(0, limit).map((e) => ({ amount: e.amount, at: e.applied_at, ...(e.taken_back ? { taken_back: e.taken_back.reduce((n, x) => n + x.amount, 0) } : {}) })), more: all.length > limit };
+    return { credits: all.slice(0, limit).map((e) => ({ amount: e.amount, at: e.applied_at, ...(e.taken_back ? { taken_back: e.taken_back.reduce((n, x) => n + x.amount, 0) } : {}), ...(e.bonus ? { bonus: true } : {}) })), more: all.length > limit };
   }
 
   /**
    * For the operator: what was added to the account, newest first, each with its event id and whether it was paid for, and
-   * the Terms it accepted. `kind`: by the start of the id, `cps:` (crypto) and `paid:` are paid, `gift:` is a gift; an
+   * the Terms it accepted. `kind`: by the start of the id, `cps:` (crypto) and `paid:` are paid, `gift:` is a gift, `bonus:` came with a crypto top-up; an
    * older id without one is `unmarked`. Null for an unknown account.
    */
   accountCredits(account_id, { limit = 500 } = {}) {
@@ -2418,7 +2488,7 @@ export class Ledger {
     const acct = this.committed.accounts[account_id];
     if (!acct) return null;
     const all = this.#eventsOf(this.committed, account_id).sort(([, a], [, b]) => b.applied_at - a.applied_at);
-    const kind = (id) => (/^(cps|paid):/.test(id) ? 'paid' : id.startsWith('gift:') ? 'gift' : 'unmarked');
+    const kind = (id) => (/^(cps|paid):/.test(id) ? 'paid' : id.startsWith('gift:') ? 'gift' : id.startsWith(B.BONUS) ? 'bonus' : 'unmarked');
     return {
       account_id, status: acct.status, balance_usd_micro: acct.balance_usd_micro, terms: (acct.terms ?? []).map((x) => ({ ...x })),
       credits: all.slice(0, limit).map(([event_id, e]) => ({ event_id, kind: kind(event_id), amount: e.amount, at: e.applied_at, taken_back: (e.taken_back ?? []).reduce((n, x) => n + x.amount, 0) })), more: all.length > limit,
@@ -2433,7 +2503,7 @@ export class Ledger {
   /**
    * R-B8: the applied payment events whose id starts with `prefix`, for the gateway's own check before and after a
    * grant (crypto top-ups). From the working state, so an event still being anchored is seen; `anchored` says whether
-   * its credit is durable yet, `taken_back` what takeBack took of it in all, `takes` each step. Read only.
+   * its credit is durable yet, `taken_back` what takeBack took of it in all, `takes` each step, `own_token` whether it was paid in IDYL's own token, `bonus` what is left of what came on top. Read only.
    */
   paymentEvents(prefix, account_id = null) {
     if (typeof prefix !== 'string' || !prefix) throw new LedgerError('bad_request', 'prefix');
@@ -2441,7 +2511,7 @@ export class Ledger {
     const out = [];
     for (const [event_id, e] of account_id === null ? Object.entries(this.working.payment_events) : this.#eventsOf(this.working, account_id)) {
       if (!event_id.startsWith(prefix)) continue;
-      out.push({ event_id, account_id: e.account_id, amount: e.amount, applied_at: e.applied_at, anchored: Object.hasOwn(this.committed.payment_events, event_id), before_final: e.before_final === true, asked_back: !!e.asked_back, taken_back: (e.taken_back ?? []).reduce((n, x) => n + x.amount, 0), takes: (e.taken_back ?? []).map((x) => ({ ...x })) });
+      out.push({ event_id, account_id: e.account_id, amount: e.amount, applied_at: e.applied_at, anchored: Object.hasOwn(this.committed.payment_events, event_id), before_final: e.before_final === true, asked_back: !!e.asked_back, taken_back: (e.taken_back ?? []).reduce((n, x) => n + x.amount, 0), takes: (e.taken_back ?? []).map((x) => ({ ...x })), own_token: e.own_token === true, bonus: B.netOf(this.working.payment_events[B.BONUS + event_id]) });
     }
     return out;
   }

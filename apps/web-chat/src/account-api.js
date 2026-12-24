@@ -180,8 +180,8 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     paymentArrived: () => { mem.expected = 0; },
     /** Can balance be added with crypto now? false, true, or 'paused': payments wait to be credited. */
     getTopup: run(async () => ok(topupWord(await topupState()))),
-    /** topup.networks itself, at most TOPUP_TTL old: the coins' prices while an address is open. */
-    getNetworks: run(async () => ok(await topupState())),
+    /** topup.networks itself, at most TOPUP_TTL old, or asked for now: the coins' prices while an address is open, and what is left of a day in IDYL's own token. */
+    getNetworks: run(async ({ now: anew = false } = {}) => { if (anew && mem.topup) mem.topup.at = -Infinity; return ok(await topupState()); }),
     /** { account_id, balance_micro, owed_micro (below zero by this much: a deposit was taken back), sign_in_methods: ['wallet'|'email'|'google'|'passkey'],
      *  terms: { version, sign_in, top_up } (the Terms in force and whether the gateway has this account's acceptance at each place) | null (none in force) } */
     getAccount: run(async () => ok(await account())),
@@ -229,10 +229,10 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
       return ok({ ...u, ...(a ? { account: a } : {}) }, u.requests);
     }),
 
-    /** { account, credits: [{ amount_micro, at, taken_back_micro }], more, topup: { enabled, up, networks } } */
+    /** { account, credits: [{ amount_micro, at, taken_back_micro, bonus }], more, topup: { enabled, up, networks } } */
     getBilling: run(async () => {
       const [a, c, t] = await Promise.all([account(), op('credits.list'), topupState()]);
-      return ok({ account: a, credits: c.credits.map((x) => ({ amount_micro: x.amount, at: x.at, taken_back_micro: x.taken_back ?? 0 })), more: c.more, topup: t });
+      return ok({ account: a, credits: c.credits.map((x) => ({ amount_micro: x.amount, at: x.at, taken_back_micro: x.taken_back ?? 0, bonus: x.bonus === true })), more: c.more, topup: t });
     }),
     /** { network, family, address, credit_tiers }: this account's own address, checked by the gateway. */
     getTopupAddress: run(async (network) => { const m = mem; const a = await op('topup.address', { network }); m.expected = now() + EXPECTED_MS; return ok(a); }),
