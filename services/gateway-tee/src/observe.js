@@ -21,6 +21,8 @@ export const D_ALERTS = Object.freeze([
 ]);
 /** Pictures: anything provider-tee says about their route, a picture without a valid proof, or off since boot. They inform, never page. */
 export const PICTURE_ALERTS = Object.freeze(['picture_route', 'picture_proof', 'pictures_off']);
+/** Dictation: the same for its two routes; off since boot, or one of its routes unused. They inform, never page. */
+export const DICTATION_ALERTS = Object.freeze(['dictation_route', 'dictation_off']);
 /** Crypto top-ups (topup/topup.js, main.js); health.js says which of them page. */
 export const TOPUP_ALERTS = Object.freeze([
   'topup_held', 'topup_holds_full', 'topup_duplicate', 'topup_unknown_token', 'topup_taken_back', 'topup_correction_unmatched', 'topup_dismissals_dropped', 'topup_clock', 'topup_queue_long', 'topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_sums_differ', 'topup_sum_unanswered', 'topup_small_credits_full', 'topup_early_full', 'topup_early_not_final', 'topup_address_half', 'topup_paused', 'topup_resumed', 'topup_token_day_high', 'topup_token_price_high', 'topup_token_live', 'topup_token_off', 'topup_bonus_corrected', 'topup_bad_answer', 'topup_unsigned_answer', 'topup_service_down', 'topup_poll_failed', 'topup_events_gap', 'topup_events_changed', 'topup_ledger_unknown',
@@ -61,6 +63,9 @@ const COUNTERS = Object.freeze({
   picture_refused: REASONS, // pictures (pictures.js), apart from the models' `refused`
   picture_failure: new Set(CHAT_REFUSALS),
   pictures_made: null,
+  dictation_refused: REASONS, // dictation (dictation.js), apart too; a failure is one of an attempt: the reserve may have answered
+  dictation_failure: new Set([...CHAT_REFUSALS, 'late', 'length', 'long_text']),
+  dictations_made: null,
   chat_refusal: new Set(CHAT_REFUSALS), // why a provider call failed before any answer: our own rule, or the provider's HTTP status
   ended: STATES, // end state reached
   proof: PROOFS, // proof by value
@@ -103,6 +108,7 @@ const COUNTERS = Object.freeze({
     // provider-tee's usage_record_fetch_failed 3 times in a row (usage-streak.js); pages
     'usage_record_fetch_failing',
     ...PICTURE_ALERTS,
+    ...DICTATION_ALERTS,
     'web_chat_off', // web.js: the image's web chat files were refused at boot (main.js webOf); the API serves without it
     // provider-tee, stack outage drill: were counted as dropped_field
     ...D_ALERTS,

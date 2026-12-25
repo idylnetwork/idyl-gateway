@@ -6,16 +6,19 @@ import { createWebGateway } from './gateway.js';
 import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan, nothingCame } from './chat.js';
 import { mergeMessages, openHistory, memoryHistory, titleOf } from './history.js';
 import { openPictures, memoryPictures } from './picture-store.js';
-import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
+import { pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
-import { h, mark, $, fmtMicro, scoreBadge, installTips, installInputMark, focusAfterMouse } from './dom.js';
+import { h, mark, $, fmtMicro, fmtBalance, scoreBadge, installTips, installInputMark, focusAfterMouse } from './dom.js';
+import { createStage, stageOf } from './picture-motion.js';
 import { groupModels, modelName, scoreOf } from './model-info.js';
 import { createAccountApi } from './account-api.js';
 import { createAccountView, SECTIONS, isSection, sectionOf } from './account-view.js';
 import { goToGoogle, googleOffered, takeAnswer } from './google.js';
 import { recordSignIn, signedInUnderTerms, signInTerms } from './legal.js';
 import { saveSession, loadSession, dropSession, bindToTab, stillKept, canKeep, keepSignIn, setKeepSignIn, followTabs } from './session.js';
+import { createDictation, dictationState } from './dictation.js';
+import { dictationView, micButton } from './dictation-view.js';
 import * as T from './text.js';
 
 const short = (v, n = 10) => (typeof v === 'string' && v.length > n * 2 ? `${v.slice(0, n)}…${v.slice(-6)}` : String(v ?? '—'));
@@ -100,6 +103,7 @@ export async function start({ config, root = document.body }) {
   const began = orbit(root)?.startTime ?? null;
   root.replaceChildren(shell(config));
   watchThread();
+  startDictation();
   const now = orbit(root);
   if (now && began !== null) now.startTime = began;
   if (await removeServiceWorkers()) return; // reloading without the worker
@@ -223,7 +227,7 @@ async function refreshCatalog() {
   }
   const read = (state.refreshing = { session, done: null });
   read.done = readCatalog().then(({ offerings }) => {
-    const text = JSON.stringify([state.api.images(), ...offerings.map((o) => ({ ...o, routes: undefined }))]); // not the measured speeds
+    const text = JSON.stringify([state.api.images(), state.api.dictation(), ...offerings.map((o) => ({ ...o, routes: undefined }))]); // not the measured speeds
     if (state.session !== session || text === state.catalogText) return;
     state.catalogText = text;
     takeOfferings(offerings);
@@ -309,11 +313,12 @@ async function refreshAccount({ sending = false } = {}) {
   if (state.session !== session) return null;
   if (r.state === 'refused' && r.code === 'auth_failed') { leaveAccount(T.refusalText('auth_failed')); return null; }
   if (r.data && state.account === before && (sending || !state.abort)) { // an answer being written says the newer balance itself
-    const by = before ? r.data.balance_micro - before.balance_usd_micro : 0;
-    state.account = { account_id: r.data.account_id, balance_usd_micro: r.data.balance_micro, login_methods: r.data.sign_in_methods };
+    const now = { account_id: r.data.account_id, balance_usd_micro: r.data.balance_micro, owed_micro: r.data.owed_micro, login_methods: r.data.sign_in_methods };
+    const by = before ? signed(now) - signed(before) : 0;
+    state.account = now;
     renderTop();
     if (by > 0) state.api.paymentArrived();
-    if (by) state.view.changed(r.data.balance_micro);
+    if (by) state.view.changed(r.data.balance_micro, r.data.owed_micro);
   }
   return r.data ?? null;
 }
@@ -384,6 +389,7 @@ function showSection() {
   $('#app').classList.toggle('is-chat', chat); // the layout's switch: a class, since older browsers have no :has()
   $('#view-account').hidden = chat;
   document.title = `${SECTIONS.find((s) => s.id === id).name} · IDYL`;
+  if (!chat) state.voice.leave();
   if (chat) state.view.leave();
   else state.view.show(id, $('#view-account'));
 }
@@ -541,9 +547,11 @@ function setGw(g) {
   renderVerifyBody();
 }
 
+/** With its sign: the gateway sends 0 and, apart from it, what is owed (a payment credited early was taken back). */
+const signed = (a) => (a.owed_micro ? -a.owed_micro : a.balance_usd_micro);
 function renderTop() {
   const a = state.account;
-  const amount = a ? fmtMicro(a.balance_usd_micro) : '—';
+  const amount = a ? fmtBalance(signed(a)) : '—';
   const old = state.balanceOld ? T.balanceOldText(state.balanceAt && new Date(state.balanceAt).toLocaleTimeString('en-US', { timeStyle: 'short' })) : null;
   $('#top').replaceChildren(
     h('div', { dataset: { gw: '' } }, gwChip()),
@@ -556,7 +564,7 @@ function renderTop() {
   const empty = $('#no-funds'); // said before the first message is written, not after it was refused
   empty.hidden = !old && a?.balance_usd_micro !== 0;
   empty.replaceChildren(...(empty.hidden ? [] : old ? [old, ' ', h('button', { type: 'button', class: 'wc-link', onclick: (ev) => { ev.target.disabled = true; refreshAccount().then(renderTop); }, text: 'Try again' })]
-    : state.topup === 'paused' ? [`Your balance is $0.00. ${T.CREDIT_PAUSED} `, topUpLink('Billing')] : state.topup === false ? [`Your balance is $0.00. ${T.TOPUP_AWAY.split('. ')[0]}.`] : ['Your balance is $0.00. ', topUpLink('Top up'), ' to send your message.']));
+    : state.topup === 'paused' ? [`Your balance is ${amount}. ${T.CREDIT_PAUSED} `, topUpLink('Billing')] : state.topup === false ? [`Your balance is ${amount}. ${T.TOPUP_AWAY.split('. ')[0]}.`] : [`Your balance is ${amount}. `, topUpLink('Top up'), ' to send your message.']));
 }
 const topUpLink = (text) => h('a', { class: 'wc-link', href: '#billing', text });
 
@@ -592,6 +600,7 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   closeMenu();
   state.leftText = text;
   state.abort?.abort(); // an answer still coming in belongs to the account that leaves
+  state.voice?.cancel(); // and so does a recording
   const { session } = state;
   state.session = null;
   state.stay = !told;
@@ -1012,8 +1021,8 @@ function watchThread() {
 const seconds = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
 /** What a pending answer is doing now, with the time it has taken. */
 const making = (m) => m.pictures?.find((p) => p.state === 'making');
-const pendingWord = (m) => (making(m) ? 'Creating a picture' : m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
-const pendingTime = (m) => (making(m) ? ` ${seconds(Date.now() - making(m).startedAt)}` : m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
+const pendingWord = (m) => (m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
+const pendingTime = (m) => (m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
 const pendingEl = (m) => h('span', { class: 'wc-pending', 'aria-live': 'off' }, h('span', {}, h('span', { class: 'wc-doing', text: pendingWord(m) }), h('span', { class: 'wc-dots', text: '...' }), h('span', { class: 'wc-time tnum', text: pendingTime(m) })));
 const thoughtText = (m) => (m.pending && !m.content.trim() ? 'Thinking' : m.thinkingMs >= 1000 ? `Thought for ${seconds(m.thinkingMs)}` : 'Thinking');
 
@@ -1028,7 +1037,8 @@ function messageEl(m, open = false) {
   // The last piece is always there: the answer goes on in it.
   const body = pieces(m).map(({ text, picture }) => [text.trim() ? markdownEl(document, text) : picture ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : null]);
   const foot = [];
-  if (m.pending) foot.push(state.elsewhere.has(m.id) ? h('span', { class: 'muted', text: T.OTHER_TAB }) : pendingEl(m));
+  if (m.pending && state.elsewhere.has(m.id)) foot.push(h('span', { class: 'muted', text: T.OTHER_TAB }));
+  else if (m.pending && !making(m)) foot.push(pendingEl(m)); // a picture's own row says it
   if (m.label && !m.pending) foot.push(h('span', { class: `wc-badge is-${m.label}`, title: [T.LABEL_TITLE[m.label], T.PROOF_TEXT[m.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[m.label] }));
   if (Number.isSafeInteger(m.charge) && !m.pending && !m.direct) foot.push(h('span', { class: 'wc-charge tnum', text: `Charged ${fmtMicro(m.charge)}` }));
   if (m.evidence && !m.pending) foot.push(evidenceEl(m)); // of an answer that takes several requests: when all are there
@@ -1037,26 +1047,41 @@ function messageEl(m, open = false) {
   return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, body, silent, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
 }
 
-/** A picture in an answer: while it is made, when it is there, or why it is not. */
+/** A picture in an answer: while it is made, when it is there, or why it is not. The one being made keeps its element (picture-motion.js). */
 function pictureEl(p, again = false) {
-  const [w, high] = p.size.split('x').map(Number);
+  let stage = stageOf(p.id);
   if (p.state === 'making') {
-    return h('div', { class: 'wc-pic is-making', dataset: { picture: p.id }, role: 'status' }, picturePlace(w, high, h('span', { text: 'Creating a picture' }), h('small', { class: 'tnum', text: fmtMicro(p.price) })));
+    if (stage) return stage.el;
+    const [w, high] = p.size.split('x').map(Number);
+    const place = picturePlace(w, high);
+    const row = h('figcaption', { class: 'wc-foot' });
+    const el = h('figure', { class: 'wc-pic', dataset: { picture: p.id } }, place, row);
+    return createStage(p.id, { el, place, row, startedAt: p.startedAt, words: T.PICTURE_MAKING, price: fmtMicro(p.price), from: again ? $('#send') : null }).el;
   }
-  if (p.state !== 'done') return h('p', { class: 'wc-pic-none muted', dataset: { picture: p.id } }, T.noPictureText(p), p.charge > 0 ? ` Charged ${fmtMicro(p.charge)}.` : null);
+  if (stage && !stage.watched) { stage.drop(); stage = null; }
+  if (p.state !== 'done') {
+    const why = h('p', { class: 'wc-pic-none muted', dataset: { picture: p.id } }, T.noPictureText(p), p.charge > 0 ? ` Charged ${fmtMicro(p.charge)}.` : null);
+    return stage ? stage.gone(why) : why;
+  }
   const img = h('img', { alt: p.prompt, width: p.width, height: p.height });
   const save = h('button', { type: 'button', class: 'wc-link', disabled: true, onclick: () => { const has = state.seen.get(p.id); if (has) downloadFile(fileName(p), has.bytes, p.type); }, text: 'Download' });
-  const place = picturePlace(p.width, p.height, img);
-  const el = h('figure', { class: 'wc-pic', dataset: { picture: p.id } }, place, h('figcaption', { class: 'wc-foot' }, save,
+  const row = [save,
     again ? h('button', { type: 'button', class: 'wc-link', title: 'Makes a new picture from the same description', onclick: () => drawAgain(p), text: 'Again' }) : null,
     Number.isSafeInteger(p.charge) ? h('span', { class: 'wc-charge tnum', text: `Picture ${fmtMicro(p.charge)}` }) : p.unsure ? h('span', { class: 'wc-charge', title: T.PICTURE_CHARGE_LATE.title, text: T.PICTURE_CHARGE_LATE.text }) : null,
     p.label ? h('span', { class: `wc-badge is-${p.label}`, title: [T.LABEL_TITLE[p.label], T.PROOF_TEXT[p.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[p.label] }) : null,
     h('details', { class: 'wc-evidence' }, h('summary', { text: 'Description' }), h('p', { class: 'wc-fine', text: p.prompt })),
-    p.evidence ? evidenceEl(p) : null), p.notKept ? h('p', { class: 'wc-err', text: T.PICTURE_NOT_KEPT }) : null);
-  pictureBytes(p).then((has) => {
-    if (has) { img.src = has.src; save.disabled = false; } else place.replaceWith(h('p', { class: 'muted', text: T.PICTURE_GONE }));
-  });
-  return el;
+    p.evidence ? evidenceEl(p) : null].filter(Boolean);
+  const source = pictureBytes(p).then((has) => { save.disabled = !has; return has?.src ?? null; });
+  const gone = () => h('p', { class: 'muted', text: T.PICTURE_GONE });
+  const notKept = p.notKept ? h('p', { class: 'wc-err', text: T.PICTURE_NOT_KEPT }) : null;
+  if (stage) {
+    const el = stage.done(source, { img, row, missing: () => stage.el.querySelector('.wc-pic-place')?.replaceWith(gone()) });
+    if (notKept && !el.querySelector(':scope > .wc-err')) el.append(notKept);
+    return el;
+  }
+  const place = picturePlace(p.width, p.height, img);
+  source.then((src) => { if (src) img.src = src; else place.replaceWith(gone()); });
+  return h('figure', { class: 'wc-pic', dataset: { picture: p.id } }, place, h('figcaption', { class: 'wc-foot mo-row' }, row), notKept);
 }
 
 /** The room of a picture, the same while it is made, while it is read and when it is there: nothing moves. */
@@ -1069,7 +1094,7 @@ function picturePlace(w, high, ...inside) {
 /** The same description once more: a new picture, at the price of one. */
 function drawAgain(p) {
   if (state.abort) return notice(T.STILL_ANSWERING);
-  if (!state.api.images()) return notice(T.picturesLine('not_now'));
+  if (!state.api.images()) return notice(T.PICTURES_AWAY);
   state.pref.offering = pictureModel(state.api.images()).id;
   state.pref.chosen = true;
   renderComposer();
@@ -1130,20 +1155,52 @@ function composer() {
   return h('form', { id: 'composer', class: 'wc-composer', onsubmit: (ev) => { ev.preventDefault(); send(); } },
     h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
     h('div', { class: 'wc-controls' },
-      h('label', { class: 'wc-sel' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onchange: (ev) => { state.pref.offering = ev.target.value; state.pref.chosen = true; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } })),
-      h('label', { class: 'wc-sel', id: 'effort-wrap' }, h('span', { class: 'sr', id: 'effort-name', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { if (direct()) state.pref.size = ev.target.value; else state.pref.effort = ev.target.value || null; focusAfterMouse($('#prompt')); } })),
-      h('label', { class: 'wc-sel' }, h('span', { class: 'sr', text: 'Spending cap for this conversation' }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value).then(() => focusAfterMouse($('#prompt'))) })),
-      h('span', { id: 'spent', class: 'wc-spent tnum' }),
+      h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onchange: (ev) => { state.pref.offering = ev.target.value; state.pref.chosen = true; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } })),
+      h('label', { class: 'wc-sel mo-yield', id: 'effort-wrap' }, h('span', { class: 'sr', id: 'effort-name', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { if (direct()) state.pref.size = ev.target.value; else state.pref.effort = ev.target.value || null; focusAfterMouse($('#prompt')); } })),
+      h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Spending cap for this conversation' }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value).then(() => focusAfterMouse($('#prompt'))) })),
+      h('span', { id: 'spent', class: 'wc-spent tnum mo-yield' }),
       h('button', { id: 'send', type: 'submit', class: 'btn-gold btn-sm', text: 'Send' })),
     h('p', { id: 'no-funds', class: 'wc-dearer', role: 'status', hidden: true }),
     h('p', { id: 'unavailable', class: 'wc-dearer', role: 'status', hidden: true }),
-    h('p', { id: 'dearer', class: 'wc-dearer', role: 'status', hidden: true }),
-    h('p', { id: 'pictures', class: 'wc-pic-line', hidden: true }));
+    h('p', { id: 'dearer', class: 'wc-dearer', role: 'status', hidden: true }));
+}
+
+const TOLD_KEY = 'idyl.web.dictation-price';
+let toldHere = null; // only when the browser would not keep it
+/** The microphone in the message box (dictation-view.js): what is said is written into the box, never sent from there. */
+function startDictation() {
+  const entry = () => (state.session ? state.api.dictation() : null);
+  const mine = (line) => `${state.session?.account_id} ${line}`; // each account is told the price once, and again when it changes
+  const dictation = createDictation({
+    entry,
+    async call(what, { signal } = {}) {
+      const { session } = state;
+      try {
+        return await state.gateway.transcribe(what, { credential: credential(), signal });
+      } catch (e) {
+        if (state.session === session && e?.code === 'auth_failed') leaveAccount(T.refusalText('auth_failed'));
+        if (['price_changed', 'no_route', 'relay_off'].includes(e?.code)) await refreshCatalog(); // read before the person decides
+        throw e;
+      } finally {
+        if (state.session && state.session === session) refreshAccount();
+      }
+    },
+  });
+  const button = micButton();
+  $('#send').before(button);
+  state.voice = dictationView({
+    box: $('#composer'), button, text: $('#prompt'), line: null, dictation,
+    limit: () => entry()?.max_seconds ?? 120,
+    offer: () => dictationState(entry()),
+    told: () => { let kept = toldHere; try { kept ??= globalThis.localStorage.getItem(TOLD_KEY); } catch { /* this tab only */ } const at = mine(''); return kept?.startsWith(at) ? kept.slice(at.length) : null; },
+    tell: (line) => { try { globalThis.localStorage.setItem(TOLD_KEY, mine(line)); } catch { toldHere = mine(line); } },
+  });
 }
 
 function renderComposer() {
   const model = $('#model');
   if (!model) return;
+  state.voice?.refresh();
   // Themed lists draw the brain and the note; a plain system list shows only text, so there the score is a word.
   const themed = globalThis.CSS?.supports('appearance', 'base-select');
   const images = state.api.images();
@@ -1175,9 +1232,6 @@ function renderComposer() {
   dearer.hidden = !was;
   dearer.textContent = was ? T.dearerText(modelName(off), prices(priceNow(off)), prices(was)) : '';
   const drawing = off?.kind === 'picture';
-  const line = !images || out ? '' : drawing ? T.pictureModelLine(fmtMicro(images.price_image)) : T.picturesLine(pictureMode(images, off, wantPictures()), fmtMicro(images.price_image), images.per_answer);
-  $('#pictures').hidden = !line;
-  $('#pictures').textContent = line;
   $('#prompt').placeholder = drawing ? 'Describe the picture' : 'Message IDYL';
   const sizes = drawing && !out ? images.sizes : [];
   $('#effort-name').textContent = drawing ? 'Shape of the picture' : 'Reasoning effort';
@@ -1195,6 +1249,7 @@ function renderComposer() {
   btn.type = busy ? 'button' : 'submit';
   btn.onclick = busy ? () => state.abort?.abort() : null;
   btn.disabled = !busy && out;
+  btn.classList.toggle('mo-wait', !busy); // while a person dictates Send waits, Stop does not
 }
 
 /** The picture model in the model list, in a group of its own; grey while they are not available. */
@@ -1345,11 +1400,12 @@ async function sendNow(again, wrote) {
   }
   if (state.session !== session) return keep(conv); // signed out while the prices were read
   if (Number.isSafeInteger(reply?.balanceAfter) && state.account) {
-    state.account = { ...state.account, balance_usd_micro: reply.balanceAfter };
+    const after = reply.balanceAfter; // 0 also when something is owed: what is known of that stays until the account is read again
+    state.account = { ...state.account, balance_usd_micro: after, owed_micro: after > 0 ? 0 : state.account.owed_micro ?? 0 };
     balanceRead(true);
   }
-  state.view.changed(Number.isSafeInteger(reply?.balanceAfter) ? reply.balanceAfter : null); // the sections ask again
-  if (reply?.error === 'no_funds' || reply?.pictures?.some((p) => p.unsure || p.error === 'no_funds')) refreshAccount();
+  state.view.changed(Number.isSafeInteger(reply?.balanceAfter) ? reply.balanceAfter : null, state.account?.owed_micro); // the sections ask again
+  if (reply?.balanceAfter === 0 || reply?.error === 'no_funds' || reply?.pictures?.some((p) => p.unsure || p.error === 'no_funds')) refreshAccount();
   await save(conv);
   renderThread();
   renderComposer();

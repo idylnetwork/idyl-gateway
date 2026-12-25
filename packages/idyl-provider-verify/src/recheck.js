@@ -16,11 +16,11 @@
 // (nvidiaKeysOf); the JWKS the app fetched itself is the fallback. A key
 // is never taken from the evidence on the gateway's word. Neither → `jwks_missing`. Never throws.
 import { decodeEvidence } from './evidence.js';
-import { MEASUREMENT_KINDS } from './constants.js';
-import { verifyList, RELEASE_RULE_KIND } from '../../idyl-protocol/src/lists.js';
+import { MEASUREMENT_KINDS, ROUTER_KINDS } from './constants.js';
+import { verifyList, RELEASE_RULE_KIND, TINFOIL_ROUTER_IDENTITY } from '../../idyl-protocol/src/lists.js';
 import { verifyNrasTokens, nvidiaKeysOf } from './nras.js';
 import { evaluateMachine } from './g4.js';
-import { verifyDocument, defaultTinfoilVerifier, PROJECT_RE } from './tinfoil.js';
+import { verifyDocument, verifyRouter, defaultTinfoilVerifier, PROJECT_RE } from './tinfoil.js';
 import { releaseAdmits } from './release-rule.js';
 import { recheck as nearRecheck } from './near.js';
 import { recheck as phalaRecheck } from './phala.js';
@@ -35,8 +35,8 @@ function commonChecks(ev, body, provider) {
 
 // Listed, or admitted by a release rule of the same signed list (R-P3): `releases` are the ones this re-check proved
 // itself from the evidence document, never the gateway's word.
-function listCheck(provider, measurements, body, releases = null) {
-  for (const kind of MEASUREMENT_KINDS[provider]) {
+function listCheck(provider, measurements, body, releases = null, kinds = MEASUREMENT_KINDS[provider]) {
+  for (const kind of kinds) {
     const ok = body.entries?.some((e) => e.provider === provider && e.kind === kind && e.measurement === measurements?.[kind])
       || releaseAdmits(body.entries, provider, kind, measurements?.[kind], releases?.[kind]);
     // a rule for this kind exists, but this build could not read the release in the evidence: not judged, never ok
@@ -138,6 +138,9 @@ export function createProviderVerifiers({ releaseKeys = [], releaseThreshold = 1
   async function tinfoil(evidenceB64, body) {
     try {
       const ev = decodeEvidence(evidenceB64);
+      // Which kind of machine this route may be is the signed list's word (its project entry), never the evidence's.
+      const pinned = typeof routeProjects === 'function' ? routeProjects(body?.route) : null;
+      if (pinned === TINFOIL_ROUTER_IDENTITY.project) return await router(ev, body);
       const nk = nrasKeysFor(ev.data?.nras_keys, keys, ev.checked_at, ev.data?.nras_crl, appCrls, testRoot.cert);
       if (!nk.keys) return { ok: false, reason: nk.reason };
       const bad = commonChecks(ev, body, 'tinfoil');
@@ -149,7 +152,6 @@ export function createProviderVerifiers({ releaseKeys = [], releaseThreshold = 1
       if (!PROJECT_RE.test(d.project ?? '') || typeof d.document !== 'string' || typeof d.nonce !== 'string' || d.nonce !== ev.nonce) return { ok: false, reason: 'data' };
       // The project is pinned per route in the measured route config (G4 measurement, R-P6), never taken from the
       // evidence alone: routeProjects(route_id) → project. Unknown → refused.
-      const pinned = typeof routeProjects === 'function' ? routeProjects(body?.route) : null;
       if (typeof pinned !== 'string' || pinned !== d.project) return { ok: false, reason: 'route_project' };
       const verifier = tinfoilVerifier ?? (await defaultTinfoilVerifier());
       const v = await verifyDocument(Buffer.from(d.document, 'base64'), {
@@ -170,6 +172,25 @@ export function createProviderVerifiers({ releaseKeys = [], releaseThreshold = 1
     } catch (e) {
       return { ok: false, reason: reasonOf(e) };
     }
+  }
+
+  /** A speech route: Tinfoil's router, which has no GPU, so there are no NVIDIA tokens to judge. */
+  async function router(ev, body) {
+    const no = (reason) => ({ ok: false, reason });
+    const bad = commonChecks(ev, body, 'tinfoil');
+    if (bad) return no(bad);
+    const sl = signedListFor(ev, acceptedList, releaseKeys, releaseThreshold);
+    if (!sl.body) return no(sl.reason);
+    const d = ev.data ?? {};
+    if (d.project !== TINFOIL_ROUTER_IDENTITY.project) return no('route_project');
+    if (typeof d.document !== 'string' || typeof d.nonce !== 'string' || d.nonce !== ev.nonce) return no('data');
+    const v = await verifyRouter(Buffer.from(d.document, 'base64'), { verifier: tinfoilVerifier ?? (await defaultTinfoilVerifier()), nonce: Buffer.from(d.nonce, 'hex'), when: new Date(ev.checked_at), tcbPolicy: sl.body.tcb_policy });
+    if (v.tlsFp !== ev.enclave_key) return no('enclave_key');
+    if (v.facts.cpu?.kind === 'sev-snp' && v.facts.cpu.min_tcb_enforced !== true) return no('cpu:snp_tcb_unchecked');
+    if (v.facts.releases['tinfoil-code-digest']?.project !== TINFOIL_ROUTER_IDENTITY.project) return no('release_unreadable');
+    for (const kind of ROUTER_KINDS) if (v.facts.measurements[kind] !== ev.measurements?.[kind]) return no('measurements');
+    const lc = listCheck('tinfoil', ev.measurements, sl.body, v.facts.releases, ROUTER_KINDS);
+    return lc ? no(lc) : { ok: true };
   }
 
   // NEAR and Phala: the module re-verifies the evidence offline to G4 facts at checked_at; every G4 term is then judged

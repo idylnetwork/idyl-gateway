@@ -4,7 +4,7 @@
 // machine (G4 measurement term; quarantine + alert machine_quarantined); this watch adds the per-route picture and a
 // record for the drift tally (how often each provider changes, so IDYL can judge the list lifetime, section 13).
 // Pure: no network, no key, no clock of its own. Nothing here changes the list or the gateway.
-import { MEASUREMENT_KINDS } from './constants.js';
+import { MEASUREMENT_KINDS, kindsOf } from './constants.js';
 import { releaseAdmits } from '../../../packages/idyl-provider-verify/src/release-rule.js';
 
 const K = (...parts) => JSON.stringify(parts); // unambiguous keys: NEAR workload values contain '|'
@@ -51,7 +51,7 @@ export function checkDrift({ list, signed = false, measured, routes = [], prev =
   const projects = [];
   const alerts = [];
   for (const r of routes) {
-    const kinds = MEASUREMENT_KINDS[r.provider];
+    const kinds = kindsOf(r);
     const machines = kinds ? measured.machines.filter((m) => m.route === r.id) : []; // unknown provider: the gateway refuses it (unknown_provider)
     const refused = measured.refused.filter((f) => f.route === r.id);
     const values = new Map(); // `${kind}|${value}` → { kind, value, machines }

@@ -130,7 +130,8 @@ export const TRANSPORT = Object.freeze({
  * Shared with the client verifiers (one definition, packages/idyl-provider-verify/src/constants.js): HYBRID_TLS_GROUPS
  * (I8), MEASUREMENT_KINDS (R-P3), MIN_PROTOCOL and G4_TERMS (G4), EVIDENCE_TYPE and EVIDENCE_MAX_BYTES (R-K2).
  */
-export { HYBRID_TLS_GROUPS, MEASUREMENT_KINDS, MIN_PROTOCOL, G4_TERMS, EVIDENCE_TYPE, EVIDENCE_MAX_BYTES } from '../../../packages/idyl-provider-verify/src/constants.js';
+import { MEASUREMENT_KINDS, ROUTER_KINDS } from '../../../packages/idyl-provider-verify/src/constants.js';
+export { HYBRID_TLS_GROUPS, MEASUREMENT_KINDS, ROUTER_KINDS, MIN_PROTOCOL, G4_TERMS, EVIDENCE_TYPE, EVIDENCE_MAX_BYTES } from '../../../packages/idyl-provider-verify/src/constants.js';
 
 /** R-K1 proof values (idyl-protocol frames.js PROOF). */
 export const PROOF = Object.freeze({
@@ -150,3 +151,8 @@ export const COUNT = Object.freeze({ PER_MESSAGE: 16, PER_REQUEST: 64, PER_TOOL:
 
 /** R-P4: a key pool slot is chosen by a keyed hash of the account id (stable for an account). */
 export const KEY_SLOT_DOMAIN = 'idyl/provider-key-slot/v1';
+
+/** A route that ends in Tinfoil's router enclave (kind `speech`), not in a model machine. */
+export const isRouterRoute = (r) => r.provider === 'tinfoil' && r.kind === 'speech';
+/** The measurement kinds the machines of a route must show; undefined for an unknown provider. */
+export const kindsOf = (r) => (isRouterRoute(r) ? ROUTER_KINDS : MEASUREMENT_KINDS[r.provider]);

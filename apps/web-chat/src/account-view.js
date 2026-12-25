@@ -1,7 +1,7 @@
 // The account console's screens: markup only. Data and refusals come from account-api.js, looks from
 // styles/account.css (classes ac-*). Each screen: what it showed last, then only what is different; "Loading…" when nothing is
 // known yet, and the message with "Try again".
-import { h, fmtMicro, scoreBadge, copyValue } from './dom.js';
+import { h, fmtMicro, fmtBalance, fmtOwed, scoreBadge, copyValue } from './dom.js';
 import { createTopupView } from './topup-view.js';
 import { CAP_CHOICES, DEFAULT_CAP, NO_LIMIT } from './chat.js';
 import { modelsOf, topupWord } from './account-api.js';
@@ -141,7 +141,7 @@ function catalogView(models, useModel) {
 }
 
 /**
- * createAccountView({ api, actions, gatewayState }) → { show(section, box), leave(), forget() (signed out), changed(balance?) (after an answer), setCatalog(offerings) }
+ * createAccountView({ api, actions, gatewayState }) → { show(section, box), leave(), forget() (signed out), changed(balance?, owed?) (after an answer), setCatalog(offerings) }
  *   actions: signOut (the button), signedOut(text, everywhere) (the sign-in is over already), signInKept() (for this browser, not this tab only), openVerify, setAccount(account op result), setTopup(api.getTopup's word), setOfferings(list), offerings() (the list the chat has), useModel(id), keepHistory(),
  *            setKeepHistory(on, checkbox), deleteAllConversations
  */
@@ -157,7 +157,7 @@ export function createAccountView({ api, actions, gatewayState }) {
   const problem = (r, retry) => h('div', { class: 'ac-problem', role: 'alert' },
     h('p', { text: r.message }),
     retry ? h('button', { type: 'button', class: 'btn-ghost btn-sm', onclick: retry, text: 'Try again' }) : null);
-  const setAccount = (a) => actions.setAccount({ account_id: a.account_id, balance_usd_micro: a.balance_micro, login_methods: a.sign_in_methods });
+  const setAccount = (a) => actions.setAccount({ account_id: a.account_id, balance_usd_micro: a.balance_micro, owed_micro: a.owed_micro, login_methods: a.sign_in_methods });
 
   /** A fresh answer: kept for the next visit, and the account in it for every section and the top line. */
   function take(id, data, from) {
@@ -170,14 +170,14 @@ export function createAccountView({ api, actions, gatewayState }) {
     setAccount(data.account);
   }
 
-  /** Something was charged, credited or changed. `balance`: the new one, when it is known. */
-  function changed(balance = null) {
+  /** Something was charged, credited or changed. `balance`: the new one, when it is known; `owed`: what is owed with it. */
+  function changed(balance = null, owed = 0) {
     changes++;
     api.changed();
     for (const [id, k] of kept) {
       if (id === 'models' || id === 'limits') continue;
       k.old = true;
-      if (balance !== null && k.data.account) k.data = { ...k.data, account: { ...k.data.account, balance_micro: balance } };
+      if (balance !== null && k.data.account) k.data = { ...k.data, account: { ...k.data.account, balance_micro: balance, owed_micro: owed } };
     }
     open?.refresh();
   }
@@ -287,15 +287,16 @@ export function createAccountView({ api, actions, gatewayState }) {
     leave();
   }
 
+  const pieces = (n, one, many) => `${num(n)} ${n === 1 ? one : many}`;
   const usageTable = (rows) => table('Requests and charges', ['When', 'Model', 'Tokens in / out', 'Result', 'Charged'], rows.map((r) => [
-    when(r.at), r.api_key_id ? h('span', {}, r.model, h('small', { class: 'ac-cached muted', text: `API key: ${r.key_name}` })) : r.model, r.images ? `${num(r.images)} ${r.images === 1 ? 'picture' : 'pictures'}` : h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
+    when(r.at), r.api_key_id ? h('span', {}, r.model, h('small', { class: 'ac-cached muted', text: `API key: ${r.key_name}` })) : r.model, r.images ? pieces(r.images, 'picture', 'pictures') : r.dictations ? pieces(r.dictations, 'dictation', 'dictations') : h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
     h('span', { class: r.outcome === 'settled' ? 'ac-ok' : 'ac-warn', text: OUTCOME[r.outcome] ?? r.outcome }), `${fmtMicro(r.charge_micro)}${r.refund_pending ? ' (may be reduced)' : ''}`,
   ]));
   /** `add`: how balance is added: 'link' = in Billing, 'paused' = there, but it is credited later, 'here' = in the card below, null = not now. */
   const balanceCard = (a, add = null) => h('section', { class: `ac-card ac-balance${add === 'link' || add === 'here' ? '' : ' has-note'}` }, horizon(),
     h('h2', { text: 'Available balance' }),
-    h('p', { class: 'ac-big tnum', text: a.owed_micro ? `−${fmtMicro(a.owed_micro)}` : fmtMicro(a.balance_micro) }),
-    a.owed_micro ? h('p', { class: 'tu-note', role: 'status', text: `A payment that had been credited early did not arrive after all and was taken back. Paid requests work again once you add more than ${fmtMicro(a.owed_micro)}.` }) : null,
+    h('p', { class: 'ac-big tnum', text: fmtBalance(a.owed_micro ? -a.owed_micro : a.balance_micro) }),
+    a.owed_micro ? h('p', { class: 'tu-note', role: 'status', text: `A payment that had been credited early did not arrive after all and was taken back. Paid requests work again once you add more than ${fmtOwed(a.owed_micro)}.` }) : null,
     add === 'link' ? h('a', { class: 'btn-gold btn-sm', href: '#billing', text: 'Top up →' })
       : add === 'paused' ? note(T.CREDIT_PAUSED, ' ', h('a', { href: '#billing', text: 'Billing →' }))
       : add === 'here' ? null

@@ -76,9 +76,10 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     const m = mem;
     await ready();
     const cred = credential(); // the prices of the routes this account may use
-    const { offerings, images } = await gateway.op('catalog', {}, cred ? { credential: cred } : {});
+    const { offerings, images, dictation } = await gateway.op('catalog', {}, cred ? { credential: cred } : {});
     m.models = new Map(offerings.map((o) => [o.id, modelName(o)]));
     m.images = images ?? null;
+    m.dictation = dictation ?? null;
     if (images) m.models.set(images.offering, PICTURE_NAME);
     return offerings;
   });
@@ -163,7 +164,7 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     return {
       requests: rows.map((e) => ({
         id: e.request_id, at: e.finished_at, model: m.models?.get(e.offering) ?? e.offering ?? 'Unknown model', tokens_in: e.tokens_in, tokens_cached: e.tokens_cached ?? 0, tokens_out: e.tokens_out,
-        ...(e.images ? { model: PICTURE_NAME, images: e.images } : {}), charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending, api_key_id: e.api_key_id ?? null, ...(e.api_key_id ? { key_name: m.names.get(e.api_key_id) ?? e.api_key_id.slice(0, 8) } : {}),
+        ...(e.images ? { model: PICTURE_NAME, images: e.images } : {}), ...(e.dictations ? { model: 'Dictation', dictations: e.dictations } : {}), charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending, api_key_id: e.api_key_id ?? null, ...(e.api_key_id ? { key_name: m.names.get(e.api_key_id) ?? e.api_key_id.slice(0, 8) } : {}),
       })),
       cursor: next,
     };
@@ -178,6 +179,8 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     catalog,
     /** The catalog's `images` as last read, or null: pictures are switched off. */
     images: () => mem.images ?? null,
+    /** The catalog's `dictation` as last read, or null: switched off, or a gateway without it. */
+    dictation: () => mem.dictation ?? null,
     /** The newest payments as last read, or null. */
     lastDeposits: () => mem.deposits,
     /** A payment may arrive any moment: an address was opened, or one is on its way (for half an hour after the last sign of it). */

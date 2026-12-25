@@ -141,3 +141,24 @@ export const OWN_REFUSALS_PER_ACCOUNT = ACCOUNT_REQUESTS_PER_MINUTE * 12;
 export const PICTURES_PER_MINUTE = 10;
 export const PICTURES_CONCURRENT = 1;
 export const PICTURES_AT_ONCE = 8;
+/** Dictation (dictation.js), the same way. */
+export const DICTATIONS_PER_MINUTE = 10;
+export const DICTATIONS_CONCURRENT = 1;
+/**
+ * For everybody together. A place is held for 1 to 3 seconds as a rule and for DICTATION_TOTAL_MS at most; 24 of them hold less than
+ * 300 MB in the worst case. An account whose last recordings ended without a charge takes none of the second half.
+ */
+export const DICTATIONS_AT_ONCE = 24;
+/** After this many recordings in a row that ended free through the recording or its length, an account waits a minute before the next, then twice as long each time, up to the most; forgotten after a paid one or this time. */
+export const DICTATION_FREE_ENDINGS = 3;
+export const DICTATION_WAIT_MS = 60_000;
+export const DICTATION_WAIT_MAX_MS = 8 * 60_000;
+export const DICTATION_FREE_FORGET_MS = 30 * 60_000;
+/** Longest recording sent on, counted from its packets (audio-length.js): the app stops at P.DICTATION.MAX_SECONDS, a recorder a little later (127.6 s were seen for an honest one). */
+export const DICTATION_LENGTH_MAX_S = 150;
+/** The main route has this long to answer before the reserve is asked, and one recording this long in all. */
+export const DICTATION_FIRST_MS = 8_000;
+export const DICTATION_TOTAL_MS = 30_000;
+/** After a failure the main route waits this long, twice as long after each further one, up to the most. */
+export const DICTATION_PAUSE_MS = 60_000;
+export const DICTATION_PAUSE_MAX_MS = 16 * 60_000;

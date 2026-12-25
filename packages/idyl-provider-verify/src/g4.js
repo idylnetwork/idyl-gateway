@@ -22,7 +22,8 @@
 //     measurements: { [kind]: value },                every kind of MEASUREMENT_KINDS[provider]
 //     releases?: { [kind]: release } }                proven signed releases naming them (release-rule.js; R-P3)
 import { evalTcb, evalSnpTcb } from '../../idyl-protocol/src/tcb.js';
-import { G4_TERMS, HYBRID_TLS_GROUPS, MIN_PROTOCOL, MEASUREMENT_KINDS } from './constants.js';
+import { TINFOIL_ROUTER_IDENTITY } from '../../idyl-protocol/src/lists.js';
+import { G4_TERMS, HYBRID_TLS_GROUPS, MIN_PROTOCOL, MEASUREMENT_KINDS, ROUTER_KINDS } from './constants.js';
 import { CheckFailed } from './errors.js';
 
 /**
@@ -41,9 +42,12 @@ export const NONCE_MAX_AGE_MS = 10 * 60_000;
  * evaluateMachine(provider, facts, { acceptedList, now }) → { ok: true, measurement, tcb_grace_until, admitted_by_rule } | throws CheckFailed
  *   admitted_by_rule: the measurement kinds accepted by a signed release rule and not listed themselves (R-P3)
  *   tcb_grace_until: end of the R-G6 grace when a TCB is accepted only inside it, else null
+ *   router: true only for a route pinned to Tinfoil's router (kind `speech`, relay grade: the gateway enclave only). Then its
+ *   code release alone is judged and it has no GPU to verify. A machine that runs the router passes nowhere else, and no
+ *   other machine passes as the router, whatever a list says.
  * measurement: the canonical string of the machine's measurements (kind=value;...), for evidence and logs.
  */
-export function evaluateMachine(provider, facts, { acceptedList, now = Date.now() } = {}) {
+export function evaluateMachine(provider, facts, { acceptedList, now = Date.now(), router = false } = {}) {
   const byRule = [];
   let graceUntil = null; // R-G6 grace end when the TCB is accepted only inside the grace period
   const f = facts ?? {};
@@ -53,6 +57,10 @@ export function evaluateMachine(provider, facts, { acceptedList, now = Date.now(
   if (typeof f.enclave_key !== 'string' || f.enclave_key.length === 0) fail('binding', 'no_enclave_key');
   const policy = acceptedList?.tcbPolicy?.();
   if (!policy || acceptedList.version() == null) fail('measurement', 'no_accepted_list'); // no list in force: fail closed
+
+  const kinds = router ? (provider === 'tinfoil' ? ROUTER_KINDS : null) : MEASUREMENT_KINDS[provider];
+  const isRouter = f.releases?.['tinfoil-code-digest']?.project === TINFOIL_ROUTER_IDENTITY.project;
+  if (router !== isRouter) fail('measurement', router ? 'router_release_unproven' : 'router_on_a_model_route');
 
   for (const term of G4_TERMS) {
     switch (term) {
@@ -103,13 +111,13 @@ export function evaluateMachine(provider, facts, { acceptedList, now = Date.now(
         break;
       }
       case 'gpu':
+        if (router) break;
         if (!f.gpu || f.gpu.verified !== true || !(Number.isSafeInteger(f.gpu.count) && f.gpu.count >= 1)) fail('gpu', 'not_verified');
         break;
       case 'binding':
         if (f.binding !== true) fail('binding', 'not_bound');
         break;
       case 'measurement': {
-        const kinds = MEASUREMENT_KINDS[provider];
         if (!kinds) fail('measurement', 'unknown_provider');
         const m = f.measurements ?? {};
         for (const k of kinds) {
@@ -128,7 +136,7 @@ export function evaluateMachine(provider, facts, { acceptedList, now = Date.now(
         fail('internal', 'unknown_term');
     }
   }
-  return { ok: true, measurement: measurementString(provider, f.measurements), tcb_grace_until: graceUntil, admitted_by_rule: byRule };
+  return { ok: true, measurement: kinds.map((k) => `${k}=${f.measurements[k]}`).join(';'), tcb_grace_until: graceUntil, admitted_by_rule: byRule };
 }
 
 /** R-G6: the grace end of an evalTcb result accepted only inside the OutOfDate grace, else null. */

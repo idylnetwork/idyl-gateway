@@ -533,6 +533,26 @@
       "qwen2.5-7b-standard"
     ]
   },
+  "_comment_dictation": "Dictation in our own apps: one recording of up to 2 minutes to text. price: micro-USD for one recording, the same on both routes. routes: the main one, then the reserve; both need a cost price in IDYL_PROVIDER_PRICES. Off until ops.mjs dictation --on.",
+  "dictation": {
+    "offering": "dictation",
+    "routes": [
+      {
+        "id": "near:openai/whisper-large-v3",
+        "provider": "near",
+        "upstream_model": "openai/whisper-large-v3",
+        "kind": "speech"
+      },
+      {
+        "id": "tinfoil:whisper-large-v3-turbo",
+        "provider": "tinfoil",
+        "upstream_model": "whisper-large-v3-turbo",
+        "kind": "speech",
+        "project": "tinfoilsh/confidential-model-router"
+      }
+    ],
+    "price": 12000
+  },
   "_comment_route_costs": "R-C1: the gateway prices each offering against the IDYL_PROVIDER_PRICES CVM secret (JSON: route id -> { in_usd_micro_per_m, out_usd_micro_per_m, cached_in_usd_micro_per_m? }); any price the provider module's routes() still returns is ignored. Missing or malformed secret, or a catalog route without a price, refuses boot. cached_in_usd_micro_per_m absent: the provider bills cached input as input, and a lower price_cached is then not sold (alert cached_price_below_cost). At boot a route sold below its cost is taken out of its offering (alert offering_price_below_cost). The old route_costs key is refused at boot.",
   "_comment_ledger": "anchor_url: the anchor's address (ledger); ledger_genesis: true only in the first release (the ledger creates the writer on a fresh anchor), false in every later release.",
   "_comment_admin": "K8, optional: \"admin\": { \"port\": <1024-65535>, \"host\"?: <IP> } serves the admin endpoint only on that port (same TLS key, hybrid-only), bound to host, which must be an address inside the container, or left out (default 0.0.0.0); an address the container does not have, or a port in use, refuses boot (boot_refused admin_listen, exit 78); the public port then answers admin with 404. The port is never published in the compose nor in the app-compose port policy, so it is reachable only from inside the CVM network. Absent (default): admin on the public port.",

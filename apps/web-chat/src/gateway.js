@@ -8,6 +8,8 @@
 // Transport: fetch to this page's own origin (the gateway serves the page). Store: verification state only, never a
 // prompt or an answer: the highest release-list and AcceptedList versions persist in localStorage (R-G1: a list never
 // goes back), the rest lives in this tab's memory.
+import { createDictationReader } from '../../../packages/idyl-protocol/src/dictation.js';
+import { readDictation } from './dictation.js';
 import { createClient } from '../../../packages/idyl-verify/src/client.js';
 import { dcapQuoteVerifier } from '../../../packages/idyl-verify/src/quote-verifier.js';
 import { KEYS } from '../../../packages/idyl-verify/src/store.js';
@@ -155,6 +157,8 @@ export function createWebGateway({ config, origin = globalThis.location?.origin,
     chat: (payload, { credential, signal, requestId } = {}) => client.call('chat', payload, { credential, signal, ...(requestId ? { requestId } : {}) }),
     /** One picture (op image) → the same iterator. */
     image: (payload, { credential, signal } = {}) => client.call('image', payload, { credential, signal }),
+    /** One recording (op transcribe; dictation.js `call`) → its text; throws { code }. */
+    transcribe: ({ offering, audio, max_price }, { credential, signal } = {}) => readDictation(client.call('transcribe', { offering, audio: { type: audio.type, data: Buffer.from(audio.bytes).toString('base64') }, max_price }, { credential, signal }), createDictationReader()),
     result: (requestId, { credential, signal, taskId } = {}) => client.call('result', { request_id: requestId }, { credential, signal, ...(taskId ? { taskId } : {}) }),
   };
 }

@@ -97,6 +97,8 @@ export const TINFOIL_RELEASE_IDENTITY = Object.freeze({
   'tinfoil-config-digest': Object.freeze({ signer: 'https://registry.tinfoil.sh/scopes/public', signer_root: '278fddc22c6778ebd43c4122cc5dd619c4622cea50bf393929df1384008b2bad' }),
   'tinfoil-code-digest': Object.freeze({ project: 'tinfoilsh/cvmimage', project_id: '902195777', owner_id: '168487856', issuer: 'https://token.actions.githubusercontent.com', workflow: '.github/workflows/release.yml', ref: 'tag' }),
 });
+/** Tinfoil's router enclave, for routes of kind `speech` only: the second code identity a rule is signed for. */
+export const TINFOIL_ROUTER_IDENTITY = Object.freeze({ project: 'tinfoilsh/confidential-model-router', project_id: '1077094187', owner_id: '168487856', issuer: 'https://token.actions.githubusercontent.com', workflow: '.github/workflows/tinfoil-release-publish.yml', ref: 'tag' });
 /** Sign-time checks of an AcceptedList body beyond its shape → list of problems (empty = fine). */
 export function lintAcceptedList(body) {
   const out = [];
@@ -105,7 +107,7 @@ export function lintAcceptedList(body) {
       out.push(`entries[${i}].measurement: near-model-workload is '<model>|<workload>' (provider near; printable ASCII, no spaces)`);
     }
     if (e?.kind === RELEASE_RULE_KIND) {
-      const known = Object.hasOwn(TINFOIL_RELEASE_IDENTITY, String(e.admits)) ? TINFOIL_RELEASE_IDENTITY[e.admits] : {};
+      const known = e.admits === 'tinfoil-code-digest' && e.project === TINFOIL_ROUTER_IDENTITY.project ? TINFOIL_ROUTER_IDENTITY : Object.hasOwn(TINFOIL_RELEASE_IDENTITY, String(e.admits)) ? TINFOIL_RELEASE_IDENTITY[e.admits] : {};
       const other = Object.keys(known).filter((k) => e[k] !== known[k]);
       if (e.provider !== 'tinfoil' || other.length || !Object.keys(known).length) out.push(`entries[${i}]: release-rule: not Tinfoil's known signing identity (${other.join(', ') || 'provider or admits'})`);
     }

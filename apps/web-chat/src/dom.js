@@ -154,3 +154,18 @@ export function fmtMicro(micro) {
   if (frac.length < 2) frac = frac.padEnd(2, '0');
   return `${n < 0 ? '-' : ''}$${Math.floor(abs / 1_000_000).toLocaleString('en-US')}.${frac}`;
 }
+
+/**
+ * A balance for the eye: two decimals, rounded down, so that it never shows more than there is. Under a cent "<$0.01", zero "$0.00",
+ * below zero "−$1.24". Charges and prices stay exact (fmtMicro): most of them are smaller than a cent.
+ */
+export function fmtBalance(micro) {
+  if (micro === null || micro === undefined || !Number.isFinite(Number(micro))) return '—';
+  const n = Math.round(Number(micro));
+  if (n > 0 && n < 10_000) return '<$0.01';
+  const cents = Math.abs(Math.floor(n / 10_000));
+  return `${n < 0 ? '−' : ''}$${Math.floor(cents / 100).toLocaleString('en-US')}.${String(cents % 100).padStart(2, '0')}`;
+}
+
+/** What is owed (above zero), as fmtBalance shows that balance, without its minus: rounded away from zero, never less than is owed. */
+export const fmtOwed = (micro) => fmtBalance(-micro).slice(1);

@@ -48,6 +48,8 @@ export const ERR = Object.freeze({
   TERMS_NOT_CURRENT: 'terms_not_current', // v0.15: not the version of the Terms in force, or none is
   TERMS_REQUIRED: 'terms_required', // v0.15: topup.address before the Terms in force are accepted for top-ups
   KEY_LIMIT_REACHED: 'key_limit_reached', // v0.14: the key's own monthly spending limit
+  AUDIO_UNREADABLE: 'audio_unreadable', // v0.22, dictation only: no provider can read the recording
+  NOTHING_HEARD: 'nothing_heard', // v0.22: no word was understood in it
   INTERNAL: 'internal',
 });
 for (const c of Object.values(ERR)) if (!P.ERROR_CODES[c]) throw new Error(`protocol adapter: unknown code ${c}`);
@@ -122,7 +124,7 @@ export function settlementFields(s) {
     quota_after: s.quota_after ?? 0,
     balance_after: Math.max(0, s.balance_after), // the ledger's may be below zero (a top-up taken back); the frame has no sign
     proof: s.proof ?? null,
-    usage: { tokens_in: s.usage?.tokens_in ?? 0, tokens_out: s.usage?.tokens_out ?? 0, source: s.usage?.source ?? null, ...(s.usage?.tokens_cached > 0 ? { tokens_cached: s.usage.tokens_cached } : {}), ...(s.usage?.images > 0 ? { images: s.usage.images } : {}) },
+    usage: { tokens_in: s.usage?.tokens_in ?? 0, tokens_out: s.usage?.tokens_out ?? 0, source: s.usage?.source ?? null, ...(s.usage?.tokens_cached > 0 ? { tokens_cached: s.usage.tokens_cached } : {}), ...(s.usage?.images > 0 ? { images: s.usage.images } : {}), ...(s.usage?.dictations > 0 ? { dictations: s.usage.dictations } : {}) },
   };
   if (s.task) out.task = { task_id: s.task.task_id, budget_cap: s.task.budget_cap, spent: s.task.spent, held: s.task.held };
   return out;

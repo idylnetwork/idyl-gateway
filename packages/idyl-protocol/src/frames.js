@@ -1,6 +1,7 @@
 // Answer frames (inside the sealed stream, see envelope.js). Every frame: { n, final, t, ... }.
 //   t = 'data'        { d }  op-specific streaming payload. chat: { content?, reasoning?, tool_calls? } (OpenAI delta)
 //                          image: { image: { i, of, data } }, one part of the picture (pictures.js); all else as for chat
+//                          transcribe: { text }, once: the whole text (dictation.js)
 //   t = 'result'      { d }  op result (catalog, account, task.*, login.*), always final
 //   t = 'error'       { code, request_id? }  a code of errors.js; never an upstream body (R-G10)
 //   t = 'settlement'  R-B7 { request_id, charge, quota_after, balance_after, proof, usage }
@@ -37,7 +38,7 @@ const SETTLEMENT_FIELDS = {
   balance_after: T.int(0),
   proof: T.nullable(T.oneOf(...PROOF)),          // null: refused before any answer existed
   usage: T.obj({ tokens_in: T.int(0), tokens_out: T.int(0), source: T.nullable(T.oneOf(...USAGE_SOURCE)),
-    tokens_cached: T.opt(T.int(1)), images: T.opt(T.int(1)) }), // images (v0.21): pictures made, tokens are then 0; v0.14: the part of tokens_in charged at the cached price; absent = none
+    tokens_cached: T.opt(T.int(1)), images: T.opt(T.int(1)), dictations: T.opt(T.int(1)) }), // images (v0.21): pictures made, dictations (v0.22): recordings turned into text, tokens are then 0; v0.14: the part of tokens_in charged at the cached price; absent = none
   // v0.6: budget_cap null = a task with no limit (R-A2).
   task: T.opt(T.obj({ task_id: T.hex(16), budget_cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0) })),
 };
@@ -47,12 +48,12 @@ export const Settlement = T.obj(SETTLEMENT_FIELDS);
  * and no `finish_reason` data frame. A v0.14 client gets, after the last text or tool call of a complete answer, one
  * data frame { finish_reason } ('stop' | 'length' | 'tool_calls' | ..., the provider's word), when the provider gave one.
  */
-export const FRAME_FIELDS_SINCE = Object.freeze({ 'settlement.usage.tokens_cached': 14, 'data.finish_reason': 14, 'settlement.usage.images': 21 });
+export const FRAME_FIELDS_SINCE = Object.freeze({ 'settlement.usage.tokens_cached': 14, 'data.finish_reason': 14, 'settlement.usage.images': 21, 'settlement.usage.dictations': 22 });
 /** The ops answered with data, settlement and evidence. */
-export const ANSWER_OPS = Object.freeze(['chat', 'image']);
+export const ANSWER_OPS = Object.freeze(['chat', 'image', 'transcribe']);
 export const FINISH_REASONS = Object.freeze(['stop', 'length', 'tool_calls', 'content_filter']);
 export function settlementFor(s, proto) {
-  const late = ['tokens_cached', 'images'].filter((k) => s.usage?.[k] !== undefined && proto < FRAME_FIELDS_SINCE[`settlement.usage.${k}`]);
+  const late = ['tokens_cached', 'images', 'dictations'].filter((k) => s.usage?.[k] !== undefined && proto < FRAME_FIELDS_SINCE[`settlement.usage.${k}`]);
   if (late.length === 0) return s;
   const usage = Object.fromEntries(Object.entries(s.usage).filter(([k]) => !late.includes(k)));
   return { ...s, usage };
@@ -81,7 +82,7 @@ export const settlementOf = (f) => ({ request_id: f.request_id, charge: f.charge
  * or a proof that differs between settlement and evidence.
  */
 /** Section 4: refusals after Admitted (settled, charge = what the provider billed, usually 0). */
-export const POST_ADMISSION_CODES = Object.freeze(['no_funds', 'agent_cap', 'key_limit_reached', 'no_route', 'provider_check_failed', 'provider_refused', 'request_not_sent', 'too_long', 'rate_limited', 'first_token_timeout', 'total_timeout', 'provider_error']);
+export const POST_ADMISSION_CODES = Object.freeze(['no_funds', 'agent_cap', 'key_limit_reached', 'no_route', 'provider_check_failed', 'provider_refused', 'request_not_sent', 'too_long', 'audio_unreadable', 'nothing_heard', 'rate_limited', 'first_token_timeout', 'total_timeout', 'provider_error']);
 /** Codes that may cut an answer after its first token (section 4: provider error, 10 min; 'internal' = gateway fault). */
 export const CUT_CODES = Object.freeze(['total_timeout', 'provider_error', 'internal']);
 /**

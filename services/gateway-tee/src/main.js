@@ -33,6 +33,7 @@ import { loadCatalog, bootPriceCheck, routePreferenceOf } from './routing.js';
 import { routeSpeedsOf } from './fast.js';
 import { createGateway } from './gateway.js';
 import { bootPictures, createPictures } from './pictures.js';
+import { bootDictation, createDictation } from './dictation.js';
 import { mailerOf } from './mailer.js';
 import { googleVerifierOf } from './google.js';
 import { topupOf } from './topup/index.js';
@@ -193,9 +194,10 @@ async function boot() {
   // a provider with pool keys but no probe key: its half-open routes are probed only by user requests
   const probePools = probePoolsOf(process.env);
   const probeProviders = Object.keys(probePools).filter((p) => probePools[p]?.length > 0);
-  // (a provider that serves only pictures needs none: nothing pages for them)
-  const picturesOnly = (p) => config.pictures?.route?.provider === (p === 'nearai' ? 'near' : p) && !config.routes.some((r) => r.provider === config.pictures.route.provider);
-  for (const _p of probeKeyMissing(pools, probePools).filter((p) => !picturesOnly(p))) {
+  // (a provider that serves only pictures or dictation needs none: nothing pages for them)
+  const serves = (routes, p) => routes.some((r) => r?.provider === (p === 'nearai' ? 'near' : p));
+  const apartOnly = (p) => serves([config.pictures?.route, ...(config.dictation?.routes ?? [])], p) && !serves(config.routes, p);
+  for (const _p of probeKeyMissing(pools, probePools).filter((p) => !apartOnly(p))) {
     counters.inc('alert', 'probe_key_missing');
     log('alert', { alert: 'probe_key_missing' }); // G5: the name only; which provider: compare the env secret names
   }
@@ -218,23 +220,35 @@ async function boot() {
       fetchStreak.onAlert(what);
     },
   });
+  const apart = (file) => () => ({
+    pools,
+    log,
+    stateStore: providerStateStore(join(DATA_DIR, file)),
+    probePools,
+    releaseKeys: config.release_keys ?? [],
+    releaseThreshold: config.release_threshold ?? 1,
+    acceptedList: readStoredList(acceptedPath, () => {}), // said above
+  });
   // Pictures: a provider-tee of their own (pictures.js), so that nothing of theirs reaches the text routes
   const pics = await bootPictures({
     config,
     routeCosts: routePrices,
     createProviders,
-    options: () => ({
-      pools,
-      log,
-      stateStore: providerStateStore(join(DATA_DIR, 'picture-provider-state.json')),
-      probePools,
-      releaseKeys: config.release_keys ?? [],
-      releaseThreshold: config.release_threshold ?? 1,
-      acceptedList: readStoredList(acceptedPath, () => {}), // said above
-    }),
+    options: apart('picture-provider-state.json'),
     alert: (what) => {
       counters.inc('alert', what);
       log('alert', { alert: what });
+    },
+  });
+  // Dictation: the same, for its two routes (dictation.js)
+  const speech = await bootDictation({
+    config,
+    routeCosts: routePrices,
+    createProviders,
+    options: apart('dictation-provider-state.json'),
+    alert: (what, fields) => {
+      counters.inc('alert', what);
+      log('alert', what === 'measurement_admitted_by_rule' ? { ...fields, alert: what } : { alert: what });
     },
   });
   // R-C1: a route sold below its cost (IDYL_PROVIDER_PRICES; provider-tee's own provider_price is ignored) is never
@@ -297,7 +311,7 @@ async function boot() {
         anchor,
         snapshots: { sink, key: snapshotKey },
         vmBootId,
-        catalog: pics?.spec ? { get: (id) => (id === pics.spec.offering.id ? pics.spec.offering : catalog.get(id)) } : catalog,
+        catalog: { get: (id) => [pics, speech].find((x) => x?.spec?.offering.id === id)?.spec.offering ?? catalog.get(id) },
         providers: fetchStreak.wrap(providers), // The ledger's R-B4 (b) usageRecord calls end a fetch-failure streak
         bootId: keys.bootId,
         // Measured config: true only in the first release, so the ledger creates the writer on a fresh anchor (n = 0,
@@ -341,13 +355,15 @@ async function boot() {
     },
   });
   const pictures = pics?.spec ? createPictures({ ...pics, ledger }) : null;
-  const gateway = createGateway({ topup, pictures, termsVersion, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
+  const dictation = speech?.spec ? createDictation({ ...speech, ledger }) : null;
+  const gateway = createGateway({ topup, pictures, dictation, termsVersion, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
   // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
   const probeTimer = setInterval(() => {
     try {
       gateway.probeTick().catch(() => {});
       gateway.routeTick().catch(() => {}); // R-C2 (route-choice.js)
       gateway.pictureTick().catch(() => {});
+      gateway.dictationTick().catch(() => {});
     } catch {
       /* a probe never takes the process down */
     }
@@ -374,9 +390,13 @@ async function boot() {
         if (!pictures) throw Object.assign(new Error('no pictures'), { code: 'no_pictures' });
         return pictures.admin(p);
       },
-      ...providerOps(providers, pics?.spec ? pics : null), // R-K1 clearReview, E6/R-P4 banKey: provider-tee's calls (admin.js)
+      dictation: (p) => {
+        if (!dictation) throw Object.assign(new Error('no dictation'), { code: 'no_dictation' });
+        return dictation.admin(p);
+      },
+      ...providerOps(providers, pics?.spec ? pics : null, speech?.spec ? speech : null), // R-K1 clearReview, E6/R-P4 banKey: provider-tee's calls (admin.js)
       ...recovery(null, () => ({ n: ledger.n, hash: ledger.committedHash })), // export default: the anchored head; recoveryInfo, snapshotList, snapshotExport (the rest refuse: not_in_maintenance)
-      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null }),
+      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: speech?.providers ?? null }),
       publishAcceptedList: (doc) => {
         // a failed write answers internal and the next boot loads the previous stored list (a lower version than
         // the one in memory now): republish after a write error
@@ -384,7 +404,7 @@ async function boot() {
         if (!r.ok) throw Object.assign(new Error('accepted list refused'), { code: ACCEPTED_REASON[r.reason] ?? 'list_malformed' });
         if (!r.unchanged) writeDurable(acceptedPath, JSON.stringify(doc)); // tmp + fsync + rename + dir fsync
         archiveList(doc);
-        pics?.providers?.loadAcceptedList(doc); // the same checks; whatever it answers, the text routes have theirs
+        for (const x of [pics, speech]) x?.providers?.loadAcceptedList(doc); // the same checks; whatever they answer, the text routes have theirs
         return { version: r.version };
       },
     },

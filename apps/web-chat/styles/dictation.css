@@ -1,0 +1,27 @@
+/* Dictation in the message box (src/dictation-view.js, src/voice-ring.js), for the web chat and Desktop. Needs motion.css. */
+.mo-dictates { position: relative; }
+.mo-voice { border-radius: inherit; z-index: 2; }
+.mo-words { position: absolute; z-index: 1; box-sizing: border-box; overflow: hidden; white-space: pre-wrap; overflow-wrap: break-word; color: var(--bone); pointer-events: none; }
+.mo-words span { display: inline-block; }
+.mo-dictates textarea.is-arriving { color: transparent; caret-color: var(--gold); }
+.mo-mic { flex: none; position: relative; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--bone-2); cursor: pointer; display: grid; place-items: center; transition: color .15s, background .15s; }
+.mo-mic[hidden] { display: none; }
+.mo-mic:hover { color: var(--bone); background: var(--ink-800); }
+.mo-mic svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; transition: opacity .2s, transform .28s var(--ease); }
+.is-voice .mo-mic { background: none; }
+.is-voice:not(.mo-plain) .mo-mic svg { opacity: 0; transform: scale(.55); }
+.mo-plain.is-voice .mo-mic { color: var(--gold); } /* the ring cannot be drawn */
+.mo-yield, .mo-wait { transition: opacity .2s; }
+.is-voice .mo-yield { opacity: 0; pointer-events: none; visibility: hidden; transition: opacity .2s, visibility 0s .2s; }
+.is-landing .mo-yield { opacity: 0; }
+.is-voice .mo-wait { opacity: .3; pointer-events: none; }
+.mo-controls { position: relative; }
+.mo-time { position: absolute; left: 5px; bottom: 8px; color: var(--bone-2); font: 500 13px/20px var(--font-ui); font-variant-numeric: tabular-nums; opacity: 0; transition: opacity .2s; }
+.is-voice .mo-time { opacity: 1; }
+.is-last .mo-time { color: var(--gold); }
+.mo-away { display: none !important; }
+.mo-say { margin: 0; padding: 0 5px; color: var(--mute); font-size: 12.5px; line-height: 1.5; }
+.mo-say[hidden] { display: none; }
+.mo-again { padding: 0; margin-left: 8px; border: 0; background: none; color: var(--gold); font: inherit; font-size: 12.5px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.mo-again[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) { .mo-mic svg, .mo-yield, .mo-wait { transition: none; } }

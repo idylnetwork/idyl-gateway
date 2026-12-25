@@ -45,16 +45,16 @@ const NEVER = /^(?:services|config|deploy|data)\//;
 const SKIP = /^apps\/web-chat\/vendor\/package(?:-lock)?\.json$/;
 const SKIP_DIRS = new Set(['apps/web-chat/test', 'apps/web-chat/dev', 'apps/web-chat/vendor/topup']);
 
-// Everything off but clipboard-write (the copy buttons). Only features current browsers know: ambient-light-sensor,
+// Everything off but clipboard-write (the copy buttons) and the microphone (dictation; the browser still asks the person). Only features current browsers know: ambient-light-sensor,
 // bluetooth, document-domain and interest-cohort are gone or never shipped (Chromium logs "Unrecognized feature");
 // web-share stays (known where the browser has it; Chromium on Linux logs it as unknown).
 const PERMISSIONS_POLICY = [
   'accelerometer', 'autoplay', 'browsing-topics', 'camera', 'clipboard-read', 'display-capture',
   'encrypted-media', 'fullscreen', 'gamepad', 'geolocation', 'gyroscope', 'hid', 'identity-credentials-get',
-  'idle-detection', 'local-fonts', 'magnetometer', 'microphone', 'midi', 'otp-credentials', 'payment',
+  'idle-detection', 'local-fonts', 'magnetometer', 'midi', 'otp-credentials', 'payment',
   'picture-in-picture', 'publickey-credentials-create', 'publickey-credentials-get', 'screen-wake-lock', 'serial',
   'storage-access', 'usb', 'web-share', 'window-management', 'xr-spatial-tracking',
-].map((f) => `${f}=()`).concat('clipboard-write=(self)').join(', ');
+].map((f) => `${f}=()`).concat('clipboard-write=(self)', 'microphone=(self)').join(', ');
 
 export const WEB_HEADERS = Object.freeze({
   'cache-control': 'no-cache',

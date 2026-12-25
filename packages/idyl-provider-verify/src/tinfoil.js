@@ -6,7 +6,8 @@
 //   (snpCpu); GPU evidence bound to the CPU quote (gpuEvidenceOf) and judged by the caller's gpu() (NRAS tokens).
 import crypto from 'node:crypto';
 import { CheckFailed } from './errors.js';
-import { releasesOf } from './release-rule.js';
+import { releasesOf, routerReleaseOf } from './release-rule.js';
+import { TINFOIL_ROUTER_IDENTITY } from '../../idyl-protocol/src/lists.js';
 import { parseSnpReport, evalSnpTcb } from '../../idyl-protocol/src/tcb.js';
 
 /** A Tinfoil project name (the catalog's and the measured route config's). */
@@ -87,17 +88,12 @@ export function gpuEvidenceOf(d) {
   return { arch, list };
 }
 
-/**
- * Verify one fetched document fully (gateway check and client re-check share this). Returns facts minus tls/nonce.at
- * (the caller adds those). opts: { verifier, project, nonce (bytes), when (Date), tcbPolicy, gpu: async (arch, list) }
- */
-export async function verifyDocument(docBytes, { verifier, project, nonce, when, tcbPolicy, gpu }) {
-  const nonceHex = hex(nonce);
-  const d = parseDocument(docBytes, nonceHex);
-  const { lib, v } = verifier;
+/** The verifier's verdict over one document, for a registry project (a model machine) or a repository (the router). */
+async function judged(docBytes, v, nonce, pin, when) {
+  const d = parseDocument(docBytes, hex(nonce));
   let report;
   try {
-    report = await v.verifyV3At(new Uint8Array(docBytes), new Uint8Array(nonce), { project }, when);
+    report = await v.verifyV3At(new Uint8Array(docBytes), new Uint8Array(nonce), pin, when);
   } catch (e) {
     const layer = e?.layer ?? 'internal';
     const term = layer === 'envelope' ? 'nonce' : layer === 'quote' ? 'cpu' : layer === 'provenance' || layer === 'policy' ? 'measurement' : 'internal';
@@ -105,22 +101,41 @@ export async function verifyDocument(docBytes, { verifier, project, nonce, when,
   }
   const f = report.verifiedFacts;
   if (!f) throw new CheckFailed('internal', 'no_facts');
-  const cfg = f.config;
-  if (!cfg || cfg.registryID !== lib.PUBLIC_REGISTRY_ID || typeof cfg.name !== 'string' || !cfg.name.startsWith(`/${project}/`)) {
-    throw new CheckFailed('measurement', 'config_not_catalog_project');
-  }
-  const tlsFp = f.tlsPublicKeyFP;
-  if (typeof tlsFp !== 'string' || !/^[0-9a-f]{64}$/.test(tlsFp)) throw new CheckFailed('binding', 'no_tls_key');
+  return { d, f };
+}
+
+function tlsKeyOf(f) {
+  if (typeof f.tlsPublicKeyFP !== 'string' || !/^[0-9a-f]{64}$/.test(f.tlsPublicKeyFP)) throw new CheckFailed('binding', 'no_tls_key');
+  return f.tlsPublicKeyFP;
+}
+
+/** The CPU facts for G4 (SEV-SNP or TDX), under IDYL's signed TCB policy. */
+function cpuOf(f, d, tcbPolicy, when) {
   // Only the verifier's own platform verdict counts (no guess from the document): it decides SNP acceptance.
   const platform = f.enclaveMeasurement?.platform;
-  let cpu;
-  if (platform === 'sev-snp') cpu = snpCpu(d, tcbPolicy, when instanceof Date ? when.getTime() : Date.now());
-  else if (platform === 'tdx') {
+  if (platform === 'sev-snp') return snpCpu(d, tcbPolicy, when instanceof Date ? when.getTime() : Date.now());
+  if (platform === 'tdx') {
     // Tinfoil's verifier accepts only UpToDate (platform, TDX module and QE) and does not expose advisory ids: under
     // a policy that lists advisory ids (not '*') this cannot be judged → fail closed.
     if (!tcbPolicy?.accept_advisories?.includes('*')) throw new CheckFailed('cpu', 'advisories_unknown');
-    cpu = { kind: 'tdx', verified: true, tcb: { status: 'UpToDate', advisory_ids: [] } };
-  } else throw new CheckFailed('cpu', 'unknown_platform');
+    return { kind: 'tdx', verified: true, tcb: { status: 'UpToDate', advisory_ids: [] } };
+  }
+  throw new CheckFailed('cpu', 'unknown_platform');
+}
+
+/**
+ * Verify one fetched document fully (gateway check and client re-check share this). Returns facts minus tls/nonce.at
+ * (the caller adds those). opts: { verifier, project, nonce (bytes), when (Date), tcbPolicy, gpu: async (arch, list) }
+ */
+export async function verifyDocument(docBytes, { verifier, project, nonce, when, tcbPolicy, gpu }) {
+  const nonceHex = hex(nonce);
+  const { d, f } = await judged(docBytes, verifier.v, nonce, { project }, when);
+  const cfg = f.config;
+  if (!cfg || cfg.registryID !== verifier.lib.PUBLIC_REGISTRY_ID || typeof cfg.name !== 'string' || !cfg.name.startsWith(`/${project}/`)) {
+    throw new CheckFailed('measurement', 'config_not_catalog_project');
+  }
+  const tlsFp = tlsKeyOf(f);
+  const cpu = cpuOf(f, d, tcbPolicy, when);
   const { arch, list } = gpuEvidenceOf(d);
   const g = await gpu(arch, list, nonceHex);
   return {
@@ -141,5 +156,31 @@ export async function verifyDocument(docBytes, { verifier, project, nonce, when,
     gpuTokens: g.tokens,
     gpuKeys: g.keys ?? null,
     gpuCrl: g.crl ?? null,
+  };
+}
+
+/**
+ * Verify one document of Tinfoil's router (`inference.tinfoil.sh`), the relay enclave of the speech routes: the same
+ * checks as for a model machine, except that its code is a signed GitHub release (collateral `code`) instead of a registry
+ * config, and it has no GPU. The model machine behind it is verified by the router, not here (R-P2, relay). Shared by the
+ * gateway and the client re-check. → { tlsFp, facts }
+ */
+export async function verifyRouter(docBytes, { verifier, nonce, when, tcbPolicy }) {
+  const { d, f } = await judged(docBytes, verifier.v, nonce, { repo: TINFOIL_ROUTER_IDENTITY.project }, when);
+  if (f.configRepo !== TINFOIL_ROUTER_IDENTITY.project || f.config || f.runtime) throw new CheckFailed('measurement', 'not_the_router');
+  const tlsFp = tlsKeyOf(f);
+  const cpu = cpuOf(f, d, tcbPolicy, when);
+  return {
+    tlsFp,
+    facts: {
+      enclave_key: tlsFp,
+      protocol: 3,
+      nonce: { sent: hex(nonce), echoed: d.challenge.nonce },
+      cpu,
+      ...(Number.isSafeInteger(cpu.grace_until) ? { tcb_grace_until: cpu.grace_until } : {}),
+      measurements: { 'tinfoil-code-digest': f.codeDigest },
+      releases: routerReleaseOf(d, f),
+      ...(f.freshnessExpiresAt instanceof Date ? { valid_until: f.freshnessExpiresAt.getTime() } : {}),
+    },
   };
 }

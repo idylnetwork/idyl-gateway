@@ -3,9 +3,9 @@
 // AcceptedList itself, under the real TCB policy) and collect the measurements the machines show. Used by
 // bin/measure.mjs (entries for a new list) and bin/accepted-refresh.mjs (the daily comparison). Nothing is signed or
 // sent to a model; the public attestation endpoints need no API key.
-import { MEASUREMENT_KINDS } from './constants.js';
+import { isRouterRoute, kindsOf } from './constants.js';
 import { DEFAULT_TCB_POLICY } from '../../../packages/idyl-protocol/src/tcb.js';
-import { TINFOIL_RELEASE_IDENTITY, RELEASE_RULE_KIND } from '../../../packages/idyl-protocol/src/lists.js';
+import { TINFOIL_RELEASE_IDENTITY, TINFOIL_ROUTER_IDENTITY, RELEASE_RULE_KIND } from '../../../packages/idyl-protocol/src/lists.js';
 import { evaluateMachine } from '../../../packages/idyl-provider-verify/src/g4.js';
 
 /**
@@ -46,13 +46,13 @@ export async function measure(routes, { modules, now = Date.now, tcbPolicy = DEF
         continue;
       }
       try {
-        evaluateMachine(r.provider, m.facts, { acceptedList: anyList, now: now() });
+        evaluateMachine(r.provider, m.facts, { acceptedList: anyList, now: now(), router: isRouterRoute(r) });
       } catch (e) {
         refused.push({ route: r.id, machine: name, enclave_key: key, term: e?.term ?? 'internal', reason: e?.reason ?? 'error' });
         continue;
       }
       const ms = {};
-      for (const kind of MEASUREMENT_KINDS[r.provider]) {
+      for (const kind of kindsOf(r)) {
         ms[kind] = m.facts.measurements[kind];
         out.set(`${r.provider}|${kind}|${ms[kind]}`, { provider: r.provider, kind, measurement: ms[kind] });
       }
@@ -86,6 +86,10 @@ export function projectEntries(routes) {
  */
 export function tinfoilRuleEntries(routes) {
   const rule = (admits, fields) => ({ provider: 'tinfoil', kind: RELEASE_RULE_KIND, admits, ...fields, ...TINFOIL_RELEASE_IDENTITY[admits] });
-  const projects = [...new Set(projectEntries(routes).entries.map((e) => e.value))];
-  return projects.length ? [...projects.map((project) => rule('tinfoil-config-digest', { project })), rule('tinfoil-code-digest', {})] : [];
+  const all = [...new Set(projectEntries(routes).entries.map((e) => e.value))];
+  const projects = all.filter((p) => p !== TINFOIL_ROUTER_IDENTITY.project);
+  return [
+    ...(projects.length ? [...projects.map((project) => rule('tinfoil-config-digest', { project })), rule('tinfoil-code-digest', {})] : []),
+    ...(projects.length < all.length ? [{ ...rule('tinfoil-code-digest', {}), ...TINFOIL_ROUTER_IDENTITY }] : []), // the speech routes' router
+  ];
 }

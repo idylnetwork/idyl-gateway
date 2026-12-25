@@ -204,7 +204,7 @@ body { overflow: hidden; }
   .wc-conv::before { display: none; }
   .wc-row { max-width: min(200px, 100%); }
   .wc-conv { padding: 6px 2px 6px 10px; }
-  .wc-kept { width: 100%; margin: 0; padding: 0 2px; border: 0; align-items: center; }
+  .wc-kept { width: 100%; min-height: 48px; margin: 0; padding: 0 2px; border: 0; align-items: center; } /* two lines from the start: the first conversation must not move the thread */
   .wc-top { min-height: 46px; padding: 6px 14px; gap: 6px; flex-wrap: wrap; }
   .wc-sim { font-size: 10px; padding: 4px; }
   .wc-gw, .wc-balance, .wc-notice { font-size: 12px; }
@@ -372,6 +372,7 @@ body { overflow: hidden; }
   .wc-spent { grid-area: 2 / 2; font-size: 11px; }
   .wc-controls:has(#effort-wrap[hidden]) .wc-sel:first-child { grid-column-end: -1; }
   #send { grid-area: 2 / 3; justify-self: end; }
+  .wc-controls .mo-mic { grid-area: 2 / 3; justify-self: end; margin-right: 44px; } /* left of Send, in its cell */
   .wc-sel select { font-size: 12px; height: 32px; width: 100%; max-width: 100%; }
   .wc-sel:has(#cap)::before { top: 8px; }
   .wc-composer { gap: 4px; padding: 10px 8px 8px; }
@@ -486,8 +487,8 @@ body { overflow: hidden; }
 .wc-pic-place.is-tall { --least: 270px; }
 .wc-pic-place img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .wc-pic-place img:not([src]) { visibility: hidden; }
-.wc-pic.is-making .wc-pic-place { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; border: 1px dashed var(--line-strong); color: var(--mute); font-size: 13px; text-align: center; }
 .wc-pic-none { margin: 10px 0; font-size: 13px; }
-.wc-pic-line { margin: 0; padding: 0 5px; color: var(--mute); font-size: 12.5px; }
+@media (max-width: 376px) { .wc-pic .mo-row { --mo-row: 79px; } } /* the finished row takes three lines here */
+.wc-pic .wc-pic-none { margin: 0; } /* below the dissolving field */
 #effort-wrap.is-size::before { background: none; }
 #effort-wrap.is-size #effort { padding-left: 12px; }

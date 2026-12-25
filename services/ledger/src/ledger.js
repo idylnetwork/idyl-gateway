@@ -119,9 +119,13 @@ export function emptyState() {
   };
 }
 
+/** What is sold by the piece and not by tokens: kind of offering → the field that counts it. */
+const PIECES = Object.freeze({ image: 'images', speech: 'dictations' });
+const pieceOf = (r) => (r.images ? 'images' : r.dictations ? 'dictations' : null);
+
 /** R-B7 settlement content; shape of idyl-protocol v0 frames.js SETTLEMENT_FIELDS. */
 function settlementOf(rec) {
-  const out = { request_id: rec.request_id, charge: rec.amount, quota_after: 0, balance_after: rec.balance_after, proof: rec.proof, usage: { tokens_in: rec.tokens_in, tokens_out: rec.tokens_out, source: rec.usage_source, ...(rec.tokens_cached > 0 ? { tokens_cached: rec.tokens_cached } : {}), ...(rec.images > 0 ? { images: rec.images } : {}) } };
+  const out = { request_id: rec.request_id, charge: rec.amount, quota_after: 0, balance_after: rec.balance_after, proof: rec.proof, usage: { tokens_in: rec.tokens_in, tokens_out: rec.tokens_out, source: rec.usage_source, ...(rec.tokens_cached > 0 ? { tokens_cached: rec.tokens_cached } : {}), ...(rec.images > 0 ? { images: rec.images } : {}), ...(rec.dictations > 0 ? { dictations: rec.dictations } : {}) } };
   if (rec.task_after) out.task = { ...rec.task_after }; // the agent task after this charge (R-A2)
   return out;
 }
@@ -900,7 +904,7 @@ export class Ledger {
         price_out: prices.price_out,
         ...cachedPriceField(prices),
         margin_permille: margin,
-        ...(offering.kind === 'image' ? { images: 1 } : {}), // one picture: 1M output units at price_out; all of it or nothing is charged
+        ...(Object.hasOwn(PIECES, offering.kind ?? '') ? { [PIECES[offering.kind]]: 1 } : {}), // one picture or recording: 1M output units at price_out; all of it or nothing is charged
         started_at: this.now(),
         state: 'held',
       };
@@ -986,7 +990,10 @@ export class Ledger {
     const res = this.working.reservations[request_id];
     if (!res || !anchoredRes || anchoredRes.state !== 'held') throw new LedgerError('not_reserved'); // R-G3.3
     if (typeof route_id !== 'string' || typeof provider !== 'string') throw new LedgerError('bad_request', 'route_id, provider');
-    if (this.journalFile.get(request_id)) throw new LedgerError('already_forwarded'); // R-P1: one POST per request
+    // R-P1: one POST per request. A dictation alone may be sent once more, to another route: the record then
+    // names the route that answered; it stays one reservation with one end, so there is never a second charge.
+    const before = this.journalFile.get(request_id);
+    if (before && !(res.dictations && !res.moved && before.route_id !== route_id)) throw new LedgerError('already_forwarded');
     const t = this.now();
     this.journalFile.forwarded(request_id, { t, boot: this.vmBootId, route: route_id, provider, key: provider_key_id, in: res.input_tokens, max: res.max_tokens });
     // Policy 2026-12-15 (14): the forward info also goes into the anchored state (content-free), batched into the
@@ -994,7 +1001,7 @@ export class Ledger {
     // although the journal is lost with the disk. The journal (durable before the POST, more recent) still wins.
     this.#mutate((st) => {
       const r = st.reservations[request_id];
-      if (r) r.forwarded = { at: t, route_id, provider, provider_key_id };
+      if (r) Object.assign(r, { forwarded: { at: t, route_id, provider, provider_key_id } }, before ? { moved: true } : null);
     });
   }
 
@@ -1076,10 +1083,10 @@ export class Ledger {
         provider: j?.provider ?? null,
         provider_key_id: j?.provider_key_id ?? null,
         provider_request_id: prid,
-        // a picture is no tokens: how many were made, and only when one was
-        tokens_in: res.images ? 0 : c.usage?.input_tokens ?? 0,
-        tokens_out: res.images ? 0 : c.usage?.output_tokens ?? 0,
-        ...(res.images && c.usage?.output_tokens > 0 ? { images: res.images } : {}),
+        // a picture or a recording is no tokens: how many were made, and only when one was
+        tokens_in: pieceOf(res) ? 0 : c.usage?.input_tokens ?? 0,
+        tokens_out: pieceOf(res) ? 0 : c.usage?.output_tokens ?? 0,
+        ...(pieceOf(res) && c.usage?.output_tokens > 0 ? { [pieceOf(res)]: res[pieceOf(res)] } : {}),
         ...(c.usage_source === 'provider' ? cachedField(c.usage) : {}),
         usage_source: c.usage_source,
         amount: c.charge,
@@ -1417,8 +1424,8 @@ export class Ledger {
 
   /** R-B4: (a) never forwarded → all; (b) provider record → exactly that; (c) VM lived, measured → journal bound; (d) none. */
   #refundRule(info, prices) {
-    // A picture the restart cut never reached the person: nothing is charged, whatever the provider made.
-    if (prices.images) return { rule: 'a', charge: 0, usage: null, source: 'reservation' };
+    // A picture or a text the restart cut never reached the person: nothing is charged, whatever the provider made.
+    if (pieceOf(prices)) return { rule: 'a', charge: 0, usage: null, source: 'reservation' };
     if (!info.forwarded) return { rule: 'a', charge: 0, usage: null, source: 'reservation' };
     let implausible = false;
     if (info.record && typeof info.record === 'object') {
@@ -1813,6 +1820,18 @@ export class Ledger {
     const { seq } = this.#mutate((s) => { s.pictures = structuredClone(setting); });
     await this.#anchored(seq);
     return this.pictures();
+  }
+
+  /** The operator's switch for dictation (gateway, dictation.js), or null while never set (then it is off). */
+  dictation() {
+    return structuredClone(this.committed.dictation ?? null);
+  }
+  async setDictation(setting) {
+    if (typeof setting?.on !== 'boolean') throw new LedgerError('bad_request', 'dictation');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const { seq } = this.#mutate((s) => { s.dictation = { on: setting.on }; });
+    await this.#anchored(seq);
+    return this.dictation();
   }
 
   /**
@@ -2348,7 +2367,7 @@ export class Ledger {
     return {
       entries: page.map((r) => ({
         request_id: r.request_id, offering_id: r.offering_id ?? null, started_at: r.started_at, finished_at: r.finished_at,
-        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, ...(r.images > 0 ? { images: r.images } : {}), amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
+        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, ...(r.images > 0 ? { images: r.images } : {}), ...(r.dictations > 0 ? { dictations: r.dictations } : {}), amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
         refund_pending: r.refund_rule === 'pending',
       })),
       next,

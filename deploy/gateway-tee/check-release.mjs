@@ -239,6 +239,14 @@ export async function checkGatewayConfig(config, { rehearsal = false, prices = n
     const { off } = picturesOf(config, prices);
     if (off) problems.push(`pictures_price: ${off} (${config.pictures.route.id}; one picture as 1M output units)`);
   }
+  const { dictationConfigProblem, dictationOf } = await import('../../services/gateway-tee/src/dictation.js');
+  const dictation = dictationConfigProblem(config); // dictation_bad
+  if (dictation) problems.push(dictation);
+  else if (config.dictation && prices) {
+    const { off, unused = [] } = dictationOf(config, prices);
+    if (off) problems.push(`dictation_price: ${off} (every route; one recording as 1M output units)`);
+    for (const { id, why } of unused) problems.push(`dictation_price: ${why} (${id}; one recording as 1M output units)`);
+  }
   try {
     (await import('../../services/gateway-tee/src/routing.js')).routePreferenceOf(config);
   } catch (e) {

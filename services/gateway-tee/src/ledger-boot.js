@@ -13,7 +13,7 @@ export function ledgerOffering(o) {
     price_out: o.price_out,
     ...(o.price_cached !== undefined ? { price_cached: o.price_cached } : {}), // cached input (R-B2); absent = price_in
     default_max_tokens: o.default_max_tokens,
-    ...(o.kind === 'image' ? { kind: 'image' } : {}), // a picture (pictures.js): the ledger charges it whole or not at all
+    ...(['image', 'speech'].includes(o.kind) ? { kind: o.kind } : {}), // a picture (pictures.js) or a recording (dictation.js): charged whole or not at all
     routes: o.routes, // policy (14): R-B4 (c) for restored reservations without a forward mark (fastest measured route)
     ...(o.input_margin_permille !== undefined ? { input_margin_permille: o.input_margin_permille } : {}),
   };

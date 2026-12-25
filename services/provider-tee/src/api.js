@@ -37,7 +37,8 @@
 // (route, enclave key), ≤ 1 h; a failure forces a full check; an answer signed outside the entries → invalid + drop),
 // R-P3 (AcceptedList at runtime; quarantine per machine; route quarantined only when no accepted machine is left),
 // R-P4 (key pool), R-K1 (proof values and route review), I2 (forward only to a key with a valid entry).
-import { GRADE, TOOLS_MODES, TOOLS_DEFAULT, EFFORT_FORWARDED, EFFORTS, TOOL_COVERAGE, REFUSED_PARAMS, PROVIDERS, routeIdOf, CACHE_AGE_MS, CACHE_MAX_AGE_MS, DOWN_RETRY_MS, RENEW_CHECK_MS, RENEW_CHECK_MIN_MS, RENEW_CHECK_EVERY_MS, RENEW_BEFORE_MS, RENEW_AFTER_MS, RENEW_SLACK_MS, RENEW_LOOK_MS, CONFIRM_MS, UNREACHED, QUARANTINE_RETRY_MS, MISSING_REVIEW, PROOF, MEASUREMENT_KINDS } from './constants.js';
+import { TINFOIL_ROUTER_IDENTITY } from '../../../packages/idyl-protocol/src/lists.js';
+import { isRouterRoute, GRADE, TOOLS_MODES, TOOLS_DEFAULT, EFFORT_FORWARDED, EFFORTS, TOOL_COVERAGE, REFUSED_PARAMS, PROVIDERS, routeIdOf, CACHE_AGE_MS, CACHE_MAX_AGE_MS, DOWN_RETRY_MS, RENEW_CHECK_MS, RENEW_CHECK_MIN_MS, RENEW_CHECK_EVERY_MS, RENEW_BEFORE_MS, RENEW_AFTER_MS, RENEW_SLACK_MS, RENEW_LOOK_MS, CONFIRM_MS, UNREACHED, QUARANTINE_RETRY_MS, MISSING_REVIEW, PROOF, MEASUREMENT_KINDS } from './constants.js';
 import { ProviderError, CheckFailed } from './errors.js';
 import { createAcceptedList } from './accepted-list.js';
 import { MEASURED_ROUTE_PARAMS } from './route-params.js';
@@ -69,6 +70,15 @@ function usesNativeTools(request) {
   return Array.isArray(request?.messages) && request.messages.some((m) => m?.role === 'tool' || m?.role === 'function' || m?.tool_calls != null || m?.tool_call_id != null || m?.function_call != null);
 }
 
+/**
+ * kind: what a route makes instead of a chat, always in a provider instance of its own (pictures, dictation). `speech` ends in
+ * the provider's gateway enclave, so it is relay grade whatever the provider's text routes are; at Tinfoil that enclave is the
+ * router, named by the route's project, and no other route may name it.
+ */
+const KINDS = Object.freeze({ image: ['near'], speech: ['near', 'tinfoil'] });
+const gradeOf = (r) => (r.kind === 'speech' ? 'relay' : GRADE[r.provider]);
+const kindOk = (r) => (r.kind === undefined || (Object.hasOwn(KINDS, r.kind) && KINDS[r.kind].includes(r.provider))) && isRouterRoute(r) === (r.project === TINFOIL_ROUTER_IDENTITY.project);
+
 export function loadRoutes(list) {
   if (!Array.isArray(list)) throw new Error('provider-tee: routes must be an array');
   const out = new Map();
@@ -81,12 +91,12 @@ export function loadRoutes(list) {
       r.upstream_model.length <= 200 &&
       /^[\x21-\x7e]+$/.test(r.upstream_model) &&
       r.id === routeIdOf(r.provider, r.upstream_model) &&
-      (r.grade === undefined || r.grade === GRADE[r.provider]) &&
+      (r.grade === undefined || r.grade === gradeOf(r)) &&
       (r.tools === undefined || typeof r.tools === 'boolean' || TOOLS_MODES.includes(r.tools)) &&
       (r.reasoning_effort === undefined || typeof r.reasoning_effort === 'boolean') &&
       (r.reasoning_efforts === undefined || (r.reasoning_effort === undefined && Array.isArray(r.reasoning_efforts) && r.reasoning_efforts.length > 0 && EFFORTS.filter((x) => r.reasoning_efforts.includes(x)).join() === r.reasoning_efforts.join())) &&
       (r.context_window === undefined || (Number.isSafeInteger(r.context_window) && r.context_window >= 1 && r.context_window <= 16_777_216)) &&
-      (r.kind === undefined || (r.kind === 'image' && r.provider === 'near')) && // one picture per request, module.image
+      kindOk(r) &&
       (r.project === undefined || (typeof r.project === 'string' && /^[\x21-\x7e]{1,200}$/.test(r.project)));
     if (!ok) throw new Error(`provider-tee: bad route ${typeof r?.id === 'string' ? r.id.slice(0, 80) : '?'}`);
     if (out.has(r.id)) throw new Error(`provider-tee: duplicate route ${r.id}`);
@@ -96,7 +106,7 @@ export function loadRoutes(list) {
     // medium, high). Only where the module forwards them (a claim it cannot keep is refused); none otherwise.
     const efforts = r.reasoning_efforts ?? (r.reasoning_effort === true ? ['low', 'medium', 'high'] : []);
     if (efforts.length && !EFFORT_FORWARDED[r.provider]) throw new Error(`provider-tee: route ${r.id}: reasoning_effort is not forwarded by this provider`);
-    out.set(r.id, Object.freeze({ ...r, grade: GRADE[r.provider], tools, reasoning_effort: efforts.length > 0, reasoning_efforts: Object.freeze([...efforts]) }));
+    out.set(r.id, Object.freeze({ ...r, grade: gradeOf(r), tools, reasoning_effort: efforts.length > 0, reasoning_efforts: Object.freeze([...efforts]) }));
   }
   return out;
 }
@@ -515,7 +525,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     for (const m of result?.machines ?? []) {
       try {
         if (m?.error) throw m.error; // a machine whose cryptographic check failed in the module
-        const ev = evaluateMachine(route.provider, m.facts, { acceptedList: list, now: t });
+        const ev = evaluateMachine(route.provider, m.facts, { acceptedList: list, now: t, router: isRouterRoute(route) });
         if (ev.tcb_grace_until != null) {
           // R-G6 / section 13: OutOfDate accepted for the grace period "with an alert" (once per machine and grace end)
           const gk = `${route.id}|${m.facts.machine ?? m.facts.enclave_key}|${ev.tcb_grace_until}`;
@@ -571,7 +581,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         failed++;
         // a service failure still shows its measurements: one outside the list is never a "service" failure (R-P3)
         const ms = m?.facts?.measurements;
-        const inList = ms && typeof ms === 'object' && (MEASUREMENT_KINDS[route.provider] ?? []).length > 0 && MEASUREMENT_KINDS[route.provider].every((k) => list.accepts(route.provider, k, ms[k])); // every kind G4 needs
+        const inList = ms && typeof ms === 'object' && !isRouterRoute(route) && (MEASUREMENT_KINDS[route.provider] ?? []).length > 0 && MEASUREMENT_KINDS[route.provider].every((k) => list.accepts(route.provider, k, ms[k])); // every kind G4 needs
         if (serviceDownFailure(term, reason) && inList && typeof m.facts.enclave_key === 'string') serviceKeys.add(m.facts.enclave_key);
         else allService = false;
         if (e instanceof CheckFailed && e.quarantine) {
@@ -738,7 +748,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       if (!entry) throw new ProviderError('rejected', NOTHING_BILLED, 'check_gone');
       // R-B1/I4: the input bound counts text only, so a non-text content part (image, audio, file) is refused before
       // any POST. R-A4: tools are forwarded only on a route measured to pass them.
-      if ((route.kind === 'image') !== (request?.kind === 'image')) throw new ProviderError('rejected', NOTHING_BILLED, 'field');
+      if (route.kind !== (request?.kind ?? undefined)) throw new ProviderError('rejected', NOTHING_BILLED, 'field');
       if (!textOnly(request)) throw new ProviderError('rejected', NOTHING_BILLED, 'not_text');
       // On a 'text' or 'none' route every native tool field is refused (the app carries tool calls in the message text there).
       if (route.tools !== 'native' && usesNativeTools(request)) throw new ProviderError('rejected', NOTHING_BILLED, 'tools_mode');
@@ -768,7 +778,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       // reload during it must not turn a valid proof invalid).
       const known = new Set(entries.map((e) => e.enclave_key));
       const mod = modules[route.provider];
-      const ask = route.kind === 'image' ? mod.image : mod.chat;
+      const ask = mod[route.kind ?? 'chat'];
       let final = null;
       // R-P7: a key backing off after a 429 (or with nothing left until its reset) → Refused before any POST, nothing
       // billed, route up; the account keeps its key (R-P4: only a ban moves accounts)

@@ -45,8 +45,21 @@ function picturesHealth({ pictures: p, ...rest }, off) {
   return { ...rest, pictures: { on: p.on === true, available: p.available === true, ...(p.reason ? { reason: enumOr(p.reason) } : {}), ...(p.cause ? { cause: enumOr(p.cause) } : {}), out_since: Number.isSafeInteger(p.out_since) ? p.out_since : null, ...(lf ? { last_failure: lf } : {}) } };
 }
 
-export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, startedAt = null, now = Date.now }) {
+/** Dictation (dictation.js): { on, available, out_since, reserve_since, in_flight, switched, routes: [{ id, up, cause?, paused, done, last_failure? }] }, or { off: why }. Same rules. */
+function dictationHealth({ dictation: d, ...rest }, off) {
+  if (off) return { ...rest, dictation: { off: enumOr(off) } };
+  if (!d) return rest;
+  const at = (v) => (Number.isSafeInteger(v) ? v : null);
+  const routes = d.routes.map((r) => {
+    const lf = lastFailureOf(r.last_failure);
+    return { id: r.id, up: r.up === true, ...(r.cause ? { cause: enumOr(r.cause) } : {}), paused: r.paused === true, done: at(r.done) ?? 0, ...(lf ? { last_failure: lf } : {}) };
+  });
+  return { ...rest, dictation: { on: d.on === true, available: d.available === true, out_since: at(d.out_since), reserve_since: at(d.reserve_since), in_flight: at(d.in_flight) ?? 0, switched: at(d.switched) ?? 0, routes } };
+}
+
+export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, dictationOff = null, alsoByRule = null, startedAt = null, now = Date.now }) {
   const d = providers?.describe?.() ?? null;
+  const admitted = [...(d?.admitted_by_rule ?? []), ...(alsoByRule?.describe?.()?.admitted_by_rule ?? [])]; // alsoByRule: dictation's own provider-tee
   let tls = null;
   try {
     const x = new X509Certificate(String(certPem).match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/)[0]);
@@ -75,12 +88,12 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     ...(d?.unknown_route && Number.isSafeInteger(d.unknown_route.count) ? { unknown_route: { count: d.unknown_route.count, at: Number.isSafeInteger(d.unknown_route.at) ? d.unknown_route.at : null } } : {}),
     ...(Array.isArray(d?.probe_keys_missing) ? { probe_keys_missing: d.probe_keys_missing.map(enumOr) } : {}),
     accepted_list: d ? { version: d.accepted_list_version ?? null, expires_at: d.accepted_list_expires_at ?? null } : null,
-    ...(d?.admitted_by_rule?.length ? { admitted_by_rule: ruleAdmissionsOf(d.admitted_by_rule) } : {}),
+    ...(admitted.length ? { admitted_by_rule: ruleAdmissionsOf(admitted) } : {}),
     release_list: rl ? { version: rl.version, expires_at: rl.expires_at } : null,
     tls,
     // E5 routes down for slowness (provider-tee's describe().slow_routes), R-G6 last answer from a machine in TCB
     // grace, R-C1 offerings with a route left out by the boot price check, or with a route of unknown cost
-    ...picturesHealth(gateway.healthState?.() ?? {}, picturesOff),
+    ...dictationHealth(picturesHealth(gateway.healthState?.() ?? {}, picturesOff), dictationOff),
     ...(topup ? { topup } : {}), // crypto top-ups: { state, since, last_ok_at, full_since, credited_hour, credited_day, largest_day, taken_back_day, day_limit (null: none), take_back_limit, holds, queued, rechecks, paused } (topup.js health)
     ...(ledger.load ? { ledger_load: ledger.load() } : {}), // { accounts, state_kb, checkpoints, checkpoint_ms, checkpoint_max_ms } (ledger.js load)
     memory: { heap_mb: Math.round(process.memoryUsage().heapUsed / 2 ** 20), tables: gateway.memory?.() ?? null },
@@ -95,7 +108,7 @@ export const HEALTH_RULES = Object.freeze({ LIST_EXPIRY_WARN_MS: 48 * 3_600_000,
   // The ledger writes its whole state at every checkpoint. Measured on one CPU: 0.1 s with 5,000 accounts, fine; 0.25 s with 10,000,
   // people notice; 0.5 s with 20,000, too slow. The time counts from LEDGER_TIMES_MIN checkpoints on.
   LEDGER_ACCOUNTS_WARN: 5_000, LEDGER_ACCOUNTS_PAGE: 9_000, LEDGER_CHECKPOINT_WARN_MS: 150, LEDGER_CHECKPOINT_PAGE_MS: 250, LEDGER_TIMES_MIN: 20,
-  PICTURES_OUT_MS: 10 * 60_000 }); // a check that heals within a retry or two is nothing to tell
+  PICTURES_OUT_MS: 10 * 60_000, DICTATION_OUT_MS: 10 * 60_000 }); // a check that heals within a retry or two is nothing to tell
 /** Alert counters whose rise is a warning, not a page: state the policy accepts for now but someone must act on. */
 // Provider module (outage drill): an outage or lost state pages (provider_request_failed, key_unauthorized,
 // route_down_slow, provider_state_write_failed); limits and record-matching problems warn. usage_record_fetch_failed
@@ -111,9 +124,10 @@ export const WARN_ALERTS = new Set([
   'topup_small_credits_full', 'topup_early_full', 'topup_address_half', 'topup_sum_unanswered',
   'measurement_admitted_by_rule', // R-P3: a provider release nobody at IDYL signed for is in use; said in full below
   'picture_route', 'picture_proof', 'pictures_off', // pictures inform, they never page; the models go on
+  'dictation_route', 'dictation_off', // the same for dictation
 ]);
 /** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
-export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_small_credits_full', 'topup_early_full']);
+export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_small_credits_full', 'topup_early_full']);
 /** Told to a person at every rise, once each: something to look at now, which may well be fine (alert-causes.mjs: CHECK NOW). */
 export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_token_day_high']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */
@@ -181,6 +195,12 @@ export function evaluateHealth(h, previous = null, now = h.at) {
     }
   }
   if (h.pictures?.on && !h.pictures.available && h.pictures.out_since != null && now - h.pictures.out_since > HEALTH_RULES.PICTURES_OUT_MS) warn(`pictures are not available now (${h.pictures.cause ?? 'other'})`);
+  if (h.dictation?.on) {
+    const out = (since) => since != null && now - since > HEALTH_RULES.DICTATION_OUT_MS;
+    const why = h.dictation.routes?.[0]?.cause ?? (h.dictation.routes?.[0]?.paused ? 'failing' : 'other');
+    if (out(h.dictation.out_since)) warn(`dictation is not available now (${why})`);
+    else if (out(h.dictation.reserve_since)) warn(`dictation runs on its reserve route (${why})`);
+  }
   if (h.ledger_load) {
     const { accounts = 0, checkpoints = 0, checkpoint_ms = null } = h.ledger_load;
     const ms = checkpoints >= HEALTH_RULES.LEDGER_TIMES_MIN ? checkpoint_ms : 0;

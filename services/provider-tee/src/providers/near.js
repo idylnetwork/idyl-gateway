@@ -25,6 +25,7 @@
 // image(handle, { prompt, size }, signal, { key }): one picture the same way (a route of kind 'image'): one POST, the whole answer
 // decrypted, a picture or nothing, then the same signature over the exact bytes.
 // recheck(evidenceBody, opts): the client's offline re-verification of one machine at the evidence's checked_at (R-K2).
+import { speechAt } from '../speech.js';
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import { prepareE2eeChatRequest, prepareE2eeV4Request, verifyModelResponse } from '@nearai/inference-sdk';
@@ -469,5 +470,8 @@ export function createModule({
     yield { type: 'final', usage: { input_tokens: 0, output_tokens: PICTURE.UNITS }, provider_request_id: id, proof: p.proof, ...(p.signer ? { signer: p.signer } : {}), hashes };
   }
 
-  return { name: 'near', check, chat, image };
+  /** One recording: NEAR's gateway enclave opens it (its body encryption refuses this endpoint), so the route is relay grade. */
+  const speech = (handle, req, signal, ctx) => speechAt({ request, url: `${handle.base}/audio/transcriptions`, upstream: handle.upstream, spki: handle.spki }, req, signal, ctx);
+
+  return { name: 'near', check, chat, image, speech };
 }

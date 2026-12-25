@@ -13,6 +13,7 @@
 import { ERR, P, openEnvelope, plainError, signEvidence, settlementFields } from './protocol.js';
 import { RequestFsm, S } from './state.js';
 import { pickRoute, publicCatalog, publicStatusOf, usesNativeTools, shownPrice, priceOf, dearer, rateLimitedOnly } from './routing.js';
+import { audioLength } from './audio-length.js';
 import { createCounters, createLogger, chatRefusal, OWN_REFUSALS } from './observe.js';
 import {
   REPLAY_WINDOW_MS,
@@ -21,11 +22,14 @@ import {
   DRAIN_MAX_MS,
   ABORT_READ_MAX_MS,
   PROVIDER_CALL_MAX_MS,
+  DICTATION_FIRST_MS,
+  DICTATION_TOTAL_MS,
   RENEWAL_WAIT_MS,
   JOURNAL_INTERVAL_MS,
   FRAME_BATCH_MS,
   ACCOUNT_REQUESTS_PER_MINUTE,
   ACCOUNT_CONCURRENT_REQUESTS,
+  DICTATION_LENGTH_MAX_S,
   REPLAY_CACHE_MAX,
   REPLAY_CACHE_MAX_BYTES,
   ACCOUNT_OPS_PER_MINUTE,
@@ -52,6 +56,7 @@ import { createGatewayProbe } from './gateway-probe.js';
 import { createRouteChoice } from './route-choice.js';
 import { createRouteSpeed, sampleTokens } from './route-speed.js';
 import { createFastCheck } from './fast.js';
+import { blameOf, recordingOf } from './dictation.js';
 import { acceptedOf } from './terms.js';
 
 const PROOFS = new Set(['valid', 'invalid', 'missing', 'channel_only']); // values a complete answer may carry (R-K1)
@@ -155,9 +160,10 @@ function bounded(promiseFn, ms, signal) {
  * @param {object} [o.ownStore]  a second replay-store.js (own dir and budget): the gateway's own refusals, so a
  *                               refusal flood never evicts chat records
  * @param {object} [o.pictures]  pictures.js: protocol v0.21 op image; none → unknown_op
+ * @param {object} [o.dictation]  dictation.js: protocol v0.22 op transcribe; none → unknown_op
  * @param {object} [o.topup]     topup/topup.js: crypto top-ups (protocol v0.12); none → topup.networks says enabled false
  */
-export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null }) {
+export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
     total: TOTAL_TIMEOUT_MS,
@@ -165,6 +171,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     abortRead: ABORT_READ_MAX_MS,
     plainTotal: PLAIN_TOTAL_TIMEOUT_MS,
     providerCall: PROVIDER_CALL_MAX_MS,
+    dictationFirst: DICTATION_FIRST_MS,
+    dictationTotal: DICTATION_TOTAL_MS,
     journal: JOURNAL_INTERVAL_MS,
     batch: FRAME_BATCH_MS,
     drainPause: DRAIN_PAUSE_MS,
@@ -506,7 +514,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     if (request.op === 'catalog') {
       const who = await catalogAccount(request.cred);
       const images = pictures ? await bounded(() => pictures.catalog(who.account), t.providerCall).catch(() => undefined) : undefined; // whatever is wrong with pictures: the models stay
-      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}) });
+      const speech = dictation ? await bounded(() => dictation.catalog(who.account), t.providerCall).catch(() => undefined) : undefined;
+      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}), ...(speech ? { dictation: speech } : {}) });
     }
     if (request.op.startsWith('login.')) return loginOnce(ctx);
 
@@ -521,10 +530,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
     const account = { id: auth.account_id, api_key_id: auth.api_key_id ?? null, via: request.cred?.kind, ...routingOf(auth) };
 
-    const picture = request.op === 'image';
-    if (picture && account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED); // only in our own apps, never with an API key
-    if (picture && !pictures) return refuseEarly(ctx, ERR.UNKNOWN_OP);
-    if (!picture && request.op !== 'chat') return opOnce(ctx, account);
+    // a picture or a recording: { of: its module, run }, only in our own apps, never with an API key
+    const piece = { image: { of: pictures, run: runPicture }, transcribe: { of: dictation, run: runDictation } }[request.op] ?? null;
+    if (piece && account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
+    if (piece && !piece.of) return refuseEarly(ctx, ERR.UNKNOWN_OP);
+    if (!piece && request.op !== 'chat') return opOnce(ctx, account);
 
     // R-G8: request_id already known → the recorded outcome and charge; nothing reserved or forwarded.
     const known = await ledger.lookup(ctx.requestId, account.id);
@@ -540,7 +550,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       return refuseEarly(ctx, ERR.ANCHOR);
     }
 
-    const offering = picture ? pictures.takes(request.payload) : catalog.get(request.payload.offering);
+    const offering = piece ? piece.of.takes(request.payload) : catalog.get(request.payload.offering);
     if (!offering) return refuseEarly(ctx, ERR.BAD_REQUEST);
 
     // R-G8: the same id while in flight → in progress (no await since the lookup and ownRefusal checks above)
@@ -548,9 +558,9 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const flying = chatInFlight.get(ctx.requestId);
     if (flying !== undefined) return refuseEarly(ctx, flying === account.id ? ERR.IN_PROGRESS : ERR.BAD_REQUEST, flying === account.id);
     chatInFlight.set(ctx.requestId, account.id);
-    if (picture) {
+    if (piece) {
       try {
-        return await runPicture(ctx, account);
+        return await piece.run(ctx, account);
       } finally {
         chatInFlight.delete(ctx.requestId);
       }
@@ -1011,7 +1021,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   async function runPicture(ctx, account) {
     const { fsm, out, sink, request, requestId } = ctx;
     const { payload } = request;
-    ctx.picture = true;
+    ctx.refusals = 'picture_refused';
     const ac = new AbortController();
     let cut = null;
     const abort = (why) => {
@@ -1122,6 +1132,194 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       leave?.();
       clearTimeout(totalTimer);
       clearTimeout(firstTimer);
+      cutters.delete(abort);
+      sink.offClose?.(onClose);
+    }
+  }
+
+  /**
+   * One recording to text (protocol v0.22 op `transcribe`): as a picture, with these differences.
+   *   - Up to two routes, one after the other (dictation.js routes): when the main one fails or is late, its request is aborted
+   *     and the reserve is asked, once. One reservation and one end, so one charge at most, whichever answered (an exception
+   *     to R-P1's one POST per request, for dictation alone).
+   *   - Its length is counted from its packets before anything is reserved or sent (audio-length.js); not readable or too long: refused.
+   *   - Charged only for a text that is delivered: no word understood, a file nobody can read, a failure: nothing.
+   *   - Neither the recording nor the text is written down or logged anywhere.
+   */
+  async function runDictation(ctx, account) {
+    const { fsm, out, sink, request, requestId } = ctx;
+    const { payload } = request;
+    ctx.refusals = 'dictation_refused';
+    const audio = recordingOf(payload.audio);
+    if (!audio) return refuseEarly(ctx, ERR.BAD_REQUEST);
+    let cut = null;
+    let current = new AbortController(); // of the attempt that runs now
+    let cutNow;
+    const gone = new Promise((resolve) => (cutNow = resolve));
+    const abort = (why) => {
+      if (why === 'client_disconnected' && ctx.forwarded) return;
+      cut ??= why;
+      current.abort();
+      cutNow(null);
+    };
+    const onClose = () => abort('client_disconnected');
+    const totalTimer = setTimeout(() => abort(ERR.TOTAL_TIMEOUT), t.dictationTotal);
+    let broken = false;
+    cutters.add(abort);
+    sink.onClose(onClose);
+    out.onBroken = (why) => (why === 'internal' ? (broken = true) : abort('client_disconnected'));
+    out.onFirstData = () => fsm.to(S.Streaming);
+    const leave = ownBlocked(account, request.issued_at) ? null : dictation.place(account.id);
+    let ended; // for its place (dictation.js place): whether the account may take the next one at once
+    try {
+      if (!leave) return await refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
+      const length = audioLength(audio.bytes, audio.type);
+      if (!length || length.seconds > DICTATION_LENGTH_MAX_S) {
+        counters.inc('dictation_failure', 'length');
+        ended = 'free';
+        return await refuseUnreserved(ctx, account, ERR.AUDIO_UNREADABLE);
+      }
+      let routes;
+      try {
+        routes = await Promise.race([bounded(() => dictation.routes(account), t.providerCall), gone]);
+      } catch {
+        routes = null;
+      }
+      if (!routes) return refuseEarly(ctx, ERR.INTERNAL);
+      if (!routes.length) return await refuseUnreserved(ctx, account, ERR.NO_ROUTE); // switched off, no route now, or none this account allows
+      const { price, offering } = dictation.spec;
+      if (payload.max_price !== undefined && price > payload.max_price) return refuseEarly(ctx, ERR.PRICE_CHANGED);
+      try {
+        const again = ledger.authenticate(request.cred); // G1 again, in the tick of the reservation (as a chat)
+        if (typeof again?.then === 'function') await again;
+      } catch (e) {
+        return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
+      }
+      if (draining || fenced) {
+        counters.inc('draining_refused');
+        return refuseEarly(ctx, ERR.ANCHOR);
+      }
+      const res = await reserve(ctx, account, { offering_id: offering.id, input_tokens: 0, max_tokens: P.DICTATION.UNITS, prices: { price_in: 0, price_out: price } });
+      if (!res) return;
+      fsm.to(S.RouteCheck);
+      const from = dictation.providers;
+      ctx.billed = NOTHING_BILLED; // until a text is out: what internalEnd charges
+      let code = ERR.PROVIDER_CHECK; // why there is no text; the last attempt's word stands
+      let made = false;
+      let final = null;
+      for (const [i, route] of routes.entries()) {
+        const reserveLeft = i + 1 < routes.length;
+        const ac = (current = new AbortController());
+        if (cut) break;
+        // the main route's time runs from here, its check included: the person waits for both
+        let late = false;
+        let lateNow;
+        const passed = new Promise((resolve) => (lateNow = resolve));
+        const timer = reserveLeft ? setTimeout(() => { late = true; ac.abort(); lateNow(null); }, t.dictationFirst) : null;
+        const ends = Promise.race([gone, passed]);
+        let it = null;
+        try {
+          let enclave = null;
+          try {
+            enclave = (await Promise.race([dictation.verify(route), ends]))?.[0] ?? null;
+          } catch {
+            enclave = null;
+          }
+          if (cut) break;
+          if (!enclave || late) {
+            code = ERR.PROVIDER_CHECK;
+            if (late) dictation.doubted(route); // nothing was sent: its check took too long
+            continue;
+          }
+          Object.assign(ctx, { route, enclave, accountId: account.id, providerKeyId: from.keyIdFor(route, account.id) });
+          ledger.markForwarded(requestId, { route_id: route.id, provider: route.provider, provider_key_id: ctx.providerKeyId });
+          if (ctx.forwarded) dictation.noteSwitch();
+          else fsm.to(S.Forwarding);
+          ctx.forwarded = true;
+          final = null;
+          it = from.chat(route, { kind: 'speech', audio }, ac.signal, enclave, { account_id: account.id, key_id: ctx.providerKeyId ?? undefined, input_tokens: 0 })[Symbol.asyncIterator]();
+          let error = null;
+          for (;;) {
+            let step;
+            try {
+              step = await Promise.race([it.next(), ends]);
+            } catch (e) {
+              error = e;
+              break;
+            }
+            if (!step || step.done || (!made && (cut || late))) break;
+            if (step.value?.type === 'final') final = step.value;
+            if (step.value?.type !== 'delta' || made || !P.isSpokenText(step.value.text)) continue;
+            clearTimeout(timer);
+            out.data({ text: step.value.text });
+            if (broken) throw new Error('dictation frame'); // not delivered: internalEnd, no charge
+            made = true;
+          }
+          if (made) {
+            ended = 'paid';
+            dictation.well(route);
+            dictation.noteDone(route);
+            break;
+          }
+          if (late || cut === ERR.TOTAL_TIMEOUT) {
+            counters.inc('dictation_failure', 'late');
+            ended = 'free';
+            if (length.sure) {
+              try { from.reportFirstTokenTimeout(route, { signal: ac.signal }); } catch { /* bookkeeping only */ }
+              dictation.failed(route);
+            } else dictation.doubted(route); // it may be longer than it says
+          }
+          if (cut) break;
+          if (late) {
+            code = ERR.FIRST_TOKEN_TIMEOUT;
+            continue;
+          }
+          if (!error) { // a whole answer without a word
+            dictation.well(route);
+            ended = 'free';
+            code = ERR.NOTHING_HEARD;
+            break;
+          }
+          const why = error?.recording === true ? 'long_text' : chatRefusal(error);
+          counters.inc('dictation_failure', why);
+          const blame = blameOf(error);
+          ended = blame === 'recording' ? 'free' : undefined;
+          if (blame === 'recording') {
+            dictation.well(route);
+            code = ERR.AUDIO_UNREADABLE;
+            break;
+          }
+          if (blame === 'route') dictation.failed(route);
+          code = error?.code === 'rate_limited' ? ERR.RATE_LIMITED : error?.code === 'unavailable' ? ERR.NO_ROUTE : refusedCode(why);
+        } finally {
+          clearTimeout(timer);
+          if (!made) ac.abort(); // the one before is over for certain when the next one is asked
+          Promise.resolve().then(() => it?.return?.()).catch(() => {}); // provider-tee gives the machine free
+        }
+      }
+      if (!made) {
+        if (cut === 'client_disconnected') ended = 'free';
+        const why = cut === ERR.TOTAL_TIMEOUT ? cut : cut ? ERR.INTERNAL : code;
+        if (!ctx.forwarded) return await refuseReserved(ctx, why);
+        fsm.to(S.Refused);
+        const s = await ledger.refuse({ request_id: requestId, reason: why, usage: NOTHING_BILLED });
+        ctx.ledgerEnded = true;
+        return refusedAfterAdmission(ctx, why, s);
+      }
+      // The text is out: it is paid. Its proof is the pinned channel, as for every relay answer of this kind.
+      ctx.billed = { input_tokens: 0, output_tokens: P.DICTATION.UNITS };
+      const proof = PROOFS.has(final?.proof) ? final.proof : 'missing';
+      const end = proof === 'invalid' || proof === 'missing' ? S.Unverified : S.Settled;
+      fsm.to(end);
+      try { from.reportProof(ctx.route, proof); } catch { /* bookkeeping only */ }
+      if (end === S.Unverified) alert('dictation_route');
+      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, proof, outcome: end === S.Unverified ? 'unverified' : 'settled', provider_request_id: null });
+      ctx.ledgerEnded = true;
+      counters.inc('dictations_made');
+      return answered(ctx, s, proof, buildEvidence(ctx, proof), null);
+    } finally {
+      leave?.(ended);
+      clearTimeout(totalTimer);
       cutters.delete(abort);
       sink.offClose?.(onClose);
     }
@@ -1243,7 +1441,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   function refusedAfterAdmission(ctx, code, s, record = true) {
     if (record) remember(ctx.requestId, { code });
     code = P.errorCodeFor(code, P.requestProto(ctx.request)); // recorded as it is, sent as the client's version knows it
-    counters.inc(ctx.picture ? 'picture_refused' : 'refused', code); // apart: a run of refused pictures is no outage of the models
+    counters.inc(ctx.refusals ?? 'refused', code); // apart: a run of refused pictures is no outage of the models
     counters.inc('ended', ctx.fsm.state);
     log('request_end', { state: ctx.fsm.state, reason: code });
     return ctx.out.end([
@@ -1261,7 +1459,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       // Evidence could not be signed (keys are in memory, so this should not happen). The grammar has no valid end
       // for an answer without evidence: the stream ends without a final frame and the client reports a cut. The
       // ledger already holds the settlement (R-B7); the result op answers with an internal error.
-      counters.inc(ctx.picture ? 'picture_refused' : 'refused', ERR.INTERNAL);
+      counters.inc(ctx.refusals ?? 'refused', ERR.INTERNAL);
       log('request_end', { state: ctx.fsm.state, reason: ERR.INTERNAL });
       return ctx.out.end([...frames, { t: 'settlement', ...settlementOut(ctx, { ...s, proof }) }]);
     }
@@ -1303,7 +1501,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       // The ledger could not record the end: the reservation stays held and R-B4 resolves it at the next boot.
     }
     if (!fsm.ended) fsm.state = streamed ? S.Settled : S.Refused; // the failed edge is not retried
-    counters.inc(ctx.picture ? 'picture_refused' : 'refused', ERR.INTERNAL);
+    counters.inc(ctx.refusals ?? 'refused', ERR.INTERNAL);
     if (!s) {
       counters.inc('ended', fsm.state);
       // No settlement to send. Before any data: one final error frame. After data the grammar has no end without a
@@ -1887,6 +2085,10 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     pictureTick: async () => {
       if (!draining && !fenced) await pictures?.tick();
     },
+    /** Dictation: the same for its two routes, and the try of a paused one. */
+    dictationTick: async () => {
+      if (!draining && !fenced) await dictation?.tick();
+    },
     /** Content-free state for health: E5 slow routes, R-G6 grace use, R-C1 catalog check, R-C3 fast offerings not offered (as of the last routeTick). */
     healthState() {
       return {
@@ -1898,6 +2100,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         cached_below_cost: catalog.cachedBelowCost?.length ?? 0,
         offerings_cost_unknown: catalog.costUnknown?.length ?? 0,
         ...(pictures ? { pictures: pictures.health() } : {}),
+        ...(dictation ? { dictation: dictation.health() } : {}),
         fast_withdrawn: [...fastWas].filter(([, is]) => !is).map(([id]) => id),
       };
     },

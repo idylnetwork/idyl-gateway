@@ -12,9 +12,12 @@
 //   tinfoil-code-digest: the SLSA provenance in collateral `runtime`: signed by a GitHub Actions run (Fulcio
 //     certificate: workflow, ref, OIDC issuer, repository and owner ids), logged in Rekor. The release tag is the one
 //     the signed config names, without its build suffix (config v0.15.9+gpu: tag v0.15.9).
+//     Tinfoil's router (kind `speech` routes) is judged under the same kind by its own release, in collateral `code`:
+//     routerReleaseOf. The two never mix: a model machine's release may not name the router's repository, and the
+//     router's may name nothing else.
 // Pure, no network, Electron-safe. Anything missing, doubled or unexpected → no release, so nothing is admitted.
 import crypto from 'node:crypto';
-import { RELEASE_RULE_KIND } from '../../idyl-protocol/src/lists.js';
+import { RELEASE_RULE_KIND, TINFOIL_ROUTER_IDENTITY } from '../../idyl-protocol/src/lists.js';
 
 const stop = (why) => {
   throw new Error(why);
@@ -99,10 +102,22 @@ function codeRelease(doc, f) {
   const c = f.runtime;
   if (c?.source !== 'endorsement' || c.digest !== f.codeDigest) stop('not_endorsed');
   const r = signedRelease(doc, 'runtime', c.digest);
-  if (r.subject !== c.name) stop('name');
+  if (r.subject !== c.name || c.repo === TINFOIL_ROUTER_IDENTITY.project) stop('name');
+  return { project: c.repo, version: c.tag, digest: c.digest, ...githubSigner(r) };
+}
+
+/** The router's release: the same provenance, for the document's `code` instead of a model machine's `runtime`. */
+function routerRelease(doc, f) {
+  const { project } = TINFOIL_ROUTER_IDENTITY;
+  if (f.configRepo !== project || f.config || f.runtime) stop('not_the_router');
+  const r = signedRelease(doc, 'code', f.codeDigest);
+  if (r.data.repo !== project || r.data.tag !== f.codeTag || r.data.digest !== f.codeDigest || r.subject !== 'tinfoil-deployment.json') stop('name');
+  return { project, version: f.codeTag, digest: f.codeDigest, ...githubSigner(r) };
+}
+
+function githubSigner(r) {
   const x = fulcioExtensions(r.cert);
   return {
-    project: c.repo, version: c.tag, digest: c.digest,
     san: r.cert.subjectAltName, issuer: x.get(FULCIO.issuer), ref: x.get(FULCIO.ref), project_id: x.get(FULCIO.repositoryId), owner_id: x.get(FULCIO.ownerId),
     log: r.log,
   };
@@ -122,6 +137,15 @@ export function releasesOf(doc, f) {
     }
   }
   return out;
+}
+
+/** The same for the router's document (verifyRouter, tinfoil.js): only its code digest exists. */
+export function routerReleaseOf(doc, f) {
+  try {
+    return { 'tinfoil-code-digest': routerRelease(doc, f) };
+  } catch {
+    return {};
+  }
 }
 
 /**

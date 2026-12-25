@@ -22,6 +22,9 @@ export const MEASUREMENT_KINDS = Object.freeze({
   phala: Object.freeze(['phala-gateway-compose', 'phala-gateway-os', 'phala-gateway-app', 'phala-gateway-kms']),
 });
 
+/** Tinfoil's router (routes of kind `speech`): its own code release is everything it runs; no config, no GPU. */
+export const ROUTER_KINDS = Object.freeze(['tinfoil-code-digest']);
+
 /**
  * G4 "protocol ≥ minimum": the lowest provider protocol versions IDYL accepts (each provider's attestation / body
  * encryption protocol, as named by that provider).

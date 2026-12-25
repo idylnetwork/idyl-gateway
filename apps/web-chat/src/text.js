@@ -105,20 +105,16 @@ export const dearerText = (name, is, was) => `${name} costs more now, per 1M tok
 
 /** Pictures in an answer (pictures.js). */
 export const PICTURES_NOTE = (price, n) => `A Standard or fast model can create a picture when you ask for one: ${price} each, at most ${n} in one answer. Pictures are kept with their conversation, in this browser only.`;
-export const picturesLine = (mode, price, n) => ({
-  tool: `Pictures: ask for one. ${price} each, up to ${n} per answer.`,
-  elsewhere: 'Pictures: with a Standard model.',
-  another: 'Pictures: with another Standard model.',
-  not_now: 'Pictures are not available right now.',
-}[mode] ?? '');
+export const PICTURES_AWAY = 'Pictures are not available right now.';
 /** The picture model, picked in the model list. */
 export const PICTURE_GROUP = Object.freeze({ title: 'Image generation', note: 'Your message is the prompt, the answer is one picture.' });
-export const pictureModelLine = (price) => `Your message is the prompt: ${price} for one picture. Earlier messages are not seen.`;
 export const PICTURE_EMPTY = 'Describe a picture. Each message makes one new picture, from that message alone.';
 export const PROMPT_TOO_LONG = (max) => `A picture’s description can have ${max.toLocaleString('en-US')} characters at most.`;
+/** Below a picture while it is made; late: after ten seconds. No guess when it comes. */
+export const PICTURE_MAKING = Object.freeze({ doing: 'Creating a picture', late: 'This one takes a while. Still connected.', stopping: 'Stopping' });
 /** Why there is no picture. p: a picture of a reply that is not done. */
 export const noPictureText = (p) => {
-  if (p.charge > 0) return 'The picture did not arrive complete.';
+  if (p.charge > 0) return p.stoppedBy === 'user' ? 'Picture stopped. It was already being made, so it is charged.' : 'The picture did not arrive complete.';
   if (p.state === 'stopped') return p.unsure ? 'Picture stopped. If it was already being made, it is still charged.' : 'Picture stopped. Not charged.';
   if (p.unsure) return 'The connection broke before the picture arrived. If it was already being made, it is still charged.';
   return `No picture. ${PICTURE_REFUSAL[p.error] ?? 'It could not be created.'} Not charged.`;

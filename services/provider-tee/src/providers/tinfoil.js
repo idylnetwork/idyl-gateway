@@ -16,6 +16,8 @@
 //      verified by NRAS v4 (src/nras.js);
 //   5. facts → G4 (evaluateMachine, packages/idyl-provider-verify/src/g4.js): measurements tinfoil-config-digest
 //      (R-P6: config digest pinned) and tinfoil-code-digest, checked against the AcceptedList.
+// A route of kind `speech` goes to Tinfoil's router enclave instead, because the model hosts take no connection from outside
+// (relay grade): the same steps for that one host, with verifyRouter and no GPU.
 // chat(): one POST over a fresh connection pinned to that SPKI; streaming; usage from the last chunk.
 import crypto from 'node:crypto';
 import { pqGet, pqRequest, readBody, pqFetch, BEFORE_WRITE_CODES } from '../pq-transport.js';
@@ -23,12 +25,16 @@ import { CheckFailed, ProviderError } from '../errors.js';
 import { attestGpus } from '../nras.js';
 import { upstreamBody, readChatStream, httpError, unreachableError, reportResponse } from '../openai-stream.js';
 import { PROOF } from '../constants.js';
-import { verifyDocument, defaultTinfoilVerifier, PROJECT_RE } from '../../../../packages/idyl-provider-verify/src/tinfoil.js';
+import { speechAt } from '../speech.js';
+import { TINFOIL_ROUTER_IDENTITY } from '../../../../packages/idyl-protocol/src/lists.js';
+import { verifyDocument, verifyRouter, defaultTinfoilVerifier, PROJECT_RE } from '../../../../packages/idyl-provider-verify/src/tinfoil.js';
 
-export { snpCpu, parseDocument, gpuEvidenceOf, verifyDocument } from '../../../../packages/idyl-provider-verify/src/tinfoil.js';
+export { snpCpu, parseDocument, gpuEvidenceOf, verifyDocument, verifyRouter } from '../../../../packages/idyl-provider-verify/src/tinfoil.js';
 
 export const CATALOG_URL = 'https://inference-gateway.tinfoil.sh/catalog';
 const HOST_RE = /^[a-z0-9-]+\.tinfoil\.containers\.tinfoil\.dev$/;
+/** The router's one public name. */
+export const ROUTER_HOST = 'inference.tinfoil.sh';
 const MAX_REPLICAS = 3;
 const MAX_HOSTS_TRIED = 12;
 const ATTESTATION_CONNECT_MS = 8_000;
@@ -74,7 +80,7 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
     return models;
   }
 
-  async function checkHost(host, project, ctx) {
+  async function checkHost(host, project, ctx, router = false) {
     const nonce = random(32);
     const at = ctx.now();
     let fetched;
@@ -85,19 +91,17 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
     }
     const facts = { machine: host, tls: { group: fetched.tls.group } };
     try {
-      const v = await verifyDocument(fetched.bytes, {
-        verifier: verifier ?? (await defaultTinfoilVerifier()),
+      const how = { verifier: verifier ?? (await defaultTinfoilVerifier()), nonce, when: new Date(at), tcbPolicy: ctx.tcbPolicy };
+      const v = router ? await verifyRouter(fetched.bytes, how) : await verifyDocument(fetched.bytes, {
+        ...how,
         project,
-        nonce,
-        when: new Date(at),
-        tcbPolicy: ctx.tcbPolicy,
         gpu: (arch, list, nonceHex) => nras({ nonce: nonceHex, arch, evidenceList: list, fetch, now: ctx.now }),
       });
       Object.assign(facts, v.facts, { nonce: { ...v.facts.nonce, at }, binding: v.tlsFp === fetched.tls.spki_sha256 });
       return {
         facts,
         handle: { host, spki: v.tlsFp, upstream: null },
-        data: { host, project, nonce: hex(nonce), document: Buffer.from(fetched.bytes).toString('base64'), nras: v.gpuTokens, ...(v.gpuKeys ? { nras_keys: v.gpuKeys } : {}), ...(v.gpuCrl ? { nras_crl: v.gpuCrl } : {}) },
+        data: { host, project, nonce: hex(nonce), document: Buffer.from(fetched.bytes).toString('base64'), ...(router ? {} : { nras: v.gpuTokens }), ...(v.gpuKeys ? { nras_keys: v.gpuKeys } : {}), ...(v.gpuCrl ? { nras_crl: v.gpuCrl } : {}) },
       };
     } catch (e) {
       return { error: e instanceof CheckFailed ? e : new CheckFailed('internal', 'verify_error'), facts };
@@ -107,6 +111,13 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
   return {
     name: 'tinfoil',
     async check(route, ctx) {
+      if (route.kind === 'speech') {
+        if (route.project !== TINFOIL_ROUTER_IDENTITY.project) throw new CheckFailed('measurement', 'project_not_pinned');
+        const r = await checkHost(ROUTER_HOST, route.project, ctx, true);
+        if (!r) throw new CheckFailed('fetch', 'router_unreachable');
+        if (r.handle) r.handle.upstream = route.upstream_model;
+        return { machines: [r] };
+      }
       const models = await loadCatalog(ctx.now());
       const m = models.get(route.upstream_model);
       if (!m) throw new CheckFailed('fetch', 'model_not_in_catalog');
@@ -176,6 +187,8 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
         yield { type: 'final', usage: state.usage ?? undefined, provider_request_id: state.id, finish_reason: state.finish, proof: PROOF.CHANNEL_ONLY, hashes: { response_sha256: hash } };
       })();
     },
+
+    speech: (handle, req, signal, ctx) => speechAt({ request, url: `https://${handle.host}/v1/audio/transcriptions`, upstream: handle.upstream, spki: handle.spki }, req, signal, ctx),
 
     /**
      * R-B4 (b), policy 2026-12-15 (9): the provider's usage record for one forwarded request, matched by key +
