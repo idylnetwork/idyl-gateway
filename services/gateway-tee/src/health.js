@@ -37,7 +37,15 @@ export function ruleAdmissionsOf(list) {
     .map((x) => ({ route: enumOr(x.route), kind: x.kind, project: name(x.project, /^(?:tinfoil-inference|tinfoilsh)\/[A-Za-z0-9][A-Za-z0-9._-]*$/), version: name(x.version, /^v?\d[A-Za-z0-9.+_-]*$/), measurement: x.measurement, at: x.at }));
 }
 
-export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, startedAt = null, now = Date.now }) {
+/** Pictures (pictures.js): { on, available, reason?, cause?, out_since, last_failure? }, or { off: why } when a boot left them off. Same rules. */
+function picturesHealth({ pictures: p, ...rest }, off) {
+  if (off) return { ...rest, pictures: { off: enumOr(off) } };
+  if (!p) return rest;
+  const lf = lastFailureOf(p.last_failure);
+  return { ...rest, pictures: { on: p.on === true, available: p.available === true, ...(p.reason ? { reason: enumOr(p.reason) } : {}), ...(p.cause ? { cause: enumOr(p.cause) } : {}), out_since: Number.isSafeInteger(p.out_since) ? p.out_since : null, ...(lf ? { last_failure: lf } : {}) } };
+}
+
+export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, startedAt = null, now = Date.now }) {
   const d = providers?.describe?.() ?? null;
   let tls = null;
   try {
@@ -72,7 +80,7 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     tls,
     // E5 routes down for slowness (provider-tee's describe().slow_routes), R-G6 last answer from a machine in TCB
     // grace, R-C1 offerings with a route left out by the boot price check, or with a route of unknown cost
-    ...(gateway.healthState?.() ?? {}),
+    ...picturesHealth(gateway.healthState?.() ?? {}, picturesOff),
     ...(topup ? { topup } : {}), // crypto top-ups: { state, since, last_ok_at, full_since, credited_hour, credited_day, largest_day, taken_back_day, day_limit (null: none), take_back_limit, holds, queued, rechecks, paused } (topup.js health)
     ...(ledger.load ? { ledger_load: ledger.load() } : {}), // { accounts, state_kb, checkpoints, checkpoint_ms, checkpoint_max_ms } (ledger.js load)
     memory: { heap_mb: Math.round(process.memoryUsage().heapUsed / 2 ** 20), tables: gateway.memory?.() ?? null },
@@ -86,7 +94,8 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
 export const HEALTH_RULES = Object.freeze({ LIST_EXPIRY_WARN_MS: 48 * 3_600_000, TLS_EXPIRY_WARN_MS: 14 * 86_400_000, NAME_WITHOUT_CERT_WARN_MS: 24 * 3_600_000, REFUSAL_SPIKE: 10, TCB_GRACE_WARN_MS: 24 * 3_600_000, TOPUP_DOWN_PAGE_MS: 30 * 60_000, TOPUP_FULL_PAGE_MS: 6 * 3_600_000, TOPUP_DAY_WARN: 25, TOPUP_DAY_PAGE: 60,
   // The ledger writes its whole state at every checkpoint. Measured on one CPU: 0.1 s with 5,000 accounts, fine; 0.25 s with 10,000,
   // people notice; 0.5 s with 20,000, too slow. The time counts from LEDGER_TIMES_MIN checkpoints on.
-  LEDGER_ACCOUNTS_WARN: 5_000, LEDGER_ACCOUNTS_PAGE: 9_000, LEDGER_CHECKPOINT_WARN_MS: 150, LEDGER_CHECKPOINT_PAGE_MS: 250, LEDGER_TIMES_MIN: 20 });
+  LEDGER_ACCOUNTS_WARN: 5_000, LEDGER_ACCOUNTS_PAGE: 9_000, LEDGER_CHECKPOINT_WARN_MS: 150, LEDGER_CHECKPOINT_PAGE_MS: 250, LEDGER_TIMES_MIN: 20,
+  PICTURES_OUT_MS: 10 * 60_000 }); // a check that heals within a retry or two is nothing to tell
 /** Alert counters whose rise is a warning, not a page: state the policy accepts for now but someone must act on. */
 // Provider module (outage drill): an outage or lost state pages (provider_request_failed, key_unauthorized,
 // route_down_slow, provider_state_write_failed); limits and record-matching problems warn. usage_record_fetch_failed
@@ -101,9 +110,10 @@ export const WARN_ALERTS = new Set([
   'topup_service_down', 'topup_events_gap', 'topup_key_missing', 'topup_duplicate', 'topup_correction_unmatched', 'topup_paused', 'topup_resumed', 'topup_token_live', 'topup_token_off', 'topup_bonus_corrected',
   'topup_small_credits_full', 'topup_early_full', 'topup_address_half', 'topup_sum_unanswered',
   'measurement_admitted_by_rule', // R-P3: a provider release nobody at IDYL signed for is in use; said in full below
+  'picture_route', 'picture_proof', 'pictures_off', // pictures inform, they never page; the models go on
 ]);
 /** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
-export const NOTICE_ALERTS = new Set(['topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_small_credits_full', 'topup_early_full']);
+export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_small_credits_full', 'topup_early_full']);
 /** Told to a person at every rise, once each: something to look at now, which may well be fine (alert-causes.mjs: CHECK NOW). */
 export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_token_day_high']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */
@@ -170,6 +180,7 @@ export function evaluateHealth(h, previous = null, now = h.at) {
       if (percent >= HEALTH_RULES.TOPUP_DAY_WARN) (percent >= HEALTH_RULES.TOPUP_DAY_PAGE ? page : warn)(`crypto top-ups: ${percent} % of the day's limit ${what} in 24 hours: compare with the chain, topup-pause if it is not real`);
     }
   }
+  if (h.pictures?.on && !h.pictures.available && h.pictures.out_since != null && now - h.pictures.out_since > HEALTH_RULES.PICTURES_OUT_MS) warn(`pictures are not available now (${h.pictures.cause ?? 'other'})`);
   if (h.ledger_load) {
     const { accounts = 0, checkpoints = 0, checkpoint_ms = null } = h.ledger_load;
     const ms = checkpoints >= HEALTH_RULES.LEDGER_TIMES_MIN ? checkpoint_ms : 0;

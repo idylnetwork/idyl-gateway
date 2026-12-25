@@ -109,7 +109,7 @@ export function emptyState() {
     reservations: {}, // request_id → Reservation (state 'held' only; ended ones become records)
     records: {}, // request_id → RequestRecord
     tasks: {}, // task_id → AgentTask
-    payment_events: {}, // event_id → { account_id, amount, applied_at, before_final?: true, asked_back?: { at, by }, taken_back?: [{ amount, at, by }] }   (R-B8); beside it topups_paused_at?: ms, topups_clock_doubt?: true, topup_token?: { mint, program, decimals, logo, state, … } (setTopupToken); own_token?: true, and `bonus:<event_id>` beside it with bonus: { bps, promo_bps, promo_paid }
+    payment_events: {}, // event_id → { account_id, amount, applied_at, before_final?: true, asked_back?: { at, by }, taken_back?: [{ amount, at, by }] }   (R-B8); beside it topups_paused_at?: ms, topups_clock_doubt?: true, topup_token?: { mint, program, decimals, logo, state, … } (setTopupToken), pictures?: { on, … } (setPictures); own_token?: true, and `bonus:<event_id>` beside it with bonus: { bps, promo_bps, promo_paid }
     recoveries: {}, // request_id → pending R-B4 (b) recovery
     margins: {}, // offering_id → input margin permille, raised after a loss (I4)
     tail_factors: {}, // route_id → R-B4 (c) tail factor permille, raised by R-B6
@@ -121,7 +121,7 @@ export function emptyState() {
 
 /** R-B7 settlement content; shape of idyl-protocol v0 frames.js SETTLEMENT_FIELDS. */
 function settlementOf(rec) {
-  const out = { request_id: rec.request_id, charge: rec.amount, quota_after: 0, balance_after: rec.balance_after, proof: rec.proof, usage: { tokens_in: rec.tokens_in, tokens_out: rec.tokens_out, source: rec.usage_source, ...(rec.tokens_cached > 0 ? { tokens_cached: rec.tokens_cached } : {}) } };
+  const out = { request_id: rec.request_id, charge: rec.amount, quota_after: 0, balance_after: rec.balance_after, proof: rec.proof, usage: { tokens_in: rec.tokens_in, tokens_out: rec.tokens_out, source: rec.usage_source, ...(rec.tokens_cached > 0 ? { tokens_cached: rec.tokens_cached } : {}), ...(rec.images > 0 ? { images: rec.images } : {}) } };
   if (rec.task_after) out.task = { ...rec.task_after }; // the agent task after this charge (R-A2)
   return out;
 }
@@ -900,6 +900,7 @@ export class Ledger {
         price_out: prices.price_out,
         ...cachedPriceField(prices),
         margin_permille: margin,
+        ...(offering.kind === 'image' ? { images: 1 } : {}), // one picture: 1M output units at price_out; all of it or nothing is charged
         started_at: this.now(),
         state: 'held',
       };
@@ -1075,8 +1076,10 @@ export class Ledger {
         provider: j?.provider ?? null,
         provider_key_id: j?.provider_key_id ?? null,
         provider_request_id: prid,
-        tokens_in: c.usage?.input_tokens ?? 0,
-        tokens_out: c.usage?.output_tokens ?? 0,
+        // a picture is no tokens: how many were made, and only when one was
+        tokens_in: res.images ? 0 : c.usage?.input_tokens ?? 0,
+        tokens_out: res.images ? 0 : c.usage?.output_tokens ?? 0,
+        ...(res.images && c.usage?.output_tokens > 0 ? { images: res.images } : {}),
         ...(c.usage_source === 'provider' ? cachedField(c.usage) : {}),
         usage_source: c.usage_source,
         amount: c.charge,
@@ -1414,6 +1417,8 @@ export class Ledger {
 
   /** R-B4: (a) never forwarded → all; (b) provider record → exactly that; (c) VM lived, measured → journal bound; (d) none. */
   #refundRule(info, prices) {
+    // A picture the restart cut never reached the person: nothing is charged, whatever the provider made.
+    if (prices.images) return { rule: 'a', charge: 0, usage: null, source: 'reservation' };
     if (!info.forwarded) return { rule: 'a', charge: 0, usage: null, source: 'reservation' };
     let implausible = false;
     if (info.record && typeof info.record === 'object') {
@@ -1796,6 +1801,18 @@ export class Ledger {
     });
     await this.#anchored(seq);
     return this.topupToken();
+  }
+
+  /** The operator's setting for pictures (gateway, pictures.js, which checks every value), or null while never set (then they are off). */
+  pictures() {
+    return structuredClone(this.committed.pictures ?? null);
+  }
+  async setPictures(setting) {
+    if (typeof setting?.on !== 'boolean') throw new LedgerError('bad_request', 'pictures');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const { seq } = this.#mutate((s) => { s.pictures = structuredClone(setting); });
+    await this.#anchored(seq);
+    return this.pictures();
   }
 
   /**
@@ -2331,7 +2348,7 @@ export class Ledger {
     return {
       entries: page.map((r) => ({
         request_id: r.request_id, offering_id: r.offering_id ?? null, started_at: r.started_at, finished_at: r.finished_at,
-        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
+        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, ...(r.images > 0 ? { images: r.images } : {}), amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
         refund_pending: r.refund_rule === 'pending',
       })),
       next,

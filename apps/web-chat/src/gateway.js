@@ -153,6 +153,8 @@ export function createWebGateway({ config, origin = globalThis.location?.origin,
     get record() { return record; },
     op,
     chat: (payload, { credential, signal, requestId } = {}) => client.call('chat', payload, { credential, signal, ...(requestId ? { requestId } : {}) }),
+    /** One picture (op image) → the same iterator. */
+    image: (payload, { credential, signal } = {}) => client.call('image', payload, { credential, signal }),
     result: (requestId, { credential, signal, taskId } = {}) => client.call('result', { request_id: requestId }, { credential, signal, ...(taskId ? { taskId } : {}) }),
   };
 }

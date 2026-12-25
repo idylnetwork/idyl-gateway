@@ -3,8 +3,10 @@
 // a string can never become HTML). Answers render with Desktop's Markdown renderer (markdown.js, a byte-identical
 // copy). The sign-in stays in this browser until the gateway ends it, or in this tab only (session.js); never a cookie.
 import { createWebGateway } from './gateway.js';
-import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan } from './chat.js';
-import { openHistory, memoryHistory, titleOf } from './history.js';
+import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan, nothingCame } from './chat.js';
+import { mergeMessages, openHistory, memoryHistory, titleOf } from './history.js';
+import { openPictures, memoryPictures } from './picture-store.js';
+import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
 import { h, mark, $, fmtMicro, scoreBadge, installTips, installInputMark, focusAfterMouse } from './dom.js';
@@ -38,7 +40,7 @@ const state = {
   stay: false, // signed out in this tab: another tab's sign-in is offered, never taken unasked
   balanceAt: null, balanceOld: false, balanceAsked: 0, // when the balance was read last; the last try failed; when that was
   unsaid: null, // why it did not say: the code of the last read of login.methods that failed
-  history: null, kept: new Set(), convs: [], conv: null, pref: { offering: null, effort: null, cap: DEFAULT_CAP }, abort: null,
+  history: null, pictures: null /* where they are kept */, seen: new Map() /* picture id → { bytes, type, src } of the open conversation */, kept: new Set(), wrote: new Set() /* ids of the messages written in this tab */, dropped: new Set() /* and taken back */, elsewhere: new Set() /* answers another tab is writing */, convs: [], conv: null, pref: { offering: null, effort: null, cap: DEFAULT_CAP }, abort: null,
 };
 
 const credential = () => (state.session && state.session.expires_at > Date.now() ? { kind: 'session', value: state.session.session } : null);
@@ -65,6 +67,9 @@ export async function start({ config, root = document.body }) {
   state.gateway = createWebGateway({ config });
   state.stored = await openHistory();
   state.history = keepHistory() ? state.stored : memoryHistory();
+  state.storedPictures = await openPictures();
+  state.pictures = keepHistory() ? state.storedPictures : memoryPictures();
+  if (state.stored.persistent) state.storedPictures.sweep(async (id) => (await state.stored.get(id)) !== null).catch(() => { /* the next start */ });
   state.session = loadSession();
   if (!state.session && wasUnsure()) state.leftText = T.SIGN_OUT_UNSURE; // reloaded before the gateway answered
   tellTabs = followTabs({
@@ -78,7 +83,7 @@ export async function start({ config, root = document.body }) {
   state.view = createAccountView({
     api: state.api,
     actions: {
-      signOut, signedOut: (text = T.refusalText('auth_failed'), everywhere = false) => leaveAccount(text, { everywhere }), signInKept: () => !state.session?.tab, openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory,
+      signOut, signedOut: (text = T.refusalText('auth_failed'), everywhere = false) => leaveAccount(text, { everywhere }), signInKept: () => !state.session?.tab, openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory, wantPictures, setWantPictures,
       setAccount: (a) => { state.account = a; renderTop(); },
       setTopup: (on) => { state.topup = on; }, // drawn with the account, which comes right after
       setOfferings: (list) => { takeOfferings(list); renderComposer(); },
@@ -94,6 +99,7 @@ export async function start({ config, root = document.body }) {
   // The page's own first screen gives way to the same one; the animation goes on where it was.
   const began = orbit(root)?.startTime ?? null;
   root.replaceChildren(shell(config));
+  watchThread();
   const now = orbit(root);
   if (now && began !== null) now.startTime = began;
   if (await removeServiceWorkers()) return; // reloading without the worker
@@ -151,19 +157,42 @@ async function setKeepHistory(on, box) {
   if (!on) {
     if (!globalThis.confirm('Stop keeping conversations in this browser? Every conversation kept here is deleted now; new ones last until you close this tab.')) { box.checked = true; return; }
     const mem = memoryHistory();
-    for (const c of id ? await state.stored.list(id) : []) await mem.put(c);
+    const memPictures = memoryPictures();
+    for (const c of id ? await state.stored.list(id) : []) {
+      await mem.put(c);
+      for (const p of await state.storedPictures.of(c.id)) await memPictures.put(p);
+    }
     await state.stored.clear();
+    await state.storedPictures.clear();
     state.history = mem;
+    state.pictures = memPictures;
     try { globalThis.localStorage.setItem(KEEP_KEY, 'off'); } catch { /* this tab only */ }
   } else {
-    for (const c of id ? await state.history.list(id) : []) await state.stored.put(c);
+    for (const c of id ? await state.history.list(id) : []) {
+      await state.stored.put(c);
+      for (const p of await state.pictures.of(c.id)) await state.storedPictures.put(p).catch(() => { /* no room: the conversation without it */ });
+    }
     state.history = state.stored;
+    state.pictures = state.storedPictures;
     try { globalThis.localStorage.removeItem(KEEP_KEY); } catch { /* this tab only */ }
   }
   const convs = id ? await state.history.list(id) : [];
   if (state.session?.account_id !== id) return; // signed out meanwhile
   state.convs = convs;
   renderSide();
+}
+
+const PICTURES_KEY = 'idyl.web.pictures';
+let picturesHere = null; // this tab's own word, only when the browser would not keep it
+/** Read each time: another tab may have turned it off. */
+function wantPictures() {
+  if (picturesHere !== null) return picturesHere;
+  try { return globalThis.localStorage.getItem(PICTURES_KEY) !== 'off'; } catch { return true; }
+}
+function setWantPictures(on) {
+  picturesHere = null;
+  try { if (on) globalThis.localStorage.removeItem(PICTURES_KEY); else globalThis.localStorage.setItem(PICTURES_KEY, 'off'); } catch { picturesHere = on; }
+  renderComposer();
 }
 
 /**
@@ -174,9 +203,12 @@ async function setKeepHistory(on, box) {
 function takeOfferings(list) {
   state.offerings = list;
   const keep = state.pref.chosen || state.conv;
-  if (!list.some((o) => o.id === state.pref.offering && (keep || o.available))) state.pref.offering = list.find((o) => o.available)?.id ?? null;
+  if (!(keep && isPictureModel(state.pref.offering)) && !list.some((o) => o.id === state.pref.offering && (keep || o.available))) state.pref.offering = list.find((o) => o.available)?.id ?? null;
 }
-const picked = () => state.offerings.find((o) => o.id === state.pref.offering);
+/** The picture model is in the list while the operator has pictures switched on; grey while they are not available. */
+const isPictureModel = (id) => id === state.api.images()?.offering;
+const picked = () => state.offerings.find((o) => o.id === state.pref.offering) ?? (state.catalogRead && isPictureModel(state.pref.offering) ? pictureModel(state.api.images()) : undefined);
+const direct = () => picked()?.kind === 'picture';
 
 /** The catalog; signed in, with the prices of the routes this account may use. */
 const readCatalog = async () => ({ offerings: await state.api.catalog() });
@@ -191,7 +223,7 @@ async function refreshCatalog() {
   }
   const read = (state.refreshing = { session, done: null });
   read.done = readCatalog().then(({ offerings }) => {
-    const text = JSON.stringify(offerings.map((o) => ({ ...o, routes: undefined }))); // not the measured speeds
+    const text = JSON.stringify([state.api.images(), ...offerings.map((o) => ({ ...o, routes: undefined }))]); // not the measured speeds
     if (state.session !== session || text === state.catalogText) return;
     state.catalogText = text;
     takeOfferings(offerings);
@@ -445,6 +477,12 @@ function shell(config) {
   const order = Object.keys(labels);
   const presentChoices = () => {
     model.title = model.selectedOptions[0]?.textContent || 'Model';
+    if (effortWrap.classList.contains('is-size')) { // the picture model: the shapes as they are
+      effortWrap.hidden = !effort.options.length;
+      effort.disabled = false;
+      effortWrap.title = 'Shape of the picture';
+      return;
+    }
     const levels = Array.from(effort.options, (o) => o.value).filter(Boolean);
     effortWrap.hidden = !model.value;
     effort.disabled = !levels.length;
@@ -565,6 +603,7 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   state.topup = null;
   state.unsaid = null; // the card asks again
   state.conv = null;
+  state.seen.clear();
   state.convs = [];
   state.view.forget();
   state.offerings = []; // the prices are this account's
@@ -811,6 +850,7 @@ async function deleteConv(conv) {
   let convs;
   try {
     await state.history.remove(conv.id);
+    await state.pictures.removeOf(conv.id);
     convs = await state.history.list(session.account_id);
   } catch { return notice(T.NOT_SAVED); }
   if (state.session !== session) return; // signed out meanwhile
@@ -823,16 +863,19 @@ async function deleteConv(conv) {
 async function openConv(id) {
   if (state.abort) return notice(T.STILL_ANSWERING);
   const { session } = state;
+  // Before the conversation is read: an answer that ends in between is then in it. A new chat waits for nothing: what is sent at once goes into it.
+  const held = id ? await answersHeld() : null;
   const conv = id ? await state.history.get(id) : null;
   if (state.session !== session) return; // signed out meanwhile
+  if (state.conv?.id !== id) state.seen.clear();
   state.conv = conv;
   if (conv) state.kept.add(conv.id);
-  // Kept while its answer was still coming in, and the page was closed: that answer was cut off.
-  for (const m of conv?.messages ?? []) if (m.pending) Object.assign(m, { pending: false, error: 'cut', label: 'cut' });
+  if (conv) othersAnswers(conv, conv.messages, held);
   if (state.conv) {
-    state.pref.offering = !state.catalogRead || state.offerings.some((o) => o.id === state.conv.offering) ? state.conv.offering : state.pref.offering;
+    state.pref.offering = !state.catalogRead || isPictureModel(state.conv.offering) || state.offerings.some((o) => o.id === state.conv.offering) ? state.conv.offering : state.pref.offering;
     state.pref.effort = state.conv.effort ?? null; // null = Auto: never the last conversation's effort
   }
+  following = true;
   renderSide();
   renderThread();
   renderComposer();
@@ -843,6 +886,60 @@ function newConv(text) {
   return { id: globalThis.crypto.randomUUID(), accountId: state.session.account_id, title: titleOf(text), createdAt: now, updatedAt: now, offering: state.pref.offering, effort: state.pref.effort, capMicro: state.pref.cap, messages: [] };
 }
 
+// An answer kept while it is still coming in: the tab that writes it holds a lock of its name until it is kept whole. A closed page lets go of it.
+const LOCK = 'idyl-answer-';
+const holding = new Map(); // message id → { there, letGo }
+/** Resolves when the lock is there (or the browser has none). */
+function holdAnswer(id) {
+  if (!globalThis.navigator.locks) return Promise.resolve();
+  if (!holding.has(id)) {
+    const h = {};
+    const done = new Promise((resolve) => { h.letGo = resolve; });
+    h.there = new Promise((there) => { globalThis.navigator.locks.request(LOCK + id, () => { there(); return done; }).catch(there); });
+    holding.set(id, h);
+  }
+  return holding.get(id).there;
+}
+function releaseAnswer(id) { holding.get(id)?.letGo(); holding.delete(id); }
+/** (message) → whether a tab is writing it now. Without locks: whether it is recent. */
+async function answersHeld() {
+  const all = await globalThis.navigator.locks?.query().catch(() => null);
+  const names = all && new Set(all.held.map((l) => l.name));
+  return (m) => (names ? names.has(LOCK + m.id) : Date.now() - m.at < 10 * 60_000);
+}
+let elsewhereTimer = null;
+/** Answers among these that this tab is not writing: another tab does (looked at again until it is done), or the page was closed and it was cut off. */
+function othersAnswers(conv, messages, isHeld) {
+  clearTimeout(elsewhereTimer);
+  state.elsewhere.clear();
+  for (const m of messages) {
+    if (!m.pending) continue;
+    if (isHeld(m)) { state.elsewhere.add(m.id); continue; }
+    Object.assign(m, { pending: false, error: 'cut', label: 'cut' });
+    for (const p of m.pictures ?? []) if (p.state === 'making') Object.assign(p, { state: 'failed', unsure: true });
+  }
+  if (state.elsewhere.size) elsewhereTimer = setTimeout(() => readOthers(conv).catch(() => { /* the next opening */ }), 1000);
+}
+async function readOthers(conv) {
+  const isHeld = await answersHeld();
+  const kept = await state.history.get(conv.id);
+  if (state.conv !== conv) return;
+  if (state.abort) { elsewhereTimer = setTimeout(() => readOthers(conv).catch(() => {}), 1000); return; } // merged when this tab's answer is kept
+  const before = state.elsewhere.size;
+  if (kept) Object.assign(conv, merged(kept, conv));
+  else { // taken back or deleted there
+    conv.messages = conv.messages.filter((m) => !m.pending);
+    notice(T.DELETED_ELSEWHERE);
+  }
+  othersAnswers(conv, conv.messages, isHeld);
+  if (state.elsewhere.size !== before) renderThread();
+}
+/** The conversation as this tab has it, with what another tab wrote. */
+function merged(kept, conv) {
+  const spent = kept.taskId === conv.taskId ? { taskSpent: Math.max(kept.taskSpent || 0, conv.taskSpent || 0) } : {};
+  return { ...conv, ...spent, pinnedAt: kept.pinnedAt, messages: mergeMessages(kept.messages, conv.messages, state) };
+}
+
 /** Keeps the conversation. One that was kept before is only changed, never brought back after a delete in another tab. */
 async function keep(conv) {
   conv.updatedAt = Date.now();
@@ -851,7 +948,16 @@ async function keep(conv) {
     state.kept.add(conv.id);
     return true;
   }
-  return await state.history.update(conv.id, (old) => ({ ...conv, pinnedAt: old.pinnedAt })) !== null;
+  const isHeld = await answersHeld();
+  let next = null;
+  if (await state.history.update(conv.id, (old) => (next = merged(old, conv))) === null) return false;
+  // What came from the other tab is shown and sent along from here on. Messages this tab added while it was being kept stay.
+  const here = new Set(next.messages.map((m) => m.id));
+  conv.messages = [...next.messages, ...conv.messages.filter((m) => state.wrote.has(m.id) && !state.dropped.has(m.id) && !here.has(m.id))];
+  conv.pinnedAt = next.pinnedAt;
+  if (conv.taskId === next.taskId) conv.taskSpent = Math.max(conv.taskSpent || 0, next.taskSpent || 0);
+  if (state.conv === conv) othersAnswers(conv, conv.messages.filter((m) => !state.wrote.has(m.id)), isHeld);
+  return true;
 }
 
 async function save(conv) {
@@ -863,7 +969,7 @@ async function save(conv) {
 async function deleteAll() {
   if (state.abort) return notice(T.STILL_ANSWERING); // it would be saved again when it ends
   if (!globalThis.confirm('Delete every conversation kept in this browser? This cannot be undone.')) return;
-  try { await state.history.clear(); } catch { return notice(T.NOT_SAVED); }
+  try { await state.history.clear(); await state.pictures.clear(); } catch { return notice(T.NOT_SAVED); }
   state.convs = [];
   await openConv(null);
   if (!$('#view-chat').hidden) $('#prompt').focus();
@@ -877,18 +983,37 @@ function renderThread() {
     t.replaceChildren(h('div', { class: 'wc-empty' },
       h('h2', { class: 'wc-empty-title' }, 'Private chat, ', h('em', { text: 'sealed' }), ' to a verified gateway.'),
       h('p', { class: 'muted', text: T.EMPTY_TEXT }),
-      h('div', { class: 'wc-examples' }, T.EXAMPLE_PROMPTS.map((p) => h('button', { type: 'button', class: 'wc-example', onclick: () => { const ta = $('#prompt'); ta.value = p; ta.focus(); }, text: p })))));
+      direct() ? h('p', { class: 'muted', id: 'picture-empty', text: T.PICTURE_EMPTY }) : h('div', { class: 'wc-examples' }, T.EXAMPLE_PROMPTS.map((p) => h('button', { type: 'button', class: 'wc-example', onclick: () => { const ta = $('#prompt'); ta.value = p; ta.focus(); }, text: p })))));
     return;
   }
   const open = new Set([...t.querySelectorAll('.wc-think[open]')].map((el) => el.closest('[data-id]').dataset.id)); // stays as the reader left it
+  const at = t.scrollTop;
   t.replaceChildren(...conv.messages.map((m) => messageEl(m, open.has(m.id))));
-  t.scrollTop = t.scrollHeight;
+  if (following) toEnd(true); else t.scrollTop = at;
+}
+
+// The list stays at its end, also when it gets smaller (keyboard, a longer text in the box), until the person scrolls up in it.
+let following = true;
+/** all: on a very low window the page around the list scrolls too (web-chat.css). */
+function toEnd(all = false) {
+  if ($('#view-chat').hidden) return;
+  for (const s of all ? ['#thread', '.wc-main', '.wc-app'] : ['#thread']) { const el = $(s); if (el) el.scrollTop = el.scrollHeight; }
+}
+function watchThread() {
+  const t = $('#thread');
+  t.addEventListener('scroll', () => { following = t.scrollHeight - t.scrollTop - t.clientHeight < 40; }, { passive: true });
+  new ResizeObserver(() => {
+    if (!t.clientHeight) return; // another section is open
+    t.style.setProperty('--thread-h', `${t.clientHeight}px`); // a picture and the row below it fit into the list
+    if (following && state.conv) toEnd(true);
+  }).observe(t);
 }
 
 const seconds = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
 /** What a pending answer is doing now, with the time it has taken. */
-const pendingWord = (m) => (m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
-const pendingTime = (m) => (m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
+const making = (m) => m.pictures?.find((p) => p.state === 'making');
+const pendingWord = (m) => (making(m) ? 'Creating a picture' : m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
+const pendingTime = (m) => (making(m) ? ` ${seconds(Date.now() - making(m).startedAt)}` : m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
 const pendingEl = (m) => h('span', { class: 'wc-pending', 'aria-live': 'off' }, h('span', {}, h('span', { class: 'wc-doing', text: pendingWord(m) }), h('span', { class: 'wc-dots', text: '...' }), h('span', { class: 'wc-time tnum', text: pendingTime(m) })));
 const thoughtText = (m) => (m.pending && !m.content.trim() ? 'Thinking' : m.thinkingMs >= 1000 ? `Thought for ${seconds(m.thinkingMs)}` : 'Thinking');
 
@@ -900,16 +1025,69 @@ function thinkingEl(m, open) {
 function messageEl(m, open = false) {
   if (m.role === 'user') return h('div', { class: 'chat-msg is-user', dataset: { id: m.id } }, h('div', { class: 'chat-text', text: m.content }));
   const cls = ['chat-msg', 'is-assistant', m.pending ? 'is-pending' : '', m.label ? `is-${m.label}` : '', m.error ? 'is-error' : ''].join(' ');
-  const body = m.content ? markdownEl(document, m.content) : h('div', { class: 'chat-text' });
+  // The last piece is always there: the answer goes on in it.
+  const body = pieces(m).map(({ text, picture }) => [text.trim() ? markdownEl(document, text) : picture ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : null]);
   const foot = [];
-  if (m.pending) foot.push(pendingEl(m));
-  if (m.label) foot.push(h('span', { class: `wc-badge is-${m.label}`, title: [T.LABEL_TITLE[m.label], T.PROOF_TEXT[m.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[m.label] }));
-  if (Number.isSafeInteger(m.charge)) foot.push(h('span', { class: 'wc-charge tnum', text: `Charged ${fmtMicro(m.charge)}` }));
-  if (m.evidence) foot.push(evidenceEl(m));
-  const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing ? `${T.refusalText(m.error)} Nothing was sent.` : T.refusalText(m.error), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: 'Stopped.' }) : null;
-  const silent = !m.pending && !m.error && m.thinking && !m.content.trim() ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
+  if (m.pending) foot.push(state.elsewhere.has(m.id) ? h('span', { class: 'muted', text: T.OTHER_TAB }) : pendingEl(m));
+  if (m.label && !m.pending) foot.push(h('span', { class: `wc-badge is-${m.label}`, title: [T.LABEL_TITLE[m.label], T.PROOF_TEXT[m.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[m.label] }));
+  if (Number.isSafeInteger(m.charge) && !m.pending && !m.direct) foot.push(h('span', { class: 'wc-charge tnum', text: `Charged ${fmtMicro(m.charge)}` }));
+  if (m.evidence && !m.pending) foot.push(evidenceEl(m)); // of an answer that takes several requests: when all are there
+  const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing ? `${T.refusalText(m.error)} Nothing was sent.` : T.answerErrorText(m), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: 'Stopped.' }) : null;
+  const silent = !m.pending && !m.error && m.thinking && !m.content.trim() && !m.pictures?.length ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
   return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, body, silent, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
 }
+
+/** A picture in an answer: while it is made, when it is there, or why it is not. */
+function pictureEl(p, again = false) {
+  const [w, high] = p.size.split('x').map(Number);
+  if (p.state === 'making') {
+    return h('div', { class: 'wc-pic is-making', dataset: { picture: p.id }, role: 'status' }, picturePlace(w, high, h('span', { text: 'Creating a picture' }), h('small', { class: 'tnum', text: fmtMicro(p.price) })));
+  }
+  if (p.state !== 'done') return h('p', { class: 'wc-pic-none muted', dataset: { picture: p.id } }, T.noPictureText(p), p.charge > 0 ? ` Charged ${fmtMicro(p.charge)}.` : null);
+  const img = h('img', { alt: p.prompt, width: p.width, height: p.height });
+  const save = h('button', { type: 'button', class: 'wc-link', disabled: true, onclick: () => { const has = state.seen.get(p.id); if (has) downloadFile(fileName(p), has.bytes, p.type); }, text: 'Download' });
+  const place = picturePlace(p.width, p.height, img);
+  const el = h('figure', { class: 'wc-pic', dataset: { picture: p.id } }, place, h('figcaption', { class: 'wc-foot' }, save,
+    again ? h('button', { type: 'button', class: 'wc-link', title: 'Makes a new picture from the same description', onclick: () => drawAgain(p), text: 'Again' }) : null,
+    Number.isSafeInteger(p.charge) ? h('span', { class: 'wc-charge tnum', text: `Picture ${fmtMicro(p.charge)}` }) : p.unsure ? h('span', { class: 'wc-charge', title: T.PICTURE_CHARGE_LATE.title, text: T.PICTURE_CHARGE_LATE.text }) : null,
+    p.label ? h('span', { class: `wc-badge is-${p.label}`, title: [T.LABEL_TITLE[p.label], T.PROOF_TEXT[p.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[p.label] }) : null,
+    h('details', { class: 'wc-evidence' }, h('summary', { text: 'Description' }), h('p', { class: 'wc-fine', text: p.prompt })),
+    p.evidence ? evidenceEl(p) : null), p.notKept ? h('p', { class: 'wc-err', text: T.PICTURE_NOT_KEPT }) : null);
+  pictureBytes(p).then((has) => {
+    if (has) { img.src = has.src; save.disabled = false; } else place.replaceWith(h('p', { class: 'muted', text: T.PICTURE_GONE }));
+  });
+  return el;
+}
+
+/** The room of a picture, the same while it is made, while it is read and when it is there: nothing moves. */
+function picturePlace(w, high, ...inside) {
+  const el = h('div', { class: `wc-pic-place${high > w ? ' is-tall' : ''}` }, ...inside);
+  el.style.setProperty('--ratio', String(w / high)); // set here: the page's CSP takes no style attribute
+  return el;
+}
+
+/** The same description once more: a new picture, at the price of one. */
+function drawAgain(p) {
+  if (state.abort) return notice(T.STILL_ANSWERING);
+  if (!state.api.images()) return notice(T.picturesLine('not_now'));
+  state.pref.offering = pictureModel(state.api.images()).id;
+  state.pref.chosen = true;
+  renderComposer();
+  if (direct() && !picked().available) return; // the line beside the box says why
+  send({ text: p.prompt, size: p.size });
+}
+
+/** { bytes, src } of a picture; null: not kept here. The page shows pictures from its own data only (its CSP), so the source holds the bytes. */
+async function pictureBytes(p) {
+  if (state.seen.has(p.id)) return state.seen.get(p.id);
+  const { conv } = state;
+  const kept = await state.pictures.get(p.id).catch(() => null);
+  if (!kept) return null;
+  const has = seenOf(p.type, kept.bytes);
+  if (state.conv === conv) state.seen.set(p.id, has);
+  return has;
+}
+const seenOf = (type, bytes) => ({ bytes, src: `data:${type};base64,${Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')}` });
 
 function evidenceEl(m) {
   const b = m.evidence.bundle?.body || {};
@@ -926,11 +1104,13 @@ function evidenceEl(m) {
     h('p', { class: 'wc-fine', text: 'Signed by the verified gateway’s evidence key for this request and this exact answer; this page checked the signature and both hashes before showing the label.' }),
     h('dl', {}, rows.map(([k, v]) => [h('dt', { text: k }), h('dd', { class: k === T.GRADE_LABEL ? '' : 'mono', text: String(v) })])),
     h('p', { class: 'wc-fine', text: m.evidence.providerEvidence ? 'The provider’s attestation is kept with this answer in this browser; this browser does not re-check its hardware chain (Desktop does).' : 'The provider’s attestation is identified by its hash above; this browser does not re-check its hardware chain (Desktop does).' }),
-    h('button', { type: 'button', class: 'wc-link', onclick: () => download(`idyl-evidence-${b.request_id || 'answer'}.json`, m.evidence), text: 'Save evidence as a file' }));
+    m.earlierEvidence?.length ? h('p', { class: 'wc-fine', text: `This answer took ${m.earlierEvidence.length + 1} requests to the model. This is the last one; the file has all of them.` }) : null,
+    h('button', { type: 'button', class: 'wc-link', onclick: () => download(`idyl-evidence-${b.request_id || 'answer'}.json`, m.earlierEvidence?.length ? [...m.earlierEvidence, m.evidence] : m.evidence), text: 'Save evidence as a file' }));
 }
 
-function download(name, obj) {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' }));
+const download = (name, obj) => downloadFile(name, JSON.stringify(obj, null, 2), 'application/json');
+function downloadFile(name, data, type) {
+  const url = URL.createObjectURL(new Blob([data], { type }));
   const a = h('a', { href: url, download: name });
   document.body.append(a);
   a.click();
@@ -950,14 +1130,15 @@ function composer() {
   return h('form', { id: 'composer', class: 'wc-composer', onsubmit: (ev) => { ev.preventDefault(); send(); } },
     h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
     h('div', { class: 'wc-controls' },
-      h('label', { class: 'wc-sel' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onchange: (ev) => { state.pref.offering = ev.target.value; state.pref.chosen = true; renderComposer(); focusAfterMouse($('#prompt')); } })),
-      h('label', { class: 'wc-sel', id: 'effort-wrap' }, h('span', { class: 'sr', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { state.pref.effort = ev.target.value || null; focusAfterMouse($('#prompt')); } })),
+      h('label', { class: 'wc-sel' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onchange: (ev) => { state.pref.offering = ev.target.value; state.pref.chosen = true; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } })),
+      h('label', { class: 'wc-sel', id: 'effort-wrap' }, h('span', { class: 'sr', id: 'effort-name', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { if (direct()) state.pref.size = ev.target.value; else state.pref.effort = ev.target.value || null; focusAfterMouse($('#prompt')); } })),
       h('label', { class: 'wc-sel' }, h('span', { class: 'sr', text: 'Spending cap for this conversation' }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value).then(() => focusAfterMouse($('#prompt'))) })),
       h('span', { id: 'spent', class: 'wc-spent tnum' }),
       h('button', { id: 'send', type: 'submit', class: 'btn-gold btn-sm', text: 'Send' })),
     h('p', { id: 'no-funds', class: 'wc-dearer', role: 'status', hidden: true }),
     h('p', { id: 'unavailable', class: 'wc-dearer', role: 'status', hidden: true }),
-    h('p', { id: 'dearer', class: 'wc-dearer', role: 'status', hidden: true }));
+    h('p', { id: 'dearer', class: 'wc-dearer', role: 'status', hidden: true }),
+    h('p', { id: 'pictures', class: 'wc-pic-line', hidden: true }));
 }
 
 function renderComposer() {
@@ -965,6 +1146,7 @@ function renderComposer() {
   if (!model) return;
   // Themed lists draw the brain and the note; a plain system list shows only text, so there the score is a word.
   const themed = globalThis.CSS?.supports('appearance', 'base-select');
+  const images = state.api.images();
   model.replaceChildren(...(state.offerings.length ? groupModels(state.offerings).map((g) => h('optgroup', { label: g.title, title: g.note },
     themed ? h('legend', {}, g.title, h('small', { text: g.note })) : null,
     g.items.map((o) => {
@@ -978,7 +1160,7 @@ function renderComposer() {
       }
       if (!themed) return h('option', props, modelName(o) + (score === null ? '' : ` (intelligence ${score})`) + `, ${facts}`);
       return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { title: 'Prices per 1M tokens.', dataset: { facts } })), scoreBadge(o));
-    }))) : [h('option', { value: '', text: state.catalogRead ? 'No models available' : 'Getting the models…' })]));
+    }))).concat(images ? pictureOption(images, themed) : []) : [h('option', { value: '', text: state.catalogRead ? 'No models available' : 'Getting the models…' })]));
   const off = picked();
   if (!off && state.offerings.length) model.prepend(h('option', { value: '', selected: true, disabled: true, text: 'No model available' }));
   const why = $('#unavailable');
@@ -992,8 +1174,17 @@ function renderComposer() {
   const dearer = $('#dearer');
   dearer.hidden = !was;
   dearer.textContent = was ? T.dearerText(modelName(off), prices(priceNow(off)), prices(was)) : '';
-  $('#effort-wrap').hidden = levels.length === 0;
-  $('#effort').replaceChildren(h('option', { value: '', text: 'Effort: auto' }), ...levels.map((l) => h('option', { value: l, selected: l === state.pref.effort, text: `Effort: ${l}` })));
+  const drawing = off?.kind === 'picture';
+  const line = !images || out ? '' : drawing ? T.pictureModelLine(fmtMicro(images.price_image)) : T.picturesLine(pictureMode(images, off, wantPictures()), fmtMicro(images.price_image), images.per_answer);
+  $('#pictures').hidden = !line;
+  $('#pictures').textContent = line;
+  $('#prompt').placeholder = drawing ? 'Describe the picture' : 'Message IDYL';
+  const sizes = drawing && !out ? images.sizes : [];
+  $('#effort-name').textContent = drawing ? 'Shape of the picture' : 'Reasoning effort';
+  $('#effort-wrap').classList.toggle('is-size', drawing);
+  $('#effort-wrap').hidden = !levels.length && !sizes.length;
+  if (drawing) $('#effort').replaceChildren(...sizes.map((s) => h('option', { value: s, selected: s === state.pref.size, text: shapeOf(s), title: s.replace('x', ' × ') })));
+  else $('#effort').replaceChildren(h('option', { value: '', text: 'Effort: auto' }), ...levels.map((l) => h('option', { value: l, selected: l === state.pref.effort, text: `Effort: ${l}` })));
   const cap = state.conv?.capMicro ?? state.pref.cap;
   $('#cap').replaceChildren(...CAP_CHOICES.map((c) => h('option', { value: String(c), selected: c === cap, text: capText(c) })));
   const spent = (state.conv?.spentBefore || 0) + (state.conv?.taskSpent || 0);
@@ -1006,6 +1197,15 @@ function renderComposer() {
   btn.disabled = !busy && out;
 }
 
+/** The picture model in the model list, in a group of its own; grey while they are not available. */
+function pictureOption(images, themed) {
+  const o = pictureModel(images);
+  const props = { value: o.id, selected: o.id === state.pref.offering, disabled: !o.available, ...(o.available ? {} : { title: T.unavailableText(o) }) };
+  const facts = o.available ? `${fmtMicro(images.price_image)} per picture` : 'Not available now';
+  return h('optgroup', { label: T.PICTURE_GROUP.title, title: T.PICTURE_GROUP.note }, themed ? h('legend', {}, T.PICTURE_GROUP.title, h('small', { text: T.PICTURE_GROUP.note })) : null,
+    themed ? h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: o.model }), h('small', { dataset: { facts } }))) : h('option', props, `${o.model} (${facts})`));
+}
+
 async function setCap(v) {
   const cap = v === NO_LIMIT ? NO_LIMIT : Number(v);
   if (cap === NO_LIMIT && !globalThis.confirm('No limit: this conversation may then spend up to your whole balance. Continue?')) return renderComposer();
@@ -1016,10 +1216,16 @@ async function setCap(v) {
   renderComposer();
 }
 
-async function send() {
+/** again: { text, size } of a picture to be made once more; else what is in the box goes out. */
+async function send(again = null) {
   if (state.abort) return;
+  const wrote = [];
+  try { await sendNow(again, wrote); } finally { wrote.forEach(releaseAnswer); }
+}
+/** wrote: takes the ids of the messages it adds. */
+async function sendNow(again, wrote) {
   const ta = $('#prompt');
-  const text = ta.value.trim();
+  const text = again?.text ?? ta.value.trim();
   if (!text) return;
   if (state.gw.state === 'checking' || !state.catalogRead) { // just opened: goes out by itself in a moment
     state.sendLater = true;
@@ -1029,11 +1235,13 @@ async function send() {
   const off = picked();
   if (!off) return notice('Pick a model first.');
   if (!off.available) return; // the line beside the box says why; the text stays
+  const drawing = off.kind === 'picture';
+  if (drawing && text.length > PROMPT_MAX) return notice(T.PROMPT_TOO_LONG(PROMPT_MAX));
   const conv = state.conv ?? newConv(text);
   state.conv = conv;
   conv.offering = off.id;
   conv.effort = state.pref.effort;
-  ta.value = '';
+  if (!again) ta.value = '';
   const session = state.session;
   state.abort = new AbortController();
   renderComposer();
@@ -1045,21 +1253,37 @@ async function send() {
     el.querySelector('.wc-doing').textContent = pendingWord(live);
     el.querySelector('.wc-time').textContent = pendingTime(live);
   };
-  const follow = (t, fn) => { const near = t && t.scrollHeight - t.scrollTop - t.clientHeight < 160; fn(); if (near) t.scrollTop = t.scrollHeight; };
+  const follow = (fn) => { fn(); if (following) toEnd(); };
   // Thinking comes in thousands of small pieces: written at most ten times a second, always onto the one text node.
   let thinkTimer = null;
   const writeThinking = () => {
     clearTimeout(thinkTimer);
     thinkTimer = null;
     const box = shown()?.querySelector('.wc-think-text');
-    if (box) follow($('#thread'), () => follow(box, () => box.firstChild.appendData(live.thinking.slice(box.firstChild.length))));
+    if (!box) return;
+    const near = box.scrollHeight - box.scrollTop - box.clientHeight < 160;
+    follow(() => box.firstChild.appendData(live.thinking.slice(box.firstChild.length)));
+    if (near) box.scrollTop = box.scrollHeight;
   };
   let started = false;
-  const pending = state.chat.send({
-    conv, offering: off, text, effort: state.pref.effort, signal: state.abort.signal,
+  const had = new Set(conv.messages.map((m) => m.id));
+  const pending = state.chat[drawing ? 'sendPicture' : 'send']({
+    conv, offering: off, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(),
+    beforePicture: async (reply) => { await holdAnswer(reply.id); await keep(conv).catch(() => { /* said when the answer ends */ }); }, // it is paid for from here on: a closed page must not lose it
+    keepPicture: async (p, bytes) => {
+      state.seen.set(p.id, seenOf(p.type, bytes));
+      try { await state.pictures.put({ id: p.id, convId: conv.id, accountId: session.account_id, at: p.madeAt, type: p.type, bytes: new Uint8Array(bytes) }); } catch { p.notKept = true; }
+      const there = await keep(conv).catch(() => true); // could not be written: said when the answer ends
+      if (!there) await state.pictures.removeOf(conv.id).catch(() => { /* the next start */ }); // deleted in another tab meanwhile
+    },
+    onPicture: (reply) => {
+      if (thinkTimer) writeThinking();
+      const el = shown();
+      follow(() => el?.replaceWith(messageEl(reply, Boolean(el.querySelector('.wc-think')?.open))));
+    },
     onThinking: (_d, reply) => {
       if (shown()?.querySelector('.wc-think')) thinkTimer ??= setTimeout(writeThinking, 100);
-      else follow($('#thread'), () => shown()?.replaceWith(messageEl(reply, !reply.content.trim())));
+      else follow(() => shown()?.replaceWith(messageEl(reply, !reply.content.trim())));
     },
     onDelta: (d, reply) => {
       const el = shown();
@@ -1070,13 +1294,16 @@ async function send() {
         if (think) { think.open = false; think.querySelector('summary').textContent = thoughtText(reply); }
         status();
       }
-      const target = el?.querySelector('.chat-text');
-      if (target) { if (!target.classList.contains('is-md')) target.classList.add('is-md'); streamInto(target, reply.content); }
-      const t = $('#thread');
-      if (t && t.scrollHeight - t.scrollTop - t.clientHeight < 160) t.scrollTop = t.scrollHeight;
+      const target = [...(el?.querySelectorAll('.chat-text') ?? [])].at(-1);
+      if (target) { if (!target.classList.contains('is-md')) target.classList.add('is-md'); streamInto(target, tailOf(reply)); }
+      if (following) toEnd();
     },
   });
   live = conv.messages.at(-1);
+  wrote.push(...conv.messages.filter((m) => !had.has(m.id)).map((m) => m.id));
+  for (const id of wrote) state.wrote.add(id);
+  holdAnswer(live.id);
+  following = true;
   renderThread();
   const timer = setInterval(status, 1000);
   let reply;
@@ -1097,16 +1324,23 @@ async function send() {
     return leaveAccount(T.refusalText('auth_failed'));
   }
   if (['price_changed', 'rate_limited', 'no_route', 'provider_check_failed'].includes(reply?.error)) await refreshCatalog(); // the price now (another route may take over), with the line that says so; or the model turns grey
+  else if (reply?.pictures?.some((p) => p.state !== 'done')) await refreshCatalog(); // pictures may not be available any more
   // The model went away before it answered: the text goes back to the box, ready for another model
-  if (['no_route', 'provider_check_failed'].includes(reply?.error) && !ta.value && state.session === session) {
+  if (nothingCame(reply) && !ta.value && state.session === session) {
     ta.value = text;
-    conv.messages.splice(-2);
+    for (const id of wrote) state.dropped.add(id);
+    conv.messages = conv.messages.filter((m) => !state.dropped.has(m.id));
     notice(T.refusalText(reply.error));
-    if (!conv.messages.length && !state.kept.has(conv.id)) {
-      state.conv = null;
-      renderThread();
-      renderComposer();
-      return renderTop();
+    if (!conv.messages.length) {
+      // Kept before the picture was asked for: goes again, unless another tab wrote in it meanwhile.
+      const more = state.kept.has(conv.id) && await state.history.update(conv.id, (old) => { const next = merged(old, conv); return next.messages.length ? next : null; }).catch(() => null);
+      if (!more) {
+        state.kept.delete(conv.id);
+        state.conv = null;
+        renderThread();
+        renderComposer();
+        return renderTop();
+      }
     }
   }
   if (state.session !== session) return keep(conv); // signed out while the prices were read
@@ -1115,7 +1349,7 @@ async function send() {
     balanceRead(true);
   }
   state.view.changed(Number.isSafeInteger(reply?.balanceAfter) ? reply.balanceAfter : null); // the sections ask again
-  if (reply?.error === 'no_funds') refreshAccount();
+  if (reply?.error === 'no_funds' || reply?.pictures?.some((p) => p.unsure || p.error === 'no_funds')) refreshAccount();
   await save(conv);
   renderThread();
   renderComposer();

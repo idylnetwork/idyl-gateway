@@ -4,6 +4,7 @@
 import { T, check } from './schema.js';
 import { ProtocolError } from './errors.js';
 import { LIMITS, PROTOCOL_MINOR } from './constants.js';
+import { PICTURE, PictureSize } from './pictures.js';
 
 const Message = T.obj({
   role: T.oneOf('system', 'user', 'assistant', 'tool'),
@@ -67,6 +68,10 @@ export const OPS = Object.freeze({
       max_price: T.opt(T.obj({ price_in: T.int(0), price_out: T.int(0), price_cached: T.opt(T.int(0)) })),
     }),
   },
+  // v0.21: one picture from a prompt, for a signed-in person in IDYL's own apps (session only). Answered like a chat: the
+  // picture as data frames (pictures.js), settlement, evidence. offering, size: the catalog's `images`. max_price: the
+  // highest price for one picture the client accepts; dearer now: price_changed before admission, at no charge.
+  image: { payload: T.obj({ offering: T.nonEmpty(128), prompt: T.nonEmpty(PICTURE.PROMPT_MAX), size: PictureSize, task_id: T.opt(T.hex(16)), max_price: T.opt(T.int(0)) }) },
   result: { payload: T.obj({ request_id: T.hex(16) }) },
   // v0.2 (R-K2, 2026-12-15): part `part` of the provider evidence whose sha256 is the
   // provider_attestation_hash of request_id's signed bundle (same account as the request). Gateway: every answer
@@ -239,9 +244,24 @@ const OwnToken = T.obj({
   price: T.opt(T.obj({ usd_e8: T.int(1), at: T.int(0) })),
 });
 
+// v0.21: pictures, only while the operator has them switched on. price_image: USD micro for one picture. tiers: the models that get
+// the picture tool. per_answer, per_task: how many pictures one answer and one agent task may ask for; the app keeps to it.
+// available false: not now (unavailable_reason as for an offering). no_tool: offerings of those tiers that do not get the tool all the same.
+const ImagesShape = T.obj({
+  offering: T.nonEmpty(128), price_image: T.int(1), sizes: T.arr(PictureSize, 16), tiers: T.arr(T.oneOf('standard', 'fast', 'unrestricted'), 3),
+  per_answer: T.int(1, 16), per_task: T.int(1, 64), available: T.bool(), unavailable_reason: T.opt(T.oneOf(...UNAVAILABLE_REASONS)),
+  no_tool: T.opt(T.arr(T.nonEmpty(128), 64)),
+});
+const Images = (v, p) => {
+  ImagesShape(v, p);
+  if (v.sizes.length === 0) throw new ProtocolError('bad_request', `${p}.sizes: none`);
+  if (v.unavailable_reason !== undefined && v.available) throw new ProtocolError('bad_request', `${p}.unavailable_reason: pictures are available`);
+  return v;
+};
+
 /** Result shapes ('result' frame d). */
 export const RESULTS = Object.freeze({
-  catalog: T.obj({ offerings: T.arr(Offering, 1024) }),
+  catalog: T.obj({ offerings: T.arr(Offering, 1024), images: T.opt(Images) }),
   // owed_usd_micro (v0.12): how far below zero the balance is, only when it is (a top-up was taken back); the balance then reads 0.
   account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), owed_usd_micro: T.opt(T.int(1)), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16), terms: T.opt(T.obj({ version: TermsVersion, sign_in: T.bool(), top_up: T.bool() })), usage: T.opt(AccountUsage) }),
   task: T.obj({ task_id: T.hex(16), budget_cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0), closed: T.bool() }),
@@ -273,6 +293,7 @@ export const RESULTS = Object.freeze({
       refund_pending: T.bool(),
       api_key_id: T.opt(T.nullable(T.hex(16))), // v0.14: null = a signed-in app or web page
       tokens_cached: T.opt(T.int(0)), // v0.13: the part of tokens_in charged at the cached price (price_cached)
+      images: T.opt(T.int(1)), // v0.21: pictures made; tokens are then 0
     }), LIMITS.ACCOUNT_LIST_MAX),
     next: T.nullable(Cursor),
   }),
@@ -350,7 +371,7 @@ export const RESULT_OF = Object.freeze({
 /** v0.12: the top-up ops. */
 export const TOPUP_OPS = Object.freeze(['topup.networks', 'topup.address', 'topup.deposits', 'topup.transfer']);
 /** v0.11, keys.* and account v0.14, terms.accept v0.15: ops that take a session credential only (an API key gets session_required). */
-export const SESSION_OPS = Object.freeze(['account', 'keys.list', 'keys.create', 'keys.update', 'keys.revoke', 'usage.list', 'credits.list', 'sessions.list', 'session.end', 'sessions.end_all', 'terms.accept', ...TOPUP_OPS]);
+export const SESSION_OPS = Object.freeze(['image', 'account', 'keys.list', 'keys.create', 'keys.update', 'keys.revoke', 'usage.list', 'credits.list', 'sessions.list', 'session.end', 'sessions.end_all', 'terms.accept', ...TOPUP_OPS]);
 /**
  * Compatibility (v0.4, 2026-12-15): result fields added after v0.3, with the minor version that added them.
  * Path segments: a key, or '*' for every element of an array. A gateway strips, for a client of version p, every
@@ -361,15 +382,15 @@ export const RESULT_FIELDS_SINCE = Object.freeze({
   account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }],
   'login.methods': [{ path: ['terms_version'], since: 15 }],
   'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }, { path: ['credits', '*', 'bonus'], since: 20 }],
-  catalog: [{ path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
-  'usage.list': [{ path: ['entries', '*', 'tokens_cached'], since: 13 }, { path: ['entries', '*', 'api_key_id'], since: 14 }],
+  catalog: [{ path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
+  'usage.list': [{ path: ['entries', '*', 'images'], since: 21 }, { path: ['entries', '*', 'tokens_cached'], since: 13 }, { path: ['entries', '*', 'api_key_id'], since: 14 }],
   'topup.networks': [{ path: ['before_final_usd_micro'], since: 17 }, { path: ['account_day_usd_micro'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'price'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'own'], since: 20 }],
   'topup.address': [{ path: ['day'], since: 17 }],
   'topup.deposits': [{ path: ['deposits', '*', 'final'], since: 17 }, { path: ['deposits', '*', 'waits_final'], since: 17 }, { path: ['deposits', '*', 'bonus_usd_micro'], since: 20 }],
   limits: [{ path: ['active_api_keys'], since: 14 }, { path: ['api_keys_requests_per_minute'], since: 14 }, { path: ['api_keys_concurrent_requests'], since: 14 }, { path: ['api_url'], since: 14 }],
 });
 /** Ops added after v0.3 (a gateway refuses them from an older client with unknown_op). */
-export const OPS_SINCE = Object.freeze({ 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11, 'topup.networks': 12, 'topup.address': 12, 'topup.deposits': 12, 'topup.transfer': 12, 'keys.list': 14, 'keys.create': 14, 'keys.update': 14, 'keys.revoke': 14, 'terms.accept': 15 });
+export const OPS_SINCE = Object.freeze({ image: 21, 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11, 'topup.networks': 12, 'topup.address': 12, 'topup.deposits': 12, 'topup.transfer': 12, 'keys.list': 14, 'keys.create': 14, 'keys.update': 14, 'keys.revoke': 14, 'terms.accept': 15 });
 /** Whether a client of protocol minor version `proto` may use op (gateway: otherwise answer unknown_op). */
 export const opAllowed = (op, proto) => Object.hasOwn(OPS, op) && (OPS_SINCE[op] ?? 0) <= proto;
 

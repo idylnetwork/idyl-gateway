@@ -122,7 +122,7 @@ export function settlementFields(s) {
     quota_after: s.quota_after ?? 0,
     balance_after: Math.max(0, s.balance_after), // the ledger's may be below zero (a top-up taken back); the frame has no sign
     proof: s.proof ?? null,
-    usage: { tokens_in: s.usage?.tokens_in ?? 0, tokens_out: s.usage?.tokens_out ?? 0, source: s.usage?.source ?? null, ...(s.usage?.tokens_cached > 0 ? { tokens_cached: s.usage.tokens_cached } : {}) },
+    usage: { tokens_in: s.usage?.tokens_in ?? 0, tokens_out: s.usage?.tokens_out ?? 0, source: s.usage?.source ?? null, ...(s.usage?.tokens_cached > 0 ? { tokens_cached: s.usage.tokens_cached } : {}), ...(s.usage?.images > 0 ? { images: s.usage.images } : {}) },
   };
   if (s.task) out.task = { task_id: s.task.task_id, budget_cap: s.task.budget_cap, spent: s.task.spent, held: s.task.held };
   return out;

@@ -1,5 +1,6 @@
 // Answer frames (inside the sealed stream, see envelope.js). Every frame: { n, final, t, ... }.
 //   t = 'data'        { d }  op-specific streaming payload. chat: { content?, reasoning?, tool_calls? } (OpenAI delta)
+//                          image: { image: { i, of, data } }, one part of the picture (pictures.js); all else as for chat
 //   t = 'result'      { d }  op result (catalog, account, task.*, login.*), always final
 //   t = 'error'       { code, request_id? }  a code of errors.js; never an upstream body (R-G10)
 //   t = 'settlement'  R-B7 { request_id, charge, quota_after, balance_after, proof, usage }
@@ -36,7 +37,7 @@ const SETTLEMENT_FIELDS = {
   balance_after: T.int(0),
   proof: T.nullable(T.oneOf(...PROOF)),          // null: refused before any answer existed
   usage: T.obj({ tokens_in: T.int(0), tokens_out: T.int(0), source: T.nullable(T.oneOf(...USAGE_SOURCE)),
-    tokens_cached: T.opt(T.int(1)) }), // v0.14: the part of tokens_in charged at the cached price; absent = none
+    tokens_cached: T.opt(T.int(1)), images: T.opt(T.int(1)) }), // images (v0.21): pictures made, tokens are then 0; v0.14: the part of tokens_in charged at the cached price; absent = none
   // v0.6: budget_cap null = a task with no limit (R-A2).
   task: T.opt(T.obj({ task_id: T.hex(16), budget_cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0) })),
 };
@@ -46,11 +47,14 @@ export const Settlement = T.obj(SETTLEMENT_FIELDS);
  * and no `finish_reason` data frame. A v0.14 client gets, after the last text or tool call of a complete answer, one
  * data frame { finish_reason } ('stop' | 'length' | 'tool_calls' | ..., the provider's word), when the provider gave one.
  */
-export const FRAME_FIELDS_SINCE = Object.freeze({ 'settlement.usage.tokens_cached': 14, 'data.finish_reason': 14 });
+export const FRAME_FIELDS_SINCE = Object.freeze({ 'settlement.usage.tokens_cached': 14, 'data.finish_reason': 14, 'settlement.usage.images': 21 });
+/** The ops answered with data, settlement and evidence. */
+export const ANSWER_OPS = Object.freeze(['chat', 'image']);
 export const FINISH_REASONS = Object.freeze(['stop', 'length', 'tool_calls', 'content_filter']);
 export function settlementFor(s, proto) {
-  if (proto >= FRAME_FIELDS_SINCE['settlement.usage.tokens_cached'] || s.usage?.tokens_cached === undefined) return s;
-  const { tokens_cached, ...usage } = s.usage;
+  const late = ['tokens_cached', 'images'].filter((k) => s.usage?.[k] !== undefined && proto < FRAME_FIELDS_SINCE[`settlement.usage.${k}`]);
+  if (late.length === 0) return s;
+  const usage = Object.fromEntries(Object.entries(s.usage).filter(([k]) => !late.includes(k)));
   return { ...s, usage };
 }
 
@@ -101,10 +105,10 @@ export function createSequenceChecker({ op, request_id, task_id }) {
   return {
     push(f) {
       if (state === 'done') bad('frame after the end');
-      const chat = op === 'chat' || op === 'result';
+      const chat = ANSWER_OPS.includes(op) || op === 'result';
       switch (f.t) {
         case 'data':
-          if (op !== 'chat' || !['start', 'data'].includes(state)) bad('data out of place');
+          if (!ANSWER_OPS.includes(op) || !['start', 'data'].includes(state)) bad('data out of place');
           sawData = true; state = 'data'; break;
         case 'result':
           if (chat || state !== 'start' || !f.final) bad('result out of place');
@@ -131,7 +135,7 @@ export function createSequenceChecker({ op, request_id, task_id }) {
           if (f.proof === null && !refusedAfterAdmission) bad('a settlement without proof follows the refusal\'s error frame');
           if (sawData && f.proof === null) bad('an answer ends with a proof value and evidence (R-K2)');
           if (cutAfterData !== (sawData && f.proof === 'none_partial')) bad('a cut answer (error after data) settles with none_partial, and only a cut answer does (section 4)');
-          if (task_id ? f.task?.task_id !== task_id : op === 'chat' && f.task !== undefined) bad('settlement must report the agent task the request named, and no other (R-A2)');
+          if (task_id ? f.task?.task_id !== task_id : op !== 'result' && f.task !== undefined) bad('settlement must report the agent task the request named, and no other (R-A2)');
           settlement = f; state = f.final ? 'done' : 'settlement'; break;
         case 'evidence':
           if (state !== 'settlement' || !f.final) bad('evidence out of place');

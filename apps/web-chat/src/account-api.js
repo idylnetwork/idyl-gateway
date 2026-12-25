@@ -8,6 +8,7 @@
 //   { state: 'error',   code, message }        no answer (gateway not verified, unreachable, restarting): offer "Try again"
 // Loading = the promise is still pending. `message` is plain English, ready to show.
 // Money is integer USD micro-units (1_000_000 = $1), times are ms since 1970, both as the gateway gives them.
+import { PICTURE_NAME } from './pictures.js';
 import { refusalText } from './text.js';
 import { modelName } from './model-info.js';
 
@@ -75,8 +76,10 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     const m = mem;
     await ready();
     const cred = credential(); // the prices of the routes this account may use
-    const { offerings } = await gateway.op('catalog', {}, cred ? { credential: cred } : {});
+    const { offerings, images } = await gateway.op('catalog', {}, cred ? { credential: cred } : {});
     m.models = new Map(offerings.map((o) => [o.id, modelName(o)]));
+    m.images = images ?? null;
+    if (images) m.models.set(images.offering, PICTURE_NAME);
     return offerings;
   });
 
@@ -160,7 +163,7 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     return {
       requests: rows.map((e) => ({
         id: e.request_id, at: e.finished_at, model: m.models?.get(e.offering) ?? e.offering ?? 'Unknown model', tokens_in: e.tokens_in, tokens_cached: e.tokens_cached ?? 0, tokens_out: e.tokens_out,
-        charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending, api_key_id: e.api_key_id ?? null, ...(e.api_key_id ? { key_name: m.names.get(e.api_key_id) ?? e.api_key_id.slice(0, 8) } : {}),
+        ...(e.images ? { model: PICTURE_NAME, images: e.images } : {}), charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending, api_key_id: e.api_key_id ?? null, ...(e.api_key_id ? { key_name: m.names.get(e.api_key_id) ?? e.api_key_id.slice(0, 8) } : {}),
       })),
       cursor: next,
     };
@@ -173,6 +176,8 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     changed: () => { mem.asked = new Map(); },
     /** The offerings as the gateway gives them; throws. */
     catalog,
+    /** The catalog's `images` as last read, or null: pictures are switched off. */
+    images: () => mem.images ?? null,
     /** The newest payments as last read, or null. */
     lastDeposits: () => mem.deposits,
     /** A payment may arrive any moment: an address was opened, or one is on its way (for half an hour after the last sign of it). */

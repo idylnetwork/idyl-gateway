@@ -154,9 +154,10 @@ function bounded(promiseFn, ms, signal) {
  * @param {object} [o.replayStore] replay-store.js on the encrypted volume: recorded outcomes of chats (R-G8, R-B7)
  * @param {object} [o.ownStore]  a second replay-store.js (own dir and budget): the gateway's own refusals, so a
  *                               refusal flood never evicts chat records
+ * @param {object} [o.pictures]  pictures.js: protocol v0.21 op image; none → unknown_op
  * @param {object} [o.topup]     topup/topup.js: crypto top-ups (protocol v0.12); none → topup.networks says enabled false
  */
-export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null }) {
+export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
     total: TOTAL_TIMEOUT_MS,
@@ -475,7 +476,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const { fsm, sink } = ctx;
     // Draining (section 4): no new chat is admitted; it is answered before it joins the requests the drain
     // waits for, so steady traffic cannot keep a drain from ending. Other ops (result, account...) still answer.
-    if ((draining || fenced) && ctx.request.op === 'chat') {
+    if ((draining || fenced) && P.ANSWER_OPS.includes(ctx.request.op)) {
       counters.inc('draining_refused');
       fsm.to(S.Refused);
       counters.inc('ended', S.Refused);
@@ -502,7 +503,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
 
     // Compatibility rule (idyl-protocol, v0.4): an op the client's version does not have is unknown to it
     if (!P.opAllowed(request.op, P.requestProto(request))) return refuseEarly(ctx, ERR.UNKNOWN_OP);
-    if (request.op === 'catalog') return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...(await catalogAccount(request.cred)) }) });
+    if (request.op === 'catalog') {
+      const who = await catalogAccount(request.cred);
+      const images = pictures ? await bounded(() => pictures.catalog(who.account), t.providerCall).catch(() => undefined) : undefined; // whatever is wrong with pictures: the models stay
+      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}) });
+    }
     if (request.op.startsWith('login.')) return loginOnce(ctx);
 
     if (request.op === 'session.end') return opEndSession(ctx);
@@ -516,7 +521,10 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
     const account = { id: auth.account_id, api_key_id: auth.api_key_id ?? null, via: request.cred?.kind, ...routingOf(auth) };
 
-    if (request.op !== 'chat') return opOnce(ctx, account);
+    const picture = request.op === 'image';
+    if (picture && account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED); // only in our own apps, never with an API key
+    if (picture && !pictures) return refuseEarly(ctx, ERR.UNKNOWN_OP);
+    if (!picture && request.op !== 'chat') return opOnce(ctx, account);
 
     // R-G8: request_id already known → the recorded outcome and charge; nothing reserved or forwarded.
     const known = await ledger.lookup(ctx.requestId, account.id);
@@ -532,7 +540,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       return refuseEarly(ctx, ERR.ANCHOR);
     }
 
-    const offering = catalog.get(request.payload.offering);
+    const offering = picture ? pictures.takes(request.payload) : catalog.get(request.payload.offering);
     if (!offering) return refuseEarly(ctx, ERR.BAD_REQUEST);
 
     // R-G8: the same id while in flight → in progress (no await since the lookup and ownRefusal checks above)
@@ -540,6 +548,13 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const flying = chatInFlight.get(ctx.requestId);
     if (flying !== undefined) return refuseEarly(ctx, flying === account.id ? ERR.IN_PROGRESS : ERR.BAD_REQUEST, flying === account.id);
     chatInFlight.set(ctx.requestId, account.id);
+    if (picture) {
+      try {
+        return await runPicture(ctx, account);
+      } finally {
+        chatInFlight.delete(ctx.requestId);
+      }
+    }
     // a key's request past the keys' places is refused without ever taking one
     const viaKey = account.via === 'api_key';
     ctx.noPlace = viaKey && (keysConcurrent.get(account.id) || 0) >= API_KEYS_CONCURRENT_REQUESTS;
@@ -682,31 +697,13 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         counters.inc('draining_refused');
         return refuseEarly(ctx, ERR.ANCHOR);
       }
-      let res;
-      try {
-        res = await ledger.reserve({
-          request_id: requestId,
-          account_id: account.id,
-          api_key_id: account.api_key_id,
-          offering_id: offering.id,
-          input_tokens: inputTokens,
-          max_tokens: askedMax,
-          task_id: payload.task_id ?? null,
-          prices: price, // fixed now and kept with the reservation: a route change or a restart never changes the charge
-        });
-      } catch (e) {
-        if (e?.code === 'anchor_unavailable') counters.inc('alert', 'anchor_unavailable');
-        // Anchor down at reserve: pre-admission anchor_unavailable, never a settlement. R-G3.5 "nothing new is
-        // admitted", and the ledger's close of that reservation is not anchored, so showing it would break R-G3.3.
-        if (e?.code === 'fenced' || e?.code === 'halted') fenced = true;
-        // The ledger records these (charge 0, anchored) and hands the settlement back: `result` and a resend replay them
-        if (POST_LEDGER[e?.code]) return e.settlement ? refusedAtReserve(ctx, POST_LEDGER[e.code], e.settlement) : refuseUnreserved(ctx, account, POST_LEDGER[e.code]);
-        return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.INTERNAL);
-      }
-      if (res.status !== 'reserved') return replayed(ctx, res);
-      fsm.to(S.Admitted);
-      fsm.to(S.Reserved);
-      ctx.reserved = true;
+      const res = await reserve(ctx, account, {
+        offering_id: offering.id,
+        input_tokens: inputTokens,
+        max_tokens: askedMax,
+        prices: price, // fixed now and kept with the reservation: a route change or a restart never changes the charge
+      });
+      if (!res) return;
       const upstream = buildUpstream(payload, res.max_tokens); // R-B1: max_tokens always sent upstream
 
       // RouteCheck: the route picked above, then G4 by provider-tee, bounded and raced with a client disconnect.
@@ -745,6 +742,39 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       ctx.accountId = account.id; // provider-tee: chat's 5th argument picks the account's provider key (R-P4)
       return forward(ctx, offering, route, enclave, upstream, ac, abort, () => cutReason);
     }
+  }
+
+  /** Holds the money (R-B1). → the ledger's answer, or null: the request is answered already (refused, or known). */
+  async function reserve(ctx, account, what) {
+    let res;
+    try {
+      res = await ledger.reserve({ request_id: ctx.requestId, account_id: account.id, api_key_id: account.api_key_id, task_id: ctx.request.payload.task_id ?? null, ...what });
+    } catch (e) {
+      if (e?.code === 'anchor_unavailable') counters.inc('alert', 'anchor_unavailable');
+      // Anchor down at reserve: pre-admission anchor_unavailable, never a settlement. R-G3.5 "nothing new is
+      // admitted", and the ledger's close of that reservation is not anchored, so showing it would break R-G3.3.
+      if (e?.code === 'fenced' || e?.code === 'halted') fenced = true;
+      // The ledger records these (charge 0, anchored) and hands the settlement back: `result` and a resend replay them
+      if (POST_LEDGER[e?.code]) await (e.settlement ? refusedAtReserve(ctx, POST_LEDGER[e.code], e.settlement) : refuseUnreserved(ctx, account, POST_LEDGER[e.code]));
+      else refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.INTERNAL);
+      return null;
+    }
+    if (res.status !== 'reserved') {
+      replayed(ctx, res);
+      return null;
+    }
+    ctx.fsm.to(S.Admitted);
+    ctx.fsm.to(S.Reserved);
+    ctx.reserved = true;
+    return res;
+  }
+
+  /** The error code for a word of chatRefusal. */
+  function refusedCode(refusal) {
+    if (refusal === 'too_long') return ERR.TOO_LONG;
+    if (OWN_REFUSALS.request.includes(refusal)) return ERR.NOT_SENT; // our own check before sending: never blamed on the provider
+    if (refusal === 'tls_pin') return ERR.PROVIDER_CHECK; // not the machine that was verified (G4 binding)
+    return OWN_REFUSALS.moment.includes(refusal) ? ERR.NO_ROUTE : ERR.PROVIDER_REFUSED;
   }
 
   /** The fewest tokens this input can be (provider-tee), counted up to `enough`; 0 when it cannot be said. */
@@ -924,15 +954,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
               ? ERR.NO_ROUTE // the provider takes nobody's requests now (provider-tee balance.js)
               : cutReason === 'client_disconnected' || cutReason === ERR.INTERNAL
                 ? ERR.INTERNAL // no protocol code for "client gone"; nobody reads this frame
-                : refusal === 'too_long'
-                  ? ERR.TOO_LONG
-                  : OWN_REFUSALS.request.includes(refusal)
-                    ? ERR.NOT_SENT // our own check before sending: never blamed on the provider
-                    : refusal === 'tls_pin'
-                      ? ERR.PROVIDER_CHECK // not the machine that was verified (G4 binding)
-                      : OWN_REFUSALS.moment.includes(refusal)
-                        ? ERR.NO_ROUTE
-                        : ERR.PROVIDER_REFUSED;
+                : refusedCode(refusal);
       if (refusal && !cutReason) counters.inc('chat_refusal', refusal);
       fsm.to(S.Refused);
       // Section 4/7: "charge = what the provider billed (usually 0)"; R-B0. The provider's report; else, if it
@@ -976,6 +998,143 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const cutCode = !cut ? null : cutReason === ERR.TOTAL_TIMEOUT ? ERR.TOTAL_TIMEOUT : providerError || !cutReason ? ERR.PROVIDER_ERROR : ERR.INTERNAL;
     const evidence = buildEvidence(ctx, proof);
     return answered(ctx, s, proof, evidence, cutCode);
+  }
+
+  /**
+   * One picture (protocol v0.21 op `image`): a chat's admission, reservation, evidence and settlement, with these differences.
+   *   - It comes whole or not at all, and only a whole one is charged, at the one price it was reserved at.
+   *   - Once asked for, it is made: a client that goes away does not stop it, and pays for the picture that came. So cutting
+   *     the connection never gives one for free; it can be asked about later (op result), not fetched again.
+   *   - What is our fault costs nothing: a cut at our time limits, a fault here, a restart (the ledger's recovery).
+   *   - Its own limits, provider instance and counters (pictures.js): nothing here touches a text route or its alerts.
+   */
+  async function runPicture(ctx, account) {
+    const { fsm, out, sink, request, requestId } = ctx;
+    const { payload } = request;
+    ctx.picture = true;
+    const ac = new AbortController();
+    let cut = null;
+    const abort = (why) => {
+      if (why === 'client_disconnected' && ctx.forwarded) return;
+      cut ??= why;
+      ac.abort();
+    };
+    const gone = new Promise((resolve) => ac.signal.addEventListener('abort', () => resolve(null), { once: true }));
+    const onClose = () => abort('client_disconnected');
+    const totalTimer = setTimeout(() => abort(ERR.TOTAL_TIMEOUT), t.total);
+    let firstTimer = null;
+    let broken = false;
+    cutters.add(abort);
+    sink.onClose(onClose);
+    out.onBroken = (why) => (why === 'internal' ? (broken = true) : abort('client_disconnected'));
+    const leave = ownBlocked(account, request.issued_at) ? null : pictures.place(account.id);
+    try {
+      if (!leave) return await refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
+      let route;
+      try {
+        route = await bounded(() => pictures.route(account), t.providerCall, ac.signal);
+      } catch {
+        return refuseEarly(ctx, ERR.INTERNAL);
+      }
+      if (!route) return await refuseUnreserved(ctx, account, ERR.NO_ROUTE); // switched off, or not available now
+      const { price_image, offering } = pictures.spec;
+      if (payload.max_price !== undefined && price_image > payload.max_price) return refuseEarly(ctx, ERR.PRICE_CHANGED);
+      try {
+        const again = ledger.authenticate(request.cred); // G1 again, in the tick of the reservation (as a chat)
+        if (typeof again?.then === 'function') await again;
+      } catch (e) {
+        return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
+      }
+      if (draining || fenced) {
+        counters.inc('draining_refused');
+        return refuseEarly(ctx, ERR.ANCHOR);
+      }
+      const res = await reserve(ctx, account, { offering_id: offering.id, input_tokens: 0, max_tokens: P.PICTURE.UNITS, prices: { price_in: 0, price_out: price_image } });
+      if (!res) return;
+      fsm.to(S.RouteCheck);
+      let enclave = null;
+      try {
+        enclave = (await bounded(() => pictures.verify(), t.providerCall, ac.signal))?.[0] ?? null;
+      } catch {
+        enclave = null;
+      }
+      if (cut) return await refuseReserved(ctx, cut === ERR.TOTAL_TIMEOUT ? ERR.TOTAL_TIMEOUT : ERR.INTERNAL);
+      if (!enclave) return await refuseReserved(ctx, ERR.PROVIDER_CHECK);
+
+      const from = pictures.providers;
+      Object.assign(ctx, { route, enclave, accountId: account.id, providerKeyId: from.keyIdFor(route, account.id) });
+      ctx.billed = NOTHING_BILLED; // until a picture is here: what internalEnd charges
+      ledger.markForwarded(requestId, { route_id: route.id, provider: route.provider, provider_key_id: ctx.providerKeyId });
+      ctx.forwarded = true;
+      fsm.to(S.Forwarding);
+      out.onFirstData = () => fsm.to(S.Streaming);
+      firstTimer = setTimeout(() => abort(ERR.FIRST_TOKEN_TIMEOUT), t.firstToken);
+      let made = false;
+      let final = null;
+      let code = null;
+      const it = from.chat(route, { kind: 'image', prompt: payload.prompt, size: payload.size }, ac.signal, enclave, { account_id: account.id, key_id: ctx.providerKeyId ?? undefined, input_tokens: 0 })[Symbol.asyncIterator]();
+      try {
+        for (;;) {
+          let step;
+          try {
+            step = await Promise.race([it.next(), gone]);
+          } catch (e) {
+            const why = chatRefusal(e);
+            counters.inc('picture_failure', why);
+            code = e?.code === 'rate_limited' ? ERR.RATE_LIMITED : e?.code === 'unavailable' ? ERR.NO_ROUTE : refusedCode(why);
+            break;
+          }
+          if (!step || step.done) break;
+          if (step.value?.type === 'final') final = step.value;
+          if (step.value?.type !== 'delta' || made || cut) continue;
+          clearTimeout(firstTimer);
+          const parts = P.splitPicture(step.value.image.bytes);
+          for (const d of parts) out.data(d);
+          if (broken) throw new Error('picture frame'); // not delivered: internalEnd, no charge
+          made = true;
+        }
+      } finally {
+        Promise.resolve().then(() => it.return?.()).catch(() => {}); // also after a cut or a throw here: provider-tee gives the machine free
+      }
+      if (!made) {
+        if (cut === ERR.FIRST_TOKEN_TIMEOUT) {
+          try { from.reportFirstTokenTimeout(route, { signal: ac.signal }); } catch { /* bookkeeping only */ }
+        }
+        // an answer that does not decrypt under the key it was asked with: the route goes into review (R-K1)
+        if (!cut && final?.proof === 'invalid') pictureProof(route, 'invalid');
+        const why = cut === ERR.FIRST_TOKEN_TIMEOUT || cut === ERR.TOTAL_TIMEOUT ? cut : cut ? ERR.INTERNAL : code ?? (final?.proof === 'invalid' ? ERR.PROVIDER_CHECK : ERR.PROVIDER_REFUSED);
+        fsm.to(S.Refused);
+        const s = await ledger.refuse({ request_id: requestId, reason: why, usage: NOTHING_BILLED });
+        ctx.ledgerEnded = true;
+        return refusedAfterAdmission(ctx, why, s);
+      }
+      // The picture is out, whole: it is paid. Its proof is the provider's signature, or missing when that never came.
+      ctx.billed = { input_tokens: 0, output_tokens: P.PICTURE.UNITS };
+      const proof = PROOFS.has(final?.proof) ? final.proof : 'missing';
+      const end = proof === 'valid' ? S.Settled : S.Unverified;
+      fsm.to(end);
+      if (!cut) pictureProof(route, proof);
+      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, proof, outcome: end === S.Unverified ? 'unverified' : 'settled', provider_request_id: typeof final?.provider_request_id === 'string' ? final.provider_request_id : null });
+      ctx.ledgerEnded = true;
+      counters.inc('pictures_made');
+      return answered(ctx, s, proof, buildEvidence(ctx, proof), null);
+    } finally {
+      leave?.();
+      clearTimeout(totalTimer);
+      clearTimeout(firstTimer);
+      cutters.delete(abort);
+      sink.offClose?.(onClose);
+    }
+  }
+
+  /** R-K1 for pictures: provider-tee's bookkeeping, and an alert that only informs. */
+  function pictureProof(route, proof) {
+    try {
+      pictures.providers.reportProof(route, proof);
+    } catch {
+      /* bookkeeping only */
+    }
+    if (proof !== 'valid') alert('picture_proof');
   }
 
   /** R-K2: the signed evidence frame for an answer, or null if it cannot be built. */
@@ -1084,7 +1243,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   function refusedAfterAdmission(ctx, code, s, record = true) {
     if (record) remember(ctx.requestId, { code });
     code = P.errorCodeFor(code, P.requestProto(ctx.request)); // recorded as it is, sent as the client's version knows it
-    counters.inc('refused', code);
+    counters.inc(ctx.picture ? 'picture_refused' : 'refused', code); // apart: a run of refused pictures is no outage of the models
     counters.inc('ended', ctx.fsm.state);
     log('request_end', { state: ctx.fsm.state, reason: code });
     return ctx.out.end([
@@ -1102,7 +1261,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       // Evidence could not be signed (keys are in memory, so this should not happen). The grammar has no valid end
       // for an answer without evidence: the stream ends without a final frame and the client reports a cut. The
       // ledger already holds the settlement (R-B7); the result op answers with an internal error.
-      counters.inc('refused', ERR.INTERNAL);
+      counters.inc(ctx.picture ? 'picture_refused' : 'refused', ERR.INTERNAL);
       log('request_end', { state: ctx.fsm.state, reason: ERR.INTERNAL });
       return ctx.out.end([...frames, { t: 'settlement', ...settlementOut(ctx, { ...s, proof }) }]);
     }
@@ -1144,7 +1303,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       // The ledger could not record the end: the reservation stays held and R-B4 resolves it at the next boot.
     }
     if (!fsm.ended) fsm.state = streamed ? S.Settled : S.Refused; // the failed edge is not retried
-    counters.inc('refused', ERR.INTERNAL);
+    counters.inc(ctx.picture ? 'picture_refused' : 'refused', ERR.INTERNAL);
     if (!s) {
       counters.inc('ended', fsm.state);
       // No settlement to send. Before any data: one final error frame. After data the grammar has no end without a
@@ -1724,6 +1883,10 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       if (!draining && !fenced) await choice.tick(routesMap);
     },
     stopProbes: () => gwProbe.stop(),
+    /** Pictures: the check ahead of the first request (main.js timer; tests await it). */
+    pictureTick: async () => {
+      if (!draining && !fenced) await pictures?.tick();
+    },
     /** Content-free state for health: E5 slow routes, R-G6 grace use, R-C1 catalog check, R-C3 fast offerings not offered (as of the last routeTick). */
     healthState() {
       return {
@@ -1734,6 +1897,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         offerings_below_cost: catalog.belowCost?.length ?? 0,
         cached_below_cost: catalog.cachedBelowCost?.length ?? 0,
         offerings_cost_unknown: catalog.costUnknown?.length ?? 0,
+        ...(pictures ? { pictures: pictures.health() } : {}),
         fast_withdrawn: [...fastWas].filter(([, is]) => !is).map(([id]) => id),
       };
     },
@@ -1857,6 +2021,11 @@ function frameWriter(writer, sink, batchMs) {
       return added;
     },
     flush: flushNow,
+    /** One data frame as it is (a part of a picture). */
+    data(d) {
+      flushNow();
+      emit(d);
+    },
     /** v0.14: the last data frame of a complete answer. */
     finish(reason) {
       flushNow();

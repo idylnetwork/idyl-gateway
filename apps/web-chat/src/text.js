@@ -103,6 +103,46 @@ export const PICK_ANOTHER = 'Pick another model.';
 /** One line beside the message box when a conversation's model costs more than it did there before. */
 export const dearerText = (name, is, was) => `${name} costs more now, per 1M tokens: input ${is[0]}, cached ${is[1]}, output ${is[2]} (was ${was[0]}, ${was[1]}, ${was[2]}).`;
 
+/** Pictures in an answer (pictures.js). */
+export const PICTURES_NOTE = (price, n) => `A Standard or fast model can create a picture when you ask for one: ${price} each, at most ${n} in one answer. Pictures are kept with their conversation, in this browser only.`;
+export const picturesLine = (mode, price, n) => ({
+  tool: `Pictures: ask for one. ${price} each, up to ${n} per answer.`,
+  elsewhere: 'Pictures: with a Standard model.',
+  another: 'Pictures: with another Standard model.',
+  not_now: 'Pictures are not available right now.',
+}[mode] ?? '');
+/** The picture model, picked in the model list. */
+export const PICTURE_GROUP = Object.freeze({ title: 'Image generation', note: 'Your message is the prompt, the answer is one picture.' });
+export const pictureModelLine = (price) => `Your message is the prompt: ${price} for one picture. Earlier messages are not seen.`;
+export const PICTURE_EMPTY = 'Describe a picture. Each message makes one new picture, from that message alone.';
+export const PROMPT_TOO_LONG = (max) => `A picture’s description can have ${max.toLocaleString('en-US')} characters at most.`;
+/** Why there is no picture. p: a picture of a reply that is not done. */
+export const noPictureText = (p) => {
+  if (p.charge > 0) return 'The picture did not arrive complete.';
+  if (p.state === 'stopped') return p.unsure ? 'Picture stopped. If it was already being made, it is still charged.' : 'Picture stopped. Not charged.';
+  if (p.unsure) return 'The connection broke before the picture arrived. If it was already being made, it is still charged.';
+  return `No picture. ${PICTURE_REFUSAL[p.error] ?? 'It could not be created.'} Not charged.`;
+};
+const PICTURE_REFUSAL = {
+  no_funds: 'Your balance is too low for one.',
+  agent_cap: 'This conversation’s spending cap is reached.',
+  rate_limited: 'Too many pictures at once. Wait a minute.',
+  price_changed: 'Its price has just changed.',
+  no_route: 'Pictures are not available right now.',
+  provider_check_failed: 'Pictures are not available right now.',
+  draining: 'Pictures are not available right now.',
+};
+/** The picture came, the word on its charge did not. */
+export const PICTURE_CHARGE_LATE = Object.freeze({ text: 'Charge not received', title: 'The connection broke before the charge arrived. The balance and Activity show what was charged.' });
+export const PICTURE_NOT_KEPT = 'This browser could not keep the picture. Download it before you leave this page.';
+export const PICTURE_GONE = 'This picture is not kept in this browser any more.';
+/** m: an answer that ended with an error. "You were not charged" is said of a whole answer only when it is true of all of it. */
+export const answerErrorText = (m) => {
+  const text = refusalText(m.error);
+  const unsure = m.pictures?.some((p) => p.unsure);
+  if (!text.includes('You were not charged') || !(m.charge > 0 || unsure)) return text;
+  return m.charge > 0 ? 'The answer could not be finished. What was made before is charged.' : 'The answer could not be finished. What was made before may be charged.';
+};
 export const refusalText = (code) => REFUSAL_TEXT[code] || GATEWAY_CHECK_TEXT[code] || 'The request was refused.';
 
 /** On the sign-in card, where nothing was asked of a model. */
@@ -156,6 +196,7 @@ export const NO_ANSWER_TEXT = 'The model ended without writing an answer.';
 export const SEND_SOON = 'Your message goes out as soon as the gateway is checked.';
 export const DELETED_ELSEWHERE = 'This conversation was deleted from this browser. What you still see here is not kept.';
 export const NOT_SAVED = 'This browser could not save the change.';
+export const OTHER_TAB = 'Being answered in another tab.';
 export const STILL_ANSWERING = 'An answer is still coming in. Stop it first.';
 export const SW_WARNING = 'This browser had a background script (service worker) installed for this address. This page never installs one, so other code served here did. It has been removed. If this keeps happening, stop using the web chat and tell IDYL.';
 export const RECOVERY_NOTICE = 'Your sign-in methods are the only way into this account. If you lose all of them, the account and its balance cannot be recovered, not even by IDYL support.';

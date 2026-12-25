@@ -86,6 +86,7 @@ export function loadRoutes(list) {
       (r.reasoning_effort === undefined || typeof r.reasoning_effort === 'boolean') &&
       (r.reasoning_efforts === undefined || (r.reasoning_effort === undefined && Array.isArray(r.reasoning_efforts) && r.reasoning_efforts.length > 0 && EFFORTS.filter((x) => r.reasoning_efforts.includes(x)).join() === r.reasoning_efforts.join())) &&
       (r.context_window === undefined || (Number.isSafeInteger(r.context_window) && r.context_window >= 1 && r.context_window <= 16_777_216)) &&
+      (r.kind === undefined || (r.kind === 'image' && r.provider === 'near')) && // one picture per request, module.image
       (r.project === undefined || (typeof r.project === 'string' && /^[\x21-\x7e]{1,200}$/.test(r.project)));
     if (!ok) throw new Error(`provider-tee: bad route ${typeof r?.id === 'string' ? r.id.slice(0, 80) : '?'}`);
     if (out.has(r.id)) throw new Error(`provider-tee: duplicate route ${r.id}`);
@@ -737,6 +738,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       if (!entry) throw new ProviderError('rejected', NOTHING_BILLED, 'check_gone');
       // R-B1/I4: the input bound counts text only, so a non-text content part (image, audio, file) is refused before
       // any POST. R-A4: tools are forwarded only on a route measured to pass them.
+      if ((route.kind === 'image') !== (request?.kind === 'image')) throw new ProviderError('rejected', NOTHING_BILLED, 'field');
       if (!textOnly(request)) throw new ProviderError('rejected', NOTHING_BILLED, 'not_text');
       // On a 'text' or 'none' route every native tool field is refused (the app carries tool calls in the message text there).
       if (route.tools !== 'native' && usesNativeTools(request)) throw new ProviderError('rejected', NOTHING_BILLED, 'tools_mode');
@@ -766,6 +768,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       // reload during it must not turn a valid proof invalid).
       const known = new Set(entries.map((e) => e.enclave_key));
       const mod = modules[route.provider];
+      const ask = route.kind === 'image' ? mod.image : mod.chat;
       let final = null;
       // R-P7: a key backing off after a 429 (or with nothing left until its reset) → Refused before any POST, nothing
       // billed, route up; the account keeps its key (R-P4: only a ban moves accounts)
@@ -810,7 +813,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
          */
         const sendOn = async function* (first, how) {
           try {
-            return yield* mod.chat(first.handle, request, signal, how);
+            return yield* ask(first.handle, request, signal, how);
           } catch (e) {
             if (!(e?.session_ended === true && e.nothing_sent === true && opts.waitMs > 0) || signal?.aborted) throw e;
             const until = now() + opts.waitMs;
@@ -836,7 +839,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
             if (!next || !sameKey || signal?.aborted) throw e;
             known.add(next.enclave_key);
             yield { type: 'enclave', enclave: publicEntry(next) }; // the evidence of this answer is that of the check it was sent under
-            yield* mod.chat(next.handle, request, signal, how);
+            yield* ask(next.handle, request, signal, how);
           }
         };
         const onResponse = (res) => {
@@ -856,7 +859,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
               continue;
             }
             if (ev?.type === 'delta') {
-              if (!signal?.aborted && (ev.text || ev.reasoning || ev.tool_calls?.length)) verdict(); // E5: a first token with content (one after the gateway's cut is no verdict)
+              if (!signal?.aborted && (ev.text || ev.reasoning || ev.tool_calls?.length || ev.image)) verdict(); // E5: a first token with content (one after the gateway's cut is no verdict)
               yield ev;
             }
           }

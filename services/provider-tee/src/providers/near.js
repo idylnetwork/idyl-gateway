@@ -22,10 +22,13 @@
 // chat(handle, request, signal, { key }): fields checked (near-fields.js), E2EE v4 to the model key, one POST pinned to
 // the gateway SPKI, SSE decrypted event by event, raw request and response bytes kept; after [DONE] the completion
 // signature is fetched (bounded retries, PROOF_FETCH) and verified over those bytes → proof valid / invalid / missing.
+// image(handle, { prompt, size }, signal, { key }): one picture the same way (a route of kind 'image'): one POST, the whole answer
+// decrypted, a picture or nothing, then the same signature over the exact bytes.
 // recheck(evidenceBody, opts): the client's offline re-verification of one machine at the evidence's checked_at (R-K2).
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
-import { prepareE2eeChatRequest, verifyModelResponse } from '@nearai/inference-sdk';
+import { prepareE2eeChatRequest, prepareE2eeV4Request, verifyModelResponse } from '@nearai/inference-sdk';
+import { PICTURE, pictureInfo } from '../../../../packages/idyl-protocol/src/pictures.js';
 import { pqGet, pqRequest, pqFetch, readBody, BEFORE_WRITE_CODES } from '../pq-transport.js';
 import { CheckFailed, ProviderError } from '../errors.js';
 import { attestGpus, fetchJwks } from '../nras.js';
@@ -48,6 +51,9 @@ import { nearUpstreamBody } from './near-fields.js';
 export const BASE = 'https://cloud-api.near.ai/v1';
 /** Machines (model CVMs) kept per check (R-P2: one entry per machine seen). */
 export const MAX_MACHINES = 8;
+/** The whole encrypted answer: the picture in base64, then in hex. */
+export const IMAGE_ANSWER_MAX_BYTES = 3 * PICTURE.MAX_BYTES;
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const NOTHING = Object.freeze({ input_tokens: 0, output_tokens: 0 });
 const hex = (b) => Buffer.from(b).toString('hex');
 const sha256hex = (b) => crypto.createHash('sha256').update(b).digest('hex');
@@ -70,7 +76,7 @@ const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
  * createModule(deps) — every dependency injectable for offline tests:
  *   get(url, opts) (pqGet), request(url, opts) (pqRequest), fetch (pqFetch: NRAS, PCCS), collateral ({ forKey }),
- *   nras(args) (attestGpus), jwks(now) → NVIDIA keys, random(n), e2ee.prepare (SDK prepareE2eeChatRequest),
+ *   nras(args) (attestGpus), jwks(now) → NVIDIA keys, random(n), e2ee.prepare (SDK prepareE2eeChatRequest), e2ee.image (prepareE2eeV4Request),
  *   verifyResponse (SDK verifyModelResponse), sleep(ms), qvl (dcap-qvl module), base (API base URL).
  */
 export function createModule({
@@ -81,7 +87,7 @@ export function createModule({
   nras = attestGpus,
   jwks = null,
   random = crypto.randomBytes,
-  e2ee = { prepare: prepareE2eeChatRequest },
+  e2ee = { prepare: prepareE2eeChatRequest, image: prepareE2eeV4Request },
   verifyResponse = verifyModelResponse,
   sleep = defaultSleep,
   qvl,
@@ -407,5 +413,61 @@ export function createModule({
     })();
   }
 
-  return { name: 'near', check, chat };
+  /** One picture. Yields { type: 'delta', image: { bytes, type, width, height }, tokens } once, then `final` as chat does. */
+  async function* image(handle, req, signal, { key, onResponse }) {
+    const url = `${handle.base}/images/generations`;
+    let prepared;
+    let requestBody;
+    const headers = {};
+    try {
+      const plain = { model: handle.upstream, prompt: req.prompt, n: 1, size: req.size, response_format: 'b64_json' };
+      const r0 = new Request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(plain) });
+      prepared = await e2ee.image({ request: r0, modelKey: { signingAlgo: SIGNING_ALGO, publicKey: handle.key } });
+      requestBody = Buffer.from(await prepared.request.arrayBuffer());
+      for (const [k, v] of prepared.request.headers) headers[k] = v;
+    } catch {
+      throw new ProviderError('error', NOTHING); // nothing sent
+    }
+    if (headers['x-encryption-version'] !== String(E2EE_VERSION) || lower(headers['x-model-pub-key']) !== handle.key) throw new ProviderError('error', NOTHING);
+    Object.assign(headers, { authorization: `Bearer ${key}`, accept: 'application/json', 'accept-encoding': 'identity' });
+    const cut = { type: 'final', proof: PROOF.NONE_PARTIAL, provider_request_id: null };
+    let res;
+    try {
+      res = await request(url, { method: 'POST', headers, body: requestBody, signal, pinSpki: handle.spki });
+    } catch (e) {
+      if (signal?.aborted) return void (yield cut);
+      if (e?.code === 'tls_pin') throw Object.assign(new ProviderError('rejected', NOTHING, 'tls_pin'), { binding: true });
+      throw BEFORE_WRITE_CODES.has(e?.code) ? unreachableError() : new ProviderError('error');
+    }
+    reportResponse(onResponse, res);
+    if (res.status !== 200) throw httpError(res.status, await readBody(res.body, 1 << 20).catch(() => null)); // never logged (R-G10)
+    let responseBody;
+    try {
+      responseBody = await readBody(res.body, IMAGE_ANSWER_MAX_BYTES);
+    } catch {
+      if (signal?.aborted) return void (yield cut);
+      throw new ProviderError('error');
+    }
+    const hashes = { request_sha256: sha256hex(requestBody), response_sha256: sha256hex(responseBody) };
+    let answer;
+    try {
+      const enc = new Response(responseBody, { status: 200, headers: { 'content-type': 'application/json' } });
+      answer = await (await prepared.decryptResponse(enc)).json();
+    } catch {
+      // Whole, and not from the key we sent to: it does not match its proof (R-K1).
+      if (!signal?.aborted) yield { type: 'final', provider_request_id: null, proof: PROOF.INVALID, hashes };
+      else yield cut;
+      return;
+    }
+    const b64 = Array.isArray(answer?.data) && answer.data.length === 1 ? answer.data[0]?.b64_json : null;
+    const bytes = typeof b64 === 'string' && b64.length <= Math.ceil(PICTURE.MAX_BYTES / 3) * 4 && BASE64.test(b64) ? Buffer.from(b64, 'base64') : null;
+    const info = bytes && pictureInfo(bytes);
+    if (!info) throw new ProviderError('error', NOTHING); // no picture, nothing to charge
+    yield { type: 'delta', image: { bytes, ...info }, tokens: PICTURE.UNITS };
+    const id = typeof answer.id === 'string' ? answer.id : null;
+    const p = await proofFor(handle, id, key, requestBody, responseBody, signal);
+    yield { type: 'final', usage: { input_tokens: 0, output_tokens: PICTURE.UNITS }, provider_request_id: id, proof: p.proof, ...(p.signer ? { signer: p.signer } : {}), hashes };
+  }
+
+  return { name: 'near', check, chat, image };
 }

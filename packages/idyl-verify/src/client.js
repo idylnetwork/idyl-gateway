@@ -51,7 +51,7 @@
 // Errors carry codes only, never request or answer content.
 import crypto from 'node:crypto';
 import {
-  ProtocolError, LIMITS, PROTOCOL_MINOR, HTTP, HYBRID_TLS_GROUPS, OPS, checkResult, sealRequest, createFrameReader,
+  ProtocolError, LIMITS, PROTOCOL_MINOR, HTTP, HYBRID_TLS_GROUPS, OPS, ANSWER_OPS, checkResult, sealRequest, createFrameReader,
   verifyEvidence, answerHasher, requestHash, newRequestId, settlementOf, createSequenceChecker, canonicalBytes,
   createEvidenceAssembler, LIMITS as P_LIMITS, verifyList, routeProjectOf, T, check, keyIdOf, parsePublicKey, canonical,
 } from './protocol.js';
@@ -276,7 +276,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
   function call(op, payload, { signal, credential: cred = credential, requestId, resend = false, taskId } = {}) {
     // taskId (v0.4): the agent task a request was made under; for op 'result' it turns on the task-figure check.
     if (taskId !== undefined && !(typeof taskId === 'string' && /^[0-9a-f]{32}$/.test(taskId))) throw new ProtocolError('bad_request', 'taskId: 32 lower-case hex characters', { request_id: requestId });
-    if (taskId !== undefined && op === 'chat' && taskId !== payload?.task_id) throw new ProtocolError('bad_request', 'taskId differs from payload.task_id', { request_id: requestId });
+    if (taskId !== undefined && ANSWER_OPS.includes(op) && taskId !== payload?.task_id) throw new ProtocolError('bad_request', 'taskId differs from payload.task_id', { request_id: requestId });
     // R-G8: the replay check is taken only when the caller says this is a resend of a request already sent
     // (resend: true, with its requestId). Otherwise a chat with no data frames gets the full check.
     if (resend !== true && resend !== false) throw new ProtocolError('bad_request', 'resend must be a boolean');
@@ -319,7 +319,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     try {
       for await (const f of run0(op, payload, { ...opts, st })) { if (first && f.t === 'error' && f.final) refused = true; first = false; yield f; }
     } finally {
-      if (op === 'chat' && !opts.resend && (!st.got200 || refused)) await store.set(KEYS.sent(opts.requestId), null).catch(() => {});
+      if (ANSWER_OPS.includes(op) && !opts.resend && (!st.got200 || refused)) await store.set(KEYS.sent(opts.requestId), null).catch(() => {});
     }
   }
   async function* run0(op, payload, { signal, cred, requestId, resend = false, taskId, st = {} }) {
@@ -332,7 +332,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     // v0.4: remember the first send time of this request_id (a resend or a later op 'result' keeps the first one).
     // Only for chat (the op with evidence), only on the first send (a resend must not pose as the first), never fatal
     // (without it a later recorded copy is simply not bounded); removed once the answer's own entry is stored.
-    if (op === 'chat' && !resend) { try { const sk = KEYS.sent(requestId); if (!Number.isSafeInteger(await store.get(sk))) await store.set(sk, request.issued_at); } catch { /* hint only */ } }
+    if (ANSWER_OPS.includes(op) && !resend) { try { const sk = KEYS.sent(requestId); if (!Number.isSafeInteger(await store.get(sk))) await store.set(sk, request.issued_at); } catch { /* hint only */ } }
     let res;
     let answer;
     for (let reverified = false; ;) {
@@ -358,7 +358,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
 
     // (e) frames: decoded by createFrameReader, grammar by createSequenceChecker (both @idyl/protocol).
     const reader = createFrameReader(answer);
-    const seq = createSequenceChecker({ op, request_id: expectedId, task_id: op === 'chat' ? payload?.task_id : op === 'result' ? taskId : undefined });
+    const seq = createSequenceChecker({ op, request_id: expectedId, task_id: ANSWER_OPS.includes(op) ? payload?.task_id : op === 'result' ? taskId : undefined });
     const hasher = answerHasher();
     let nData = 0;
     let held = null; // chat settlement waiting for its evidence (replay marking)
@@ -387,7 +387,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
           if (f.t === 'evidence') await checkAndStoreEvidence(f, { record, request, op, expectedId, nData, hasher, settlement: settlementOf(seq.settlement), resend });
           // A chat settlement with no data before it is held until its evidence is checked, so a replay's settlement
           // (the FIRST request's charge) is yielded marked `replayed` too and never looks like a second charge.
-          if (op === 'chat' && f.t === 'settlement' && !f.final && nData === 0) { held = f; continue; }
+          if (ANSWER_OPS.includes(op) && f.t === 'settlement' && !f.final && nData === 0) { held = f; continue; }
           if (held) { if (f.replayed) held.replayed = true; const h = held; held = null; yield h; }
           yield f;
         }
@@ -421,7 +421,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     }
     let v = verifyEvidence(f.bundle, gateway.sig_pub, expect);
     let replayed = false;
-    if (!v.ok && op === 'chat' && nData === 0 && resend) {
+    if (!v.ok && ANSWER_OPS.includes(op) && nData === 0 && resend) {
       // R-G8 replay form for a chat whose request_id the gateway already knows: settlement evidence(final), no
       // data, carrying the FIRST request's bundle. Its hashes bind that first request and answer, so check it as a
       // recorded outcome (op 'result'): request_id, signature, and the record of the boot it names. A real empty

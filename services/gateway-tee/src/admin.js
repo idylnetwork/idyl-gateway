@@ -15,6 +15,8 @@
 //                  total_day_usd_micro, max_price_e8 }, within the measured config's `own_token`; the first call needs the first five, later ones say only what
 //                  changes. Mint, program and decimals can never be changed (topup/own-token.js)
 //   topupTokenShow  what is set now, and what was credited in it in 24 hours; read only
+//   pictures       pictures in our apps (pictures.js): {} shows what is set and whether they are available; { on, tiers, per_answer, per_task }
+//                  sets what is given, within the measured config's `pictures`. Off until switched on; kept in the ledger
 //   setStatus      G1 account status: { account_id, status: active | suspended }
 //   blockProvider  R-P5 / E6 abuse report: { provider, provider_request_id } blocks that account for that provider only
 //   providerReport R-P5: { provider, provider_request_id, issued_at (ms), signature (ed25519, 128 hex) } a provider's
@@ -65,10 +67,11 @@ import { ADMIN_AUTH_FAILURES_PER_MINUTE, ADMIN_MAX_BODY } from './constants.js';
 import { planRecovery, RECOVERY_OPS, RECOVERY_CODES } from './recovery.js';
 import { HOLD_REASONS } from './topup/topup.js';
 import { tokenPayloadOk } from './topup/own-token.js';
+import { picturesPayloadOk } from './pictures.js';
 import { PROVIDERS } from '../../provider-tee/src/constants.js';
 
 export const ADMIN_PATH = '/v1/admin';
-export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'pictures', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
 /** Ledger refusal codes passed back to the operator (anything else is `internal`). */
 export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_key', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
 /** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
@@ -79,9 +82,11 @@ export const ADMIN_PROVIDER_CODES = Object.freeze(['not_in_review']);
 /** Crypto top-ups (topup/topup.js): off here, nothing open with that event id or reason, or another number of them than given;
  *  token_*: no place for one in the measured config, the first call did not say all, another mint than the one set, not a mint (or one of another coin), not a plain small PNG, above the measured limits, live without a highest price that is believed. */
 export const ADMIN_TOPUP_CODES = Object.freeze(['topup_off', 'topup_unavailable', 'no_such_hold', 'amount_differs', 'token_no_place', 'token_incomplete', 'token_fixed', 'token_mint', 'token_logo', 'token_limits', 'token_price']);
+/** pictures: none in the measured config (or off since boot, health says why); a tier the measured config does not have. */
+export const ADMIN_PICTURE_CODES = Object.freeze(['no_pictures', 'pictures_tiers']);
 /** grant: a new event id must say whether the credit was paid for. */
 export const ADMIN_GRANT_CODES = Object.freeze(['event_id_unmarked']);
-export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_GRANT_CODES]);
+export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_PICTURE_CODES, ...ADMIN_GRANT_CODES]);
 
 const str = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/; // The ledger's account ids (randomId: 16 random bytes, hex)
@@ -162,6 +167,9 @@ function plan(op, p) {
     case 'topupToken':
       if (!tokenPayloadOk(p)) return null;
       return (_l, x) => topupOf(x).topupToken(p);
+    case 'pictures':
+      if (!picturesPayloadOk(p)) return null;
+      return (_l, x) => x.pictures(p);
     case 'topupTokenShow':
       if (Object.keys(p).length) return null;
       return (_l, x) => topupOf(x).topupTokenShow();
@@ -213,15 +221,17 @@ function plan(op, p) {
 }
 const isoTime = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z$/.test(v) && Number.isFinite(Date.parse(v));
 
-/** The admin ops that call provider-tee (main.js passes them in `extra`): R-K1 clearReview, E6 banKey. */
-export function providerOps(providers) {
+/** The admin ops that call provider-tee (main.js passes them in `extra`): R-K1 clearReview, E6 banKey. pics: { spec, providers } of pictures.js. */
+export function providerOps(providers, pics = null) {
+  const ofPictures = (route_id) => pics?.spec.route.id === route_id;
   return {
     clearReview: (route_id) => {
-      if (providers.clearReview(route_id) !== true) throw Object.assign(new Error('not in review'), { code: 'not_in_review' });
+      if ((ofPictures(route_id) ? pics.providers : providers).clearReview(route_id) !== true) throw Object.assign(new Error('not in review'), { code: 'not_in_review' });
       return { route_id, cleared: true };
     },
     banKey: (provider, key_id) => {
       const r = providers.banKey(provider, key_id);
+      if (pics?.spec.route.provider === provider) pics.providers.banKey(provider, key_id); // the same key, in the pictures' own pool
       return { provider, key_id, moved: r?.moved ?? 0, unassigned: r?.unassigned ?? 0 };
     },
   };
@@ -264,7 +274,7 @@ export function createAdmin({ ledger, tokenSha256, log = () => {}, now = Date.no
       const result = await run(ledger, extra);
       return answer(op, 200, 'ok', result);
     } catch (e) {
-      const code = ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) || ADMIN_TOPUP_CODES.includes(e?.code) || ADMIN_GRANT_CODES.includes(e?.code) ? e.code : 'internal';
+      const code = ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) || ADMIN_TOPUP_CODES.includes(e?.code) || ADMIN_PICTURE_CODES.includes(e?.code) || ADMIN_GRANT_CODES.includes(e?.code) ? e.code : 'internal';
       return answer(op, code === 'internal' ? 500 : 409, code);
     }
   }

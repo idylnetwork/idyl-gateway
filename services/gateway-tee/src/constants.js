@@ -137,3 +137,7 @@ export const ADMIN_MAX_BODY = 65536;
  * entry is a code and a settlement (~0.5 KB on the heap): ≤ ~25 MB in all. */
 export const OWN_REFUSALS_MAX = 50_000;
 export const OWN_REFUSALS_PER_ACCOUNT = ACCOUNT_REQUESTS_PER_MINUTE * 12;
+/** Pictures (pictures.js), apart from the chat limits: one account's in a minute and at once, and everybody's at once. */
+export const PICTURES_PER_MINUTE = 10;
+export const PICTURES_CONCURRENT = 1;
+export const PICTURES_AT_ONCE = 8;

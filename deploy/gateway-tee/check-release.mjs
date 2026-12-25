@@ -232,6 +232,13 @@ export async function checkGatewayConfig(config, { rehearsal = false, prices = n
   const topup = topupConfigProblem(config); // topup_bad
   if (topup) problems.push(topup);
   else if (config.topup) problems.push(...topupValueProblems(config));
+  const { picturesConfigProblem, picturesOf } = await import('../../services/gateway-tee/src/pictures.js');
+  const pictures = picturesConfigProblem(config); // pictures_bad
+  if (pictures) problems.push(pictures);
+  else if (config.pictures && prices) {
+    const { off } = picturesOf(config, prices);
+    if (off) problems.push(`pictures_price: ${off} (${config.pictures.route.id}; one picture as 1M output units)`);
+  }
   try {
     (await import('../../services/gateway-tee/src/routing.js')).routePreferenceOf(config);
   } catch (e) {

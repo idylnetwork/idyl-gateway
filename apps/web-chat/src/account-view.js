@@ -288,7 +288,7 @@ export function createAccountView({ api, actions, gatewayState }) {
   }
 
   const usageTable = (rows) => table('Requests and charges', ['When', 'Model', 'Tokens in / out', 'Result', 'Charged'], rows.map((r) => [
-    when(r.at), r.api_key_id ? h('span', {}, r.model, h('small', { class: 'ac-cached muted', text: `API key: ${r.key_name}` })) : r.model, h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
+    when(r.at), r.api_key_id ? h('span', {}, r.model, h('small', { class: 'ac-cached muted', text: `API key: ${r.key_name}` })) : r.model, r.images ? `${num(r.images)} ${r.images === 1 ? 'picture' : 'pictures'}` : h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
     h('span', { class: r.outcome === 'settled' ? 'ac-ok' : 'ac-warn', text: OUTCOME[r.outcome] ?? r.outcome }), `${fmtMicro(r.charge_micro)}${r.refund_pending ? ' (may be reduced)' : ''}`,
   ]));
   /** `add`: how balance is added: 'link' = in Billing, 'paused' = there, but it is credited later, 'here' = in the card below, null = not now. */
@@ -499,7 +499,8 @@ export function createAccountView({ api, actions, gatewayState }) {
             note(more ? 'Only the newest are shown. ' : null, 'IDYL does not record the device or address of a sign-in. ', actions.signInKept() ? '“Sign out” ends the one of this browser, in all its tabs; “Sign out everywhere” ends all of them at once. To keep a sign-in only in its tab, sign out and turn off “Keep me signed in on this browser” before you sign in again. Closing the tab does not end it at the gateway: sign out when you are done.' : '“Sign out” ends the one of this tab; “Sign out everywhere” ends all of them at once. Closing the tab does not end it at the gateway: sign out when you are done.'), endAll()),
           card('This browser',
             h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'keep-history', checked: actions.keepHistory(), onchange: (e) => actions.setKeepHistory(e.target.checked, e.target) }), ' Keep conversations in this browser'),
-            note(T.HISTORY_NOTE), h('button', { type: 'button', class: 'wc-link', onclick: actions.deleteAllConversations, text: 'Delete all conversations' })),
+            note(T.HISTORY_NOTE), h('button', { type: 'button', class: 'wc-link', onclick: actions.deleteAllConversations, text: 'Delete all conversations' }),
+            api.images() ? [h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'want-pictures', checked: actions.wantPictures(), onchange: (e) => actions.setWantPictures(e.target.checked) }), ' Let models create pictures in Chat'), note(T.PICTURES_NOTE(fmtMicro(api.images().price_image), api.images().per_answer))] : null),
           card('Gateway check', h('p', { text: verified ? 'This page verified IDYL’s gateway before sending anything.' : 'The gateway is not verified.' }),
             h('button', { type: 'button', class: 'btn-ghost btn-sm', onclick: actions.openVerify, text: 'What this page checks' })),
         ];
