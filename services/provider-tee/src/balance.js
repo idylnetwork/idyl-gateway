@@ -11,7 +11,8 @@
 //   Phala     402 insufficient_quota: the account's balance or a budget set on the key; the answer does not say which.
 //   The one without a TEE (documentation, 2026-12-26)
 //             402 insufficient_credits: nothing left (outside.js says so, as the word means less at NEAR AI).
-//             402 insufficient_credits_for_hold: less left than this one request could cost.
+//             402 insufficient_credits_for_hold: less left than this one request could cost. Answers may be 8 to 16 times as long
+//             since 2026-12-27 (R-B3), so it comes while that much more is left than before: keep more there.
 //             402 key_budget_exceeded, key_daily_budget_exceeded: a limit set on this key.
 // Any other 402 counts as an empty account.
 //

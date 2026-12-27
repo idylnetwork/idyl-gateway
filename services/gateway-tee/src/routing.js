@@ -4,23 +4,29 @@
 // in a list signed by the release key), never from env or a request. Route status, provider and grade come from
 // the provider module (`providers.routes()`); this file only decides.
 
-const TIERS = new Set(['standard', 'fast', 'unrestricted']);
 import * as P from '../../../packages/idyl-protocol/src/index.js';
+
+const TIERS = new Set(['standard', 'fast', 'unrestricted']);
 const GRADES = { relay: 0, e2e: 1 };
 /**
  * R-O3: `open` (the provider itself reads the text) is no step of that scale. An open route serves an open offering and
  * nothing else, and nothing else serves an open offering.
  */
 const serves = (grade, min) => (grade === 'open' || min === 'open' ? grade === min : Object.hasOwn(GRADES, grade) && GRADES[grade] >= GRADES[min]);
-/** The most output tokens one request to an open offering may ask for; an offering may set less (`max_tokens`). */
-export const OPEN_MAX_TOKENS = 131_072;
+/** The most output tokens one request to an open offering may ask for (R-B3, as for every other); an offering may set less (`max_tokens`). */
+export const OPEN_MAX_TOKENS = P.LIMITS.ANSWER_MAX_TOKENS;
 /**
- * R-B0: the most for an offering with a route whose provider bills to its end after a stop (`abort_bills_all`), which must be set:
- * the gateway's own limits (constants.js: 9 to 10 minutes) close an answer and leave that bill with IDYL, so the longest answer has
- * to end before them. With the wait for its first token that takes 50 tokens a second; the slowest measured of these routes
- * (2026-12-26) writes 66.
+ * R-B0: the most for an offering with a route whose provider bills to its end after a stop (`abort_bills_all`), which must be set.
+ * Until 2026-12-27 it was 24,000, so that every answer ended before our own limit of 10 minutes. That limit is gone (R-B3). What
+ * can still leave such a bill with somebody who did not get the answer:
+ *   - the person left or pressed Stop: read to its end and paid by the person, so this number bounds what a runaway answer costs them;
+ *   - no first token in 60 s: closed and free, the whole answer that follows is IDYL's bill;
+ *   - a release: what still runs after 8.5 minutes (over 30,000 tokens at 66 a second, the slowest measured) is closed and paid by
+ *     our count, the rest is IDYL's;
+ *   - 5 minutes of silence: the model hangs, there is hardly a rest; a crash: the whole hold is charged (R-B4 d).
+ * So it is about half of what the others may have: longer than any answer that is not a loop.
  */
-export const TO_ITS_END_MAX_TOKENS = 24_000;
+export const TO_ITS_END_MAX_TOKENS = 131_072;
 
 /**
  * R-C1 "a route is never sold below what it costs": what each route costs IDYL, per 1M tokens in micro-USD (the
@@ -125,7 +131,7 @@ export function loadCatalog(list, { routeCosts = null, knownRoutes = null } = {}
     // R-O2; a Set says nothing of the routes, so with one no offering is open (fail closed)
     const known = (r) => (knownRoutes instanceof Map ? knownRoutes.get(r) : null);
     if (knownRoutes && o.routes.some((r) => (known(r)?.grade === 'open') !== isOpen)) throw new Error(`catalog: offering ${o.id} mixes open routes with others`);
-    if (o.routes.some((r) => known(r)?.abort_bills_all === true) && !(o.max_tokens <= TO_ITS_END_MAX_TOKENS)) throw new Error(`catalog: offering ${o.id} needs max_tokens of at most ${TO_ITS_END_MAX_TOKENS}: its provider bills to the end what our time limits close`);
+    if (o.routes.some((r) => known(r)?.abort_bills_all === true) && !(o.max_tokens <= TO_ITS_END_MAX_TOKENS)) throw new Error(`catalog: offering ${o.id} needs max_tokens of at most ${TO_ITS_END_MAX_TOKENS}: its provider bills to the end after a stop`);
     const kept = [];
     const prices = Object.create(null);
     let below = false;

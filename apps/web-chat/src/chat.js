@@ -3,7 +3,8 @@
 // evidence checked before they arrive here (I17). This file only decides what to send and how to show what came back:
 //   - R-A2: each conversation has a gateway task with the user's spending cap; every paid turn names it (task_id), a
 //     cap change is sent (task.update) before the next turn, an unknown or closed task is opened again once.
-//   - Shorter answers near a low balance or cap (as Desktop): max_tokens so the gateway's hold fits.
+//   - How long an answer may be is the gateway's: no max_tokens is sent, it fits the answer to the window, the balance and the cap (R-B3).
+//     An answer that reached its length says so, and the person can let it go on.
 //   - The price shown for the model goes with each message (max_price): dearer by now, it is refused at no charge.
 //   - R-K1 label from the proof at the end; cut answers marked; R-B7 charge and balance from the settlement frame.
 //   - Models that are not private (R-O1): never "Verified" (R-O7); one that is billed to its end says so after Stop (R-O9).
@@ -15,26 +16,11 @@ import { createPictureAssembler } from '../../../packages/idyl-protocol/src/pict
 import { isOpen } from './model-info.js';
 import { TOOL_NAME, SYSTEM_TEXT, TOOL_RESULT, pictureMode, pictureTool, pictureArgs, resultFor, addToolCalls, cleanCalls, stepMessages, earlierAnswer, earlierPictures, madeIn } from './pictures.js';
 
-/** The shortest answer asked for (Desktop answer-limit.js). */
-export const MIN_ANSWER_TOKENS = 2048;
-const inputBound = (bytes) => Math.ceil(bytes * 1.15) + 1024;
-const byteLength = (s) => new TextEncoder().encode(s).length;
 /** Provider evidence kept with an answer in this browser at most this big (larger: its hash stays in the bundle). */
 export const MAX_KEPT_PROVIDER_EVIDENCE = 512 * 1024;
 export const NO_LIMIT = 'none';
 export const CAP_CHOICES = Object.freeze([500_000, 2_000_000, 5_000_000, 20_000_000, NO_LIMIT]);
 export const DEFAULT_CAP = 2_000_000;
-
-/** max_tokens for an answer, or null: the offering's default (Desktop's rule: with little left of the window still MIN_ANSWER_TOKENS). */
-export function answerLimit(off, { messages, roomMicro }) {
-  const want = off?.default_max_tokens;
-  if (!Number.isInteger(want) || want <= MIN_ANSWER_TOKENS) return null;
-  const bytes = byteLength(JSON.stringify(messages));
-  let n = want;
-  if (Number.isSafeInteger(off.context_window)) n = Math.max(MIN_ANSWER_TOKENS, Math.min(n, off.context_window - Math.ceil(bytes / 3) - 1024));
-  if (Number.isFinite(roomMicro) && off.price_out > 0) n = Math.min(n, Math.floor((roomMicro * 1e6 - inputBound(bytes) * (off.price_in || 0)) / off.price_out));
-  return n >= want || n < MIN_ANSWER_TOKENS ? null : n;
-}
 
 /** An offering's price now, as a request carries it: the most this page accepts. */
 export const priceNow = (o) => ({ price_in: o.price_in, price_out: o.price_out, price_cached: o.price_cached ?? o.price_in });
@@ -66,6 +52,7 @@ export async function readFrames(frames, end, onDelta, onThinking = () => {}, on
       const text = typeof f.d?.content === 'string' ? f.d.content : '';
       if (text) onDelta(text);
       if (f.d?.tool_calls) addToolCalls(end.calls, f.d.tool_calls);
+      if (typeof f.d?.finish_reason === 'string') end.finish = f.d.finish_reason;
       if (f.d?.image) onImage(f.d);
     } else if (f?.t === 'error') end.error = String(f.code || 'internal');
     else if (f?.t === 'settlement') {
@@ -84,17 +71,20 @@ export const kindAgreed = (conv, offering, pickedHere) => !conv?.messages.length
 /** The model went away before it gave anything, or the person has yet to say yes to it (R-O4), and nothing was charged: the message is taken back, its text returns to the box. */
 export const nothingCame = (reply) => ['no_route', 'provider_check_failed', 'consent_required'].includes(reply?.error) && !reply.content && !reply.pictures && !(reply.charge > 0);
 
-const newEnd = () => ({ final: false, data: 0, calls: [], settlement: null, evidence: null, providerEvidence: null, error: null, replayed: false });
+/** The conversation's last answer reached its length and has text to go on from. */
+export const canContinue = (conv, m) => m.atLength === true && !m.pending && !m.error && Boolean(m.content.trim()) && conv?.messages.at(-1) === m;
+
+const newEnd = () => ({ final: false, data: 0, calls: [], settlement: null, evidence: null, providerEvidence: null, error: null, replayed: false, finish: null });
 const WORST = ['cut', 'unverified', 'open', 'verified'];
 const TASK_GONE = new Set(['unknown_task', 'task_closed']);
 const capOf = (v) => (v === NO_LIMIT ? null : v);
 
 /**
- * createChat({ gateway, credential: () => cred|null, balance: () => micro|null, freshBalance: async () => micro|null (read now), now })
+ * createChat({ gateway, credential: () => cred|null, now })
  *   .send({ conv, offering, text, effort, images, onDelta, onThinking, onPicture, beforePicture, keepPicture }) → the reply message (also appended to conv.messages)
  *   conv: { id, messages: [], capMicro (number|'none'), taskId?, gwCap?, spentMicro? } (mutated; the caller saves it)
  */
-export function createChat({ gateway, credential, balance = () => null, freshBalance = null, now = Date.now, newId = () => globalThis.crypto.randomUUID() }) {
+export function createChat({ gateway, credential, now = Date.now, newId = () => globalThis.crypto.randomUUID() }) {
   const busy = new Set();
 
   async function openTask(conv, cred) {
@@ -113,9 +103,6 @@ export function createChat({ gateway, credential, balance = () => null, freshBal
     }
     return conv.taskId;
   }
-
-  /** What this conversation may still spend: the cap minus its spend (none: no limit). */
-  const roomOf = (conv) => (conv.capMicro === NO_LIMIT ? null : Math.max(0, conv.capMicro - (conv.taskSpent || 0)));
 
   /** What the end of a request says of the money: on the reply, and on the conversation's task. */
   function settle(conv, reply, settlement) {
@@ -261,13 +248,8 @@ export function createChat({ gateway, credential, balance = () => null, freshBal
         if (level) params.reasoning_effort = level;
       }
       if (Object.keys(params).length) payload.params = params;
-      const limitWith = (has) => { const all = [has, roomOf(conv)].filter(Number.isFinite); return answerLimit(offering, { messages: params.tools ? [...messages, params.tools] : messages, roomMicro: all.length ? Math.min(...all) : null }); };
       const lastStep = mode === 'tool' ? images.per_answer + 1 : 0;
       for (let step = 0; ; step++) {
-        let limit = limitWith(reply.balanceAfter ?? balance());
-        if (step === 0 && freshBalance && limit !== limitWith(null)) limit = limitWith((await freshBalance()) ?? balance()); // an old, lower balance must not shorten the answer
-        if (limit) payload.max_tokens = limit;
-        else delete payload.max_tokens;
         const thoughtBefore = reply.thinkingMs ?? 0;
         let started = false; // the answer itself, not blank lines before the thinking
         let thinkingFrom = null;
@@ -315,7 +297,9 @@ export function createChat({ gateway, credential, balance = () => null, freshBal
           if (reply.evidence) (reply.earlierEvidence ??= []).push(reply.evidence);
           reply.evidence = evidence;
         }
-        const calls = whole && step < lastStep ? cleanCalls(end.calls, newId) : [];
+        const atLength = whole && end.finish === 'length'; // its last call may be half: none is run
+        if (atLength) reply.atLength = true;
+        const calls = whole && !atLength && step < lastStep ? cleanCalls(end.calls, newId) : [];
         if (!calls.length) return reply;
         const from = reply.stepFrom ?? 0;
         const said = await runCalls(calls, { conv, cred, reply, images, signal, onPicture, beforePicture, keepPicture });
@@ -340,7 +324,7 @@ export function createChat({ gateway, credential, balance = () => null, freshBal
     return reply;
   }
 
-  return { send, sendPicture, busy: (id) => busy.has(id), roomOf };
+  return { send, sendPicture, busy: (id) => busy.has(id) };
 }
 
 /** open: of a model that is not private there is no proof to check, whatever the gateway says (R-O7). grade: the answer's own, from its evidence. */

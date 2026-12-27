@@ -89,8 +89,10 @@ export const REFUSAL_TEXT = Object.freeze({
   unknown_request: 'IDYL no longer has an answer for this request.',
   internal: 'IDYL’s gateway had a problem with this request.',
   bad_envelope: 'IDYL’s gateway could not open this request. Send it again.',
-  total_timeout: 'The answer reached the 10-minute limit and was cut off.',
+  total_timeout: 'The answer took too long, so IDYL’s gateway ended it.',
   provider_error: 'The model failed while answering, so the answer was cut off.',
+  provider_silent: 'The model stopped answering before it was finished, so the answer was cut off.',
+  gateway_update: 'IDYL’s gateway was updated before the answer was finished, so the answer was cut off. Send the message again.',
   bad_evidence: 'The answer’s evidence did not check out. Treat this answer as unverified.',
   cut: 'The connection broke, so the answer was cut off.',
 });
@@ -201,6 +203,10 @@ export const HISTORY_NOTE = 'Kept only in this browser, never on IDYL’s server
 export const KEPT_HERE = 'Chats are kept only in this browser. We don’t store them.';
 export const NOT_KEPT = 'Not kept: gone when you close or reload this tab';
 export const NO_ANSWER_TEXT = 'The model ended without writing an answer.';
+/** An answer that is whole as far as it goes (R-B3). What "Continue" sends, as a message of the person. */
+export const AT_LENGTH_TEXT = 'The answer reached its length limit.';
+export const CONTINUE = 'Continue';
+export const CONTINUE_TEXT = 'Continue from where your answer stopped.';
 export const SEND_SOON = 'Your message goes out as soon as the gateway is checked.';
 export const DELETED_ELSEWHERE = 'This conversation was deleted from this browser. What you still see here is not kept.';
 export const NOT_SAVED = 'This browser could not save the change.';

@@ -24,7 +24,7 @@ import { pqGet, pqRequest, readBody, pqFetch, BEFORE_WRITE_CODES } from '../pq-t
 import { CheckFailed, ProviderError } from '../errors.js';
 import { attestGpus } from '../nras.js';
 import { upstreamBody, readChatStream, httpError, unreachableError, reportResponse } from '../openai-stream.js';
-import { PROOF } from '../constants.js';
+import { PROOF, TRANSPORT } from '../constants.js';
 import { speechAt } from '../speech.js';
 import { TINFOIL_ROUTER_IDENTITY } from '../../../../packages/idyl-protocol/src/lists.js';
 import { verifyDocument, verifyRouter, defaultTinfoilVerifier, PROJECT_RE } from '../../../../packages/idyl-provider-verify/src/tinfoil.js';
@@ -150,6 +150,7 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
             body,
             signal,
             pinSpki: handle.spki, // G4 binding: every connection pinned to the attested key, checked before the body
+            idleTimeoutMs: TRANSPORT.ANSWER_IDLE_TIMEOUT_MS,
           });
         } catch (e) {
           if (signal?.aborted) {

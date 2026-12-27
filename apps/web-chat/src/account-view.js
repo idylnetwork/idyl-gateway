@@ -443,7 +443,7 @@ export function createAccountView({ api, actions, gatewayState }) {
       render: (l) => [
         card('Requests', facts([
           ['Requests per minute', num(l.requests_per_minute)], ['Account operations per minute', num(l.account_ops_per_minute)], ['Requests at the same time', num(l.concurrent_requests)],
-          ['Longest wait for the first word', duration(l.first_token_timeout_ms)], ['Longest answer', duration(l.total_timeout_ms)],
+          ['Longest wait for the first word', duration(l.first_token_timeout_ms)], ...(l.answer_max_tokens ? [['Longest answer', `up to ${num(l.answer_max_tokens)} tokens, no time limit`], ['Ends an answer early', `${duration(l.silence_timeout_ms)} without a word from the model`]] : []), // a gateway before v0.24 says neither
           ['Largest request', `${num(l.max_request_bytes / (1024 * 1024))} MB`],
         ]), note(`For the whole account: this page, IDYL Desktop and all API keys together.${l.api_keys_requests_per_minute ? ` API keys can use up to ${num(l.api_keys_requests_per_minute)} of the requests a minute and ${num(l.api_keys_concurrent_requests)} at the same time, so there is always room for you.` : ''}`)),
         card('Spending', facts([

@@ -21,7 +21,7 @@ import { readRestoreMarker, clearRestoreMarker, RESTORE_MARKER, RESTORE_MARKER_T
 import { NO_CHARGES, addTotals, chargedOf, countCharge, heldOf, proveTotals, recentOf, wellFormed } from './usage-totals.js';
 import { canonicalWithParts, changedAccounts, sealNote } from './snapshots.js';
 import { LedgerError, SimulatedCrash } from './errors.js';
-import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, plausibleUsage, isCount, isAmount, inputBound } from './money.js';
+import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, plausibleUsage, isCount, isAmount, inputBound, answerLength } from './money.js';
 import * as B from './bonus.js';
 import * as C from './constants.js';
 import * as A from './accounts.js';
@@ -835,7 +835,7 @@ export class Ledger {
     return { status: 'in_progress' };
   }
 
-  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null } = {}) {
+  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null, fit = null } = {}) {
     if (typeof request_id !== 'string' || !REQUEST_ID.test(request_id)) throw new LedgerError('bad_request', 'request_id');
     id32(account_id, 'account_id');
     if (api_key_id !== null) id32(api_key_id, 'api_key_id');
@@ -847,13 +847,15 @@ export class Ledger {
     this.#admitting();
     if (!isCount(input_tokens)) throw new LedgerError('bad_request', 'input_tokens');
     const offering = this.catalog.offering(offering_id);
-    const maxTokens = max_tokens ?? offering?.default_max_tokens; // R-B1: the offering's default without one
+    let maxTokens = max_tokens ?? offering?.default_max_tokens; // R-B1: the offering's default without one
     if (offering && !isAmount(maxTokens)) throw new LedgerError('bad_request', 'max_tokens');
     const margin = offering ? this.#marginOf(this.working, offering) : 0;
     // R-C1: the price of the route the gateway picked at admission; it stays with the reservation, whatever the catalog says later
     if (admitted !== null && !(isCount(admitted?.price_in) && isCount(admitted.price_out))) throw new LedgerError('bad_request', 'prices');
     const from = admitted ?? offering;
     const prices = offering ? { price_in: from.price_in, price_out: from.price_out, ...cachedPriceField(from) } : null;
+    // R-B3: { least, usual, shared, places } (money.js answerLength; places: how many requests of an account can run at once): the answer may be shorter than max_tokens, down to `least`, if the money there is asks for it
+    if (fit !== null && !(isAmount(fit.least) && isAmount(fit.usual) && isAmount(fit.places))) throw new LedgerError('bad_request', 'fit');
     let cost = 0;
     if (offering) {
       try {
@@ -878,14 +880,21 @@ export class Ledger {
       if (task_id !== null && !task) throw new LedgerError('unknown_task');
       if (task && !task.open) throw new LedgerError('task_closed');
       // After admission (section 4 "Admitted --> Refused: no funds / agent cap reached"): recorded for R-B7.
+      const key = apiKeyOf(s, account_id, api_key_id);
+      const keyLeft = key?.limit != null ? key.limit - keySpent(key, this.now()) - keyHeld(s, key) : Infinity;
+      if (fit) {
+        const room = Math.max(0, Math.min(acct.balance_usd_micro, task && task.budget_cap !== null ? task.budget_cap - task.spent - task.held : Infinity, keyLeft));
+        const running = Object.values(s.reservations).reduce((n, r) => n + (r.account_id === account_id), 0);
+        maxTokens = answerLength(maxTokens, { room, prices, input_tokens, margin_permille: margin }, { ...fit, others: Math.max(0, fit.places - 1 - running) });
+        cost = maxCost(prices, input_tokens, maxTokens, margin); // R-B1: held for exactly what goes upstream
+      }
       let code = null;
       if (acct.balance_usd_micro < cost) code = 'no_funds'; // G2 (quota is always 0: no subscription)
       // G6, same tick as G2; a task with no limit (budget_cap null, R-A2 2026-12-16) is bound by G2 only, so a top-up
       // counts at the next request
       else if (task && task.budget_cap !== null && task.spent + task.held + cost > task.budget_cap) code = 'cap_reached';
       // v0.14: the API key's own monthly limit, same tick, so parallel requests cannot pass it together
-      const key = apiKeyOf(s, account_id, api_key_id);
-      if (!code && key?.limit != null && keySpent(key, this.now()) + keyHeld(s, key) + cost > key.limit) code = 'key_limit_reached';
+      if (!code && cost > keyLeft) code = 'key_limit_reached';
       if (key) key.last_used_at = this.now();
       if (code) {
         const t = this.now();
@@ -1273,14 +1282,26 @@ export class Ledger {
     }
   }
 
-  #routeParams(route_id) {
+  /** R-B4 (c): how fast the route writes and how long it goes on after a stop; null where that bounds nothing (it bills to its end). */
+  #routeParams(route_id, unmeasured = null) {
     let p = null;
     try {
-      p = this.providers?.routeParams?.(route_id) ?? null;
+      p = this.providers?.routeParams?.(route_id) ?? unmeasured;
     } catch {
-      p = null; // treated as not measured: never blocks boot
+      p = null; // never blocks boot
     }
     return p && isCount(p.max_tps) && isCount(p.abort_delay_ms) ? p : null;
+  }
+
+  /** R-B4 (d): what the usual length of the model would have held for this request; the hold itself may be many times that (R-B3). */
+  #usualHold(info, prices) {
+    let usual;
+    try {
+      usual = this.catalog.offering(info.offering_id)?.default_max_tokens;
+    } catch {
+      /* as a model that is gone */
+    }
+    return maxCost(prices, info.input_tokens, Math.min(info.max_tokens, isCount(usual) ? usual : C.USUAL_MAX_TOKENS), prices.margin_permille ?? C.INPUT_MARGIN_PERMILLE);
   }
 
   /** Policy (14), no forward mark: the fastest measured route of the offering (catalog offering.routes), or null. */
@@ -1308,12 +1329,12 @@ export class Ledger {
       const best = this.#fastestRoute(rec.offering_id);
       if (!best) return null;
       ({ id: route, p } = best);
-    } else p = this.#routeParams(rec.route_id);
-    if (!p) return null; // provider not measured: (a), (b), (d) only
+    } else p = this.#routeParams(rec.route_id, rec.estimate ? null : C.UNMEASURED_ROUTE); // without a journal a guess on a guess says nothing
+    if (!p) return null; // (a), (b), (d) only
     const factor = this.working.tail_factors?.[route] ?? 1000; // raised by R-B6
     if (rec.estimate === 'restored' || rec.estimate === 'restored_unknown') {
       // Policy (14): no journal out_tokens; it may have generated from its forward (or, without a mark, its
-      // reservation) until the R-B3 cut-off at the latest, then the abort delay
+      // reservation) for REQUEST_MAX_MS at the most, then the abort delay
       const start = rec.forwarded_at ?? rec.started_at;
       // up to the restore at the latest: the old VM was gone by then (a recovery decided later, e.g. after the 24 h
       // (b) window, must not grow the estimate); entries without restored_at fall back to now
@@ -1334,7 +1355,7 @@ export class Ledger {
    * exists, else (c) the estimate from the route's measured speed, else (d)." The journal is lost with the disk, so:
    *   - a reservation with the anchored forward mark (markForwarded): (b) with its route, key, provider_request_id
    *     and forward time; else (c) as a speed estimate (no journal out_tokens: max_tps × time it may have run, up to
-   *     the R-B3 10 min, + the abort delay); else (d);
+   *     REQUEST_MAX_MS, + the abort delay); else (d);
    *   - no mark (it may have been forwarded before the mark was anchored): never (a); no provider is known, so no
    *     (b); (c) with the fastest measured route of its offering (catalog offering.routes); else (d).
    * (c) is allowed on a restore although the VM died: the decision names it for restores.
@@ -1354,6 +1375,7 @@ export class Ledger {
       const unknown = !j && !!restoreCtx && !f; // restored, no mark: forwarded or not is unknown
       const info = {
         request_id: res.request_id,
+        offering_id: res.offering_id,
         forwarded: !!j || !!f || unknown, // never (a) on a restore (the decision lists only (b), (c), (d))
         route_id: j?.route_id ?? f?.route_id ?? null,
         provider: j?.provider ?? f?.provider ?? null,
@@ -1366,7 +1388,7 @@ export class Ledger {
         forwarded_at: j?.forwarded_at ?? f?.at ?? null,
         deadline: (j?.forwarded_at ?? f?.at ?? res.started_at) + C.PROVIDER_RECORD_WINDOW_MS,
       };
-      if (!j && restoreCtx) Object.assign(info, { estimate: unknown ? 'restored_unknown' : 'restored', offering_id: res.offering_id, started_at: res.started_at, restored: restoreCtx });
+      if (!j && restoreCtx) Object.assign(info, { estimate: unknown ? 'restored_unknown' : 'restored', started_at: res.started_at, restored: restoreCtx });
       decided.push({ info, res, j: j ?? (f ? { route_id: f.route_id, provider: f.provider, provider_key_id: f.provider_key_id ?? null, provider_request_id: f.provider_request_id ?? null, forwarded_at: f.at, input_tokens: res.input_tokens, max_tokens: res.max_tokens, restored: restoreCtx } : null) });
     }
     // provider calls in parallel, each bounded by PROVIDER_CALL_TIMEOUT_MS: boot waits at most one timeout
@@ -1436,7 +1458,7 @@ export class Ledger {
     this.journalFile.compact(new Set());
   }
 
-  /** R-B4: (a) never forwarded → all; (b) provider record → exactly that; (c) VM lived, measured → journal bound; (d) none. */
+  /** R-B4: (a) never forwarded → all; (b) provider record → exactly that; (c) VM lived → journal bound; (d) at most the usual length. */
   #refundRule(info, prices) {
     // A picture or a text the restart cut never reached the person: nothing is charged, whatever the provider made.
     if (pieceOf(prices)) return { rule: 'a', charge: 0, usage: null, source: 'reservation' };
@@ -1468,16 +1490,17 @@ export class Ledger {
     if (jb) {
       const p = providerCost(prices, jb); // never throws during recovery; capped by #applyRefund
       if (p.out_of_range) this.#emit({ type: 'provider_cost_out_of_range', route_id: info.route_id });
-      return { rule: 'c', usage: jb, source: 'journal_bound', charge: p.cost };
+      // the whole VM died: how long it wrote is a guess, which (d) bounds
+      return { rule: 'c', usage: jb, source: 'journal_bound', charge: info.estimate ? Math.min(p.cost, this.#usualHold(info, prices)) : p.cost };
     }
-    return { rule: 'd', charge: null };
+    return { rule: 'd', usage: null, source: 'reservation', charge: this.#usualHold(info, prices) };
   }
 
   /** rec was charged the full reservation; refund down to rule.charge (never above the reservation, I4). */
   #applyRefund(s, rec, rule) {
     rec.refund_rule = rule.rule;
-    if (rule.rule === 'd') return;
     const full = rec.amount;
+    if (rule.rule === 'd' && rule.charge >= full) return;
     const charge = Math.min(rule.charge, full);
     if (rule.source === 'provider_record' && rule.charge > full) this.#recordLoss(s, { request_id: rec.request_id, offering_id: rec.offering_id, loss: rule.charge - full, loss_exact: rule.exact ? (BigInt(rule.exact) - BigInt(full)).toString() : null, margin_permille: rule.margin_permille, price_in: rule.price_in, input_tokens: rule.input_tokens });
     const refund = full - charge;
@@ -1503,7 +1526,7 @@ export class Ledger {
       // entries recorded before forwarded_at/provider_key_id were kept: both are exact from the deadline and record
       const j = { ...r, forwarded_at: r.forwarded_at ?? r.deadline - C.PROVIDER_RECORD_WINDOW_MS, provider_key_id: r.provider_key_id ?? this.working.records[request_id]?.provider_key_id ?? null };
       const record = await this.#providerRecord(j, request_id);
-      const info = { ...r, forwarded: true, record };
+      const info = { ...r, offering_id: r.offering_id ?? this.working.records[request_id]?.offering_id, forwarded: true, record };
       const rule = this.#refundRule(info, { price_in: r.price_in, price_out: r.price_out, price_cached: r.price_cached, margin_permille: r.margin_permille });
       if (rule.rule === 'pending') continue;
       const { seq } = this.#mutate((s) => {

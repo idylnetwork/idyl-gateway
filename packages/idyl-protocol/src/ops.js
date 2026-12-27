@@ -353,6 +353,9 @@ export const RESULTS = Object.freeze({
     active_api_keys: T.opt(T.int(1)), // v0.14
     api_keys_requests_per_minute: T.opt(T.int(1)), api_keys_concurrent_requests: T.opt(T.int(1)), // v0.14: all API keys together, within the account's
     api_url: T.opt(T.nonEmpty(256)), // v0.14: the OpenAI-compatible API's base URL, absent while the gateway has none
+    // v0.24: an answer has no limit of time any more (total_timeout_ms stays for older pages and means nothing); it ends at this
+    // many tokens, or when its model is silent for so long
+    answer_max_tokens: T.opt(T.int(1)), silence_timeout_ms: T.opt(T.int(1)),
   }),
   // v0.12 (crypto top-ups). up false: the payment service does not answer now (then networks is what the gateway last
   // knew, every one `off`, or empty). Contracts and decimals are the measured config's, never the service's word.
@@ -429,7 +432,7 @@ export const RESULT_FIELDS_SINCE = Object.freeze({
   'topup.networks': [{ path: ['before_final_usd_micro'], since: 17 }, { path: ['account_day_usd_micro'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'price'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'own'], since: 20 }],
   'topup.address': [{ path: ['day'], since: 17 }],
   'topup.deposits': [{ path: ['deposits', '*', 'final'], since: 17 }, { path: ['deposits', '*', 'waits_final'], since: 17 }, { path: ['deposits', '*', 'bonus_usd_micro'], since: 20 }],
-  limits: [{ path: ['active_api_keys'], since: 14 }, { path: ['api_keys_requests_per_minute'], since: 14 }, { path: ['api_keys_concurrent_requests'], since: 14 }, { path: ['api_url'], since: 14 }],
+  limits: [{ path: ['active_api_keys'], since: 14 }, { path: ['api_keys_requests_per_minute'], since: 14 }, { path: ['api_keys_concurrent_requests'], since: 14 }, { path: ['api_url'], since: 14 }, { path: ['answer_max_tokens'], since: 24 }, { path: ['silence_timeout_ms'], since: 24 }],
 });
 /** Ops added after v0.3 (a gateway refuses them from an older client with unknown_op). */
 export const OPS_SINCE = Object.freeze({ 'open.consent': 23, transcribe: 22, image: 21, 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11, 'topup.networks': 12, 'topup.address': 12, 'topup.deposits': 12, 'topup.transfer': 12, 'keys.list': 14, 'keys.create': 14, 'keys.update': 14, 'keys.revoke': 14, 'terms.accept': 15 });

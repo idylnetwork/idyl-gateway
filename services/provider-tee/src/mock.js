@@ -7,7 +7,7 @@
 //   scenarios: route id → { deltas: string[], firstDelayMs, gapMs, proof, usage (or 'none'), rejectWith: code,
 //              errorAfter: n, errorUsage, verifyFails, neverClose, toolCalls, usageRecord, routeParams }
 import { ProviderError } from './errors.js';
-import { countInputAtLeast } from './count.js';
+import { countInputAtLeast, countInputAbout } from './count.js';
 
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
@@ -40,6 +40,7 @@ export function createMockProvider({ routes: given = MOCK_ROUTES, scenarios = {}
       return [{ enclave_key: `ek-${route.id}`, measurement: 'mock', evidence: Buffer.from(`mock-evidence-${route.id}`), checked_at: 1_700_000_000_000, accepted_list_version: acceptedListVersion, tcb_policy_version: tcbPolicyVersion }];
     },
     countInputAtLeast,
+    countInputAbout,
     async countInput(_route, request) {
       return Math.ceil(Buffer.byteLength(JSON.stringify(request.messages ?? [])) + 64);
     },

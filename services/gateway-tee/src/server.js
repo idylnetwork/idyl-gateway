@@ -21,6 +21,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { Duplex } from 'node:stream';
 import { MAX_ENVELOPE_BYTES } from './constants.js';
+import { boundedWriter } from '../../../packages/idyl-openai/src/http.js';
 import { TLS_GROUPS, TLS_MIN_VERSION, attestation } from './tee.js';
 import { P, ERR, plainError } from './protocol.js';
 import { keyExchangeOf } from './key-exchange.js';
@@ -65,6 +66,7 @@ function readBody(req, limit) {
 /** Adapt an http response to the pipeline's sink. */
 function responseSink(res) {
   let started = false;
+  const write = boundedWriter(res);
   const closeFns = new Set();
   const sink = {
     closed: false,
@@ -73,7 +75,7 @@ function responseSink(res) {
         started = true;
         res.writeHead(200, { 'content-type': P.HTTP.FRAMES_CONTENT_TYPE, 'cache-control': 'no-store' });
       }
-      res.write(b);
+      write(b);
     },
     end() {
       if (!started) {

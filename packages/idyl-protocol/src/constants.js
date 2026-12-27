@@ -8,7 +8,7 @@ export const PROTOCOL_VERSION = 1;
  * request without `proto` comes from a client of v0.3 or earlier (PROTO_ASSUMED_WHEN_ABSENT). A gateway answers each
  * client only with fields and ops of that client's version (resultFor): the compatibility rule.
  */
-export const PROTOCOL_MINOR = 23;
+export const PROTOCOL_MINOR = 24;
 export const PROTO_ASSUMED_WHEN_ABSENT = 3;
 
 const MIN = 60_000;
@@ -42,7 +42,14 @@ export const LIMITS = Object.freeze({
   MISSING_PROOF_WINDOW: 500,
   /** LOGIC (R-B3, section 4): no first token in 60 s → upstream aborted. */
   FIRST_TOKEN_TIMEOUT_MS: 60_000,
-  /** LOGIC (R-B3, section 4): 10 min total → upstream aborted. */
+  /** LOGIC (R-B3, 2026-12-27): an answer that began has no limit of time while the model writes;
+   * it ends when nothing has come from the provider for this long. */
+  SILENCE_TIMEOUT_MS: 5 * MIN,
+  /** LOGIC (R-B3, the same): the most tokens of one answer, thinking included; less where the model's window or the money ends. */
+  ANSWER_MAX_TOKENS: 256_000,
+  /** A chat that names no max_tokens never gets less than this: then it is refused (too_long, no_funds, agent_cap). */
+  ANSWER_MIN_TOKENS: 2_048,
+  /** One picture in all (pictures.js). Until v0.23 every answer; an answer in words has no such limit any more. */
   TOTAL_TIMEOUT_MS: 10 * MIN,
   /** LOGIC (G4, R-P2): provider check reused at most 1 h per (route, enclave key). */
   PROVIDER_CHECK_MAX_AGE_MS: HOUR,

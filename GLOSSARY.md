@@ -122,8 +122,8 @@ specification; the specification itself is not published; this glossary gives th
 | R-B0 | No loss: whatever a provider bills for a request, the user pays at the offering's price, on every outcome |
 | R-B1 | Reserve before forwarding: own input count times a margin plus max_tokens; max_tokens is always sent upstream |
 | R-B2 | Settle at price times usage read in the enclave, cached input at its own price; missing or implausible usage → own count, capped by the reservation |
-| R-B3 | Cut-off (client disconnect, 10 min total, no first token in 60 s): abort upstream at once, then settle what was billed |
-| R-B4 | Restart: held reservations are charged in full on boot, then refunded by the first rule that applies: (a) never forwarded, (b) provider record, (c) journal bound, (d) none |
+| R-B3 | An answer may take as long as it is being written, up to 256,000 tokens or what window and money leave. Cut-off (client disconnect, 5 min silence, no first token in 60 s): abort upstream at once, then settle what was billed |
+| R-B4 | Restart: held reservations are charged in full on boot, then refunded by the first rule that applies: (a) never forwarded, (b) provider record, (c) journal bound, (d) at most the usual length of the model is charged |
 | R-B6 | Daily reconciliation per provider key: our charges against the provider's billed usage; a gap alerts |
 | R-B7 | Every admitted request ends with a sealed settlement frame {request_id, charge, balances after, proof} |
 | R-B8 | A payment event is applied once, by the processor's event id |

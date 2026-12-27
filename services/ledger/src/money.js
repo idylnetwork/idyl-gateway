@@ -38,6 +38,34 @@ export function maxCost(prices, input_tokens, max_tokens, margin_permille) {
   return costOf(prices, inputBound(input_tokens, margin_permille), max_tokens);
 }
 
+/** The most output tokens `room` (micro-USD) can hold beside this input: maxCost of them is at most `room`. 0: none. */
+export function outputHeldBy(room, prices, input_tokens, margin_permille) {
+  const left = BigInt(Math.max(0, room)) * PER_MILLION - BigInt(inputBound(input_tokens, margin_permille)) * BigInt(prices.price_in);
+  if (left < 0n) return 0;
+  const n = prices.price_out > 0 ? left / BigInt(prices.price_out) : BigInt(Number.MAX_SAFE_INTEGER);
+  return n > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(n);
+}
+
+/**
+ * R-B3: how long an answer may be with `room` micro-USD free: `wanted`, or less where the money ends.
+ * A number the client named is kept while the money holds it. An answer that is to be as long as possible (`shared`), and a named
+ * number the money does not hold, leaves something for the requests beside it (sub-agents, another chat; `others` can still come):
+ *   - it takes half of what is free at most, and leaves each of the others an answer like this one of `usual` tokens, the length
+ *     gateways before v0.24 asked for: so what could run side by side then still can;
+ *   - where that would make it shorter than `usual`, it takes `usual` if the others are still left `least`, else half; and all there
+ *     is, up to `usual`, where no other request could be held anyway.
+ * Never below `least`: where the money does not hold that, the request is refused as before.
+ */
+export function answerLength(wanted, { room, prices, input_tokens, margin_permille }, { least, usual, shared, others = 0 }) {
+  const holds = (money) => outputHeldBy(money, prices, input_tokens, margin_permille);
+  const leaving = (tokens) => holds(room - others * costs(tokens));
+  if (!shared && wanted <= holds(room)) return wanted;
+  const costs = (tokens) => maxCost(prices, input_tokens, tokens, margin_permille);
+  const half = Math.floor(holds(room) / 2);
+  const alone = room - costs(half) < costs(least);
+  return Math.min(wanted, Math.max(Math.min(half, leaving(usual)), Math.min(usual, alone ? holds(room) : Math.max(half, leaving(least))), least));
+}
+
 /**
  * R-B2: provider usage is plausible when both counts are non-negative integers, output ≤ max_tokens, and input ≤
  * our own input count × margin × IMPLAUSIBLE_INPUT_FACTOR (logic leaves "implausible" input open: to be decided).

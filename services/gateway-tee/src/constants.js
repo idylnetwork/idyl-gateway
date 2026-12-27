@@ -7,7 +7,13 @@
 
 import { P } from './protocol.js';
 
-export const { REPLAY_WINDOW_MS, FIRST_TOKEN_TIMEOUT_MS, TOTAL_TIMEOUT_MS, JOURNAL_INTERVAL_MS, FRAME_BATCH_MS } = P.LIMITS;
+export const { REPLAY_WINDOW_MS, FIRST_TOKEN_TIMEOUT_MS, SILENCE_TIMEOUT_MS, TOTAL_TIMEOUT_MS, JOURNAL_INTERVAL_MS, FRAME_BATCH_MS } = P.LIMITS;
+
+/**
+ * An answer that has begun and waits for its model sends an empty data frame this often. The apps up to 0.6.3 give up after 90 s
+ * without a byte (idyl-verify transport.js), and so may a proxy on the way; R-B3 gives the model 5 minutes.
+ */
+export const ALIVE_INTERVAL_MS = 30_000;
 
 /**
  * R-B3: after an abort the gateway reads the upstream stream to its close. Bound on that read, so a provider
@@ -16,27 +22,23 @@ export const { REPLAY_WINDOW_MS, FIRST_TOKEN_TIMEOUT_MS, TOTAL_TIMEOUT_MS, JOURN
 export const ABORT_READ_MAX_MS = 30_000;
 
 /**
- * Bound on each provider-module call before forwarding (routes, countInput, verify incl. a fresh G4 check). The
- * 10 min total of R-B3 also runs from admission, so these calls count toward it.
+ * Bound on each provider-module call before forwarding (routes, countInput, verify incl. a fresh G4 check).
  */
 export const PROVIDER_CALL_MAX_MS = 60_000;
 /** A request waits at most this long for a route between two attested sessions (provider-tee verify waitMs), then it is refused, free. */
 export const RENEWAL_WAIT_MS = 30_000;
 
 /**
- * Section 4 Draining: in-flight requests finish within the 10 min limit (pilot pause up to 10 min, policy).
- * The drain waits for each request's own bound: 10 min from admission (R-B3's total runs from there), the
- * bounded read after an abort, plus a margin for settling. After it, the ledger's own drain waits until no
- * reservation is held. The compose's stop_grace_period must exceed this by the ledger's final checkpoint.
- */
-export const DRAIN_MAX_MS = TOTAL_TIMEOUT_MS + ABORT_READ_MAX_MS + 60_000;
-
-/**
- * Policy (2026-12-15): a release may pause service for up to 10 min (Draining). When the drain starts, requests
- * still running at DRAIN_PAUSE_MS − ABORT_READ_MAX_MS − 60 s are cut as on the 10 min total, so the drain ends
- * within this bound even for a request admitted just before it began.
+ * Section 4 Draining, policy (2026-12-15): a release may pause service for up to 10 min. An answer has no limit of time of its own
+ * (R-B3), so what still runs at DRAIN_PAUSE_MS − ABORT_READ_MAX_MS − 60 s after the drain began is cut then (gateway_update), read
+ * to its close and settled within the pause.
  */
 export const DRAIN_PAUSE_MS = 10 * 60_000;
+/**
+ * The drain gives up on a request at this point, which the cut above should never let happen. After it, the ledger's own drain waits
+ * until no reservation is held. The compose's stop_grace_period must exceed this by the ledger's final checkpoint.
+ */
+export const DRAIN_MAX_MS = DRAIN_PAUSE_MS + ABORT_READ_MAX_MS + 60_000;
 
 /**
  * Input tokens held for an open offering on top of our own bound (R-B1): that provider puts text of its own before a question,
@@ -67,8 +69,9 @@ export const ACCOUNT_CONCURRENT_REQUESTS = 4;
 export const API_KEYS_REQUESTS_PER_MINUTE = 45;
 export const API_KEYS_CONCURRENT_REQUESTS = 3;
 /**
- * The OpenAI libraries give up after 600 s and repeat the request twice, each a new charged one. So an answer of the
- * OpenAI-compatible API ends before that: this limit and then up to ABORT_READ_MAX_MS to read what the provider billed.
+ * The OpenAI libraries give up after 600 s without a byte and repeat the request twice, each a new charged one. An answer that is not
+ * streamed sends none before it is whole, so it ends before that: this limit and then up to ABORT_READ_MAX_MS to read what the
+ * provider billed. A streamed one has no such limit (R-B3).
  */
 export const PLAIN_TOTAL_TIMEOUT_MS = 540_000;
 

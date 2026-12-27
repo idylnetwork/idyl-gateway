@@ -88,16 +88,27 @@ export const ARCHIVE_CACHE_MAX = 1000;
 export const TINFOIL_MATCH_SKEW_MS = 5_000;
 // Providers whose R-B4 (b) record is found by key + model + time, not by provider_request_id (policy (9)).
 export const TIME_MATCHED_PROVIDERS = new Set(['tinfoil']);
-// Such a record is looked for only once the export is final for the request: its longest life (R-B3: 10 min)
-// plus an ingestion lag (5 min, to measure live). Until then the reservation stays pending (charged in full).
+// Such a record is looked for only once the export is final for the request. Only orphans are looked for, and an orphan's
+// answer was over when its gateway went, however long it had run (R-B3 sets no limit of time), so what is waited for is the
+// ingestion lag (5 min, to measure live), counted generously from the forward. Until then the reservation stays pending
+// (charged in full); a row that is not there yet is asked for again.
 export const TIME_MATCH_FINAL_MS = 15 * 60 * 1000;
 
 /** Policy (12): bound on one snapshot-sink call (put, has, putNote); a timeout is a failed put (R-G3.5). Same 5 s
  * as the anchor client's timeout. */
 export const SINK_CALL_TIMEOUT_MS = 5000;
 
-/** R-B3: an answer is cut at 10 min total. Policy (14) uses it to bound a restored request's run time. */
+/**
+ * Policy (14): how long a request held by a restored snapshot is taken to have run at most, at its route's highest speed. Not a
+ * limit of an answer (R-B3 has none since 2026-12-27): nobody knows when the old VM died, and this bounds what is charged for it.
+ */
 export const REQUEST_MAX_MS = 10 * 60 * 1000;
+
+/** R-B4 (c), 2026-12-27: what a provider is taken to write after the journal's last word while nobody has measured it. Generous. */
+export const UNMEASURED_ROUTE = Object.freeze({ max_tps: 1000, abort_delay_ms: 1000 });
+
+/** R-B4 (d) for a model that left the catalog meanwhile: the longest default_max_tokens any model has. */
+export const USUAL_MAX_TOKENS = 32_768;
 
 /** R-P5: a provider's abuse report: domain of the signed bytes; accepted within this age (and this far ahead of our
  * clock); the same report is refused again within that window (kept in the anchored state). */

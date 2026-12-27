@@ -144,6 +144,7 @@ export function createModule({ host, connect = connectPublic } = {}) {
             signal,
             connect,
             writeMs,
+            idleTimeoutMs: TRANSPORT.ANSWER_IDLE_TIMEOUT_MS,
           });
         } catch (e) {
           if (signal?.aborted) {

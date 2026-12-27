@@ -41,7 +41,7 @@ function causedBy(err, cause) {
   for (let e = err, i = 0; cause && e && i < 8; e = e.cause, i++) if (e === cause) return true;
   return false;
 }
-import { PROOF, PROOF_FETCH } from '../constants.js';
+import { PROOF, PROOF_FETCH, TRANSPORT } from '../constants.js';
 import { createPccsCollateral } from './near-collateral.js';
 import { createQuoteVerifier, verifyGateway, verifyModel, SIGNING_ALGO, E2EE_VERSION } from '../../../../packages/idyl-provider-verify/src/near-verify.js';
 import { factsOf } from '../../../../packages/idyl-provider-verify/src/near.js';
@@ -262,7 +262,7 @@ export function createModule({
 
       let res;
       try {
-        res = await request(`${handle.base}/chat/completions`, { method: 'POST', headers, body: requestBody, signal, pinSpki: handle.spki });
+        res = await request(`${handle.base}/chat/completions`, { method: 'POST', headers, body: requestBody, signal, pinSpki: handle.spki, idleTimeoutMs: TRANSPORT.ANSWER_IDLE_TIMEOUT_MS });
       } catch (e) {
         if (signal?.aborted) {
           yield { type: 'final', proof: PROOF.NONE_PARTIAL, provider_request_id: null };

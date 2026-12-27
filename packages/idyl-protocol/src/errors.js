@@ -38,7 +38,7 @@ export const ERROR_CODES = Object.freeze({
   provider_refused: { where: 'gateway', retry: 'new_id', rule: 'section 4' },
   rate_limited: { where: 'gateway', retry: 'new_id', rule: 'R-P7' },
   first_token_timeout: { where: 'gateway', retry: 'new_id', rule: 'R-B3' },
-  total_timeout: { where: 'gateway', retry: 'new_id', rule: 'R-B3 (10 min total; answer cut, none_partial)' },
+  total_timeout: { where: 'gateway', retry: 'new_id', rule: 'a picture (10 min) or an answer that is not streamed (9 min) took too long; none_partial' },
   provider_error: { where: 'gateway', retry: 'new_id', rule: 'section 4 (provider error mid-stream; answer cut)' },
   anchor_unavailable: { where: 'gateway', retry: 'later', rule: 'R-G3.5' },
   bad_request: { where: 'gateway', retry: 'no', rule: 'protocol' },
@@ -77,6 +77,9 @@ export const ERROR_CODES = Object.freeze({
   // v0.22, dictation only, charge 0: the provider cannot read the recording; no word was understood in it.
   audio_unreadable: { where: 'gateway', retry: 'no', rule: 'section 4 (after admission)' },
   nothing_heard: { where: 'gateway', retry: 'no', rule: 'section 4 (after admission)' },
+  // v0.24: what ended an answer that had begun (none_partial). gateway_update can also come before its first token.
+  provider_silent: { where: 'gateway', retry: 'new_id', rule: 'R-B3 (nothing came from the provider for 5 minutes; answer cut)' },
+  gateway_update: { where: 'gateway', retry: 'new_id', rule: 'section 4 Draining (the gateway is replaced; an answer still running 10 minutes later is cut)' },
   internal: { where: 'gateway', retry: 'new_id', rule: 'protocol' },
   // Client-side stream checks.
   cut: { where: 'client', retry: 'new_id', rule: 'R-G8' },
@@ -108,6 +111,8 @@ export const ERROR_CODES_SINCE = Object.freeze({
   nothing_heard: { since: 22, fallback: 'provider_refused' },
   consent_required: { since: 23, fallback: 'bad_request' }, // an older client cannot name such an offering at all
   consent_not_current: { since: 23, fallback: 'bad_request' },
+  provider_silent: { since: 24, fallback: 'provider_error' }, // what older clients were sent for it
+  gateway_update: { since: 24, fallback: 'internal' }, // the 10-minute limit older clients would name is not what ended it
 });
 /** The code a client of protocol minor version `proto` is sent for `code` (itself, or the fallback it knows). */
 export const errorCodeFor = (code, proto) => {

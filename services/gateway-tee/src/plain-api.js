@@ -44,7 +44,7 @@ export function createPlainApi({ gateway }) {
       const code = await gateway.plainAuth(cred(key));
       if (code) throw errorOf(code, { topups: gateway.topupsNow() });
     },
-    async chat({ key, payload, res, responder, idempotencyKey, toolsFromHistory }) {
+    async chat({ key, payload, stream, res, responder, idempotencyKey, toolsFromHistory }) {
       if (!gateway.offers(payload.offering)) throw modelNotFound();
       refusedByModel((await gateway.plainCatalog(cred(key))).find((o) => o.id === payload.offering), payload, { toolsFromHistory });
       const info = {};
@@ -80,7 +80,7 @@ export function createPlainApi({ gateway }) {
         for (const fn of closeFns) fn();
       });
       if (res.destroyed) return; // gone while the body was read: nothing was reserved
-      const before = await gateway.handlePlain({ cred: cred(key), payload, sink, info, idempotencyKey });
+      const before = await gateway.handlePlain({ cred: cred(key), payload, sink, info, idempotencyKey, whole: !stream });
       const known = before.running ?? before.charged ?? before.usedUp;
       if (!known) return;
       info.request_id = known.request_id;

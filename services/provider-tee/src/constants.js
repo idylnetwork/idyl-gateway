@@ -124,6 +124,8 @@ export const TRANSPORT = Object.freeze({
   /** idle time while waiting for headers or between body chunks; above the gateway's 60 s first-token bound so the
    *  gateway reports the timeout, not the transport */
   READ_IDLE_TIMEOUT_MS: 90_000,
+  /** the same for an answer in words: above the gateway's 5 minutes of silence (R-B3), for the same reason */
+  ANSWER_IDLE_TIMEOUT_MS: 330_000,
   /** attestation documents, collateral, JWKS, catalogs */
   MAX_DOC_BYTES: 32 * 1024 * 1024,
   /** a non-streaming answer or an error body read only to map it to a code (never logged) */

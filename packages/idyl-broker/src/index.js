@@ -13,7 +13,7 @@ import { createApi, sendJson, modelNotFound, errorOf, ApiError, ROUTE_NAMES, VER
 
 const LASTING = new Set([KEYS.HIGHEST_LIST_VERSION, KEYS.HIGHEST_ACCEPTED_VERSION]);
 const CATALOG_MS = 60_000;
-/** The OpenAI libraries give up after 600 s and send the request again, charged again: an answer ends before that. */
+/** The OpenAI libraries give up after 600 s without a byte and send the request again, charged again: an answer that is not streamed ends before that. */
 const TOTAL_MS = 540_000;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
@@ -73,7 +73,7 @@ export function createBroker({ gatewayUrl, releaseKeys, threshold = 1, minListVe
   const api = createApi({
     models,
     authorize: async () => {}, // the gateway checks the key, inside the sealed request
-    async chat({ key, payload, res, responder, idempotencyKey, toolsFromHistory }) {
+    async chat({ key, payload, stream, res, responder, idempotencyKey, toolsFromHistory }) {
       if (idempotencyKey !== null) throw new ApiError(400, 'unsupported_parameter', 'Idempotency-Key works in the direct API only.', { param: 'Idempotency-Key', retry: false });
       if (!known.ids.has(payload.offering) && Date.now() - known.at > CATALOG_MS / 60) await models(null);
       if (!known.ids.has(payload.offering)) throw modelNotFound();
@@ -95,7 +95,7 @@ export function createBroker({ gatewayUrl, releaseKeys, threshold = 1, minListVe
         info: () => ({ ...(refused === 'bad_request' && asked ? { param: asked } : {}), evidence: !record ? 'none' : VERIFIED.has(proof) ? 'verified' : 'unverified', ...(ROUTE_NAMES[grade] ? { route: ROUTE_NAMES[grade] } : {}) }),
       }));
       let late = false;
-      const timer = setTimeout(() => { late = true; stop.abort(); answer().fail('total_timeout'); }, totalMs);
+      const timer = stream ? null : setTimeout(() => { late = true; stop.abort(); answer().fail('total_timeout'); }, totalMs);
       try {
         for await (const f of frames) {
           if (f.t === 'evidence') { record = true; proof = f.bundle?.body?.proof; grade = f.bundle?.body?.proof_grade; } // yielded only after its signature and hashes passed

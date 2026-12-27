@@ -3,7 +3,7 @@
 // a string can never become HTML). Answers render with Desktop's Markdown renderer (markdown.js, a byte-identical
 // copy). The sign-in stays in this browser until the gateway ends it, or in this tab only (session.js); never a cookie.
 import { createWebGateway } from './gateway.js';
-import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan, nothingCame, kindAgreed } from './chat.js';
+import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan, nothingCame, kindAgreed, canContinue } from './chat.js';
 import { mergeMessages, openHistory, memoryHistory, titleOf } from './history.js';
 import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
@@ -62,7 +62,6 @@ const credential = () => (state.session && state.session.expires_at > Date.now()
 
 const BALANCE_EVERY = 30_000; // in Chat; the sections read it with their own data
 const PAYMENT_EVERY = 10_000; // while a payment is expected
-const FRESH_WAIT = 5_000; // a message waits this long at most for a balance that would shorten its answer
 const CATALOG_EVERY = 30_000; // prices follow the route in use, and a model that cannot be used now turns grey
 
 // ---- boot -------------------------------------------------------------------------------------------------------
@@ -109,9 +108,7 @@ export async function start({ config, root = document.body }) {
     gatewayState: () => state.gw,
   });
   globalThis.addEventListener('hashchange', () => { act(); clearStrangeHash(); if (!$('#app')?.hidden) showSection(); });
-  state.chat = createChat({ gateway: state.gateway, credential, balance: () => state.account?.balance_usd_micro ?? null,
-    freshBalance: () => Promise.race([refreshAccount({ sending: true }).then((a) => a?.balance_micro ?? null), new Promise((r) => { setTimeout(r, FRESH_WAIT, null); })]),
-  });
+  state.chat = createChat({ gateway: state.gateway, credential });
   // The page's own first screen gives way to the same one; the animation goes on where it was.
   const began = orbit(root)?.startTime ?? null;
   root.replaceChildren(shell(config));
@@ -1086,7 +1083,8 @@ function messageEl(m, open = false) {
   if (m.evidence && !m.pending) foot.push(evidenceEl(m)); // of an answer that takes several requests: when all are there
   const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing ? `${T.refusalText(m.error)} Nothing was sent.` : T.answerErrorText(m), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: T.stoppedText(m) }) : null;
   const silent = !m.pending && !m.error && m.thinking && !m.content.trim() && !m.pictures?.length ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
-  return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, body, silent, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
+  const early = m.atLength && !m.pending && !m.error ? h('p', { class: 'muted wc-early', role: 'note' }, T.AT_LENGTH_TEXT, canContinue(state.conv, m) ? [' ', h('button', { type: 'button', class: 'wc-link', onclick: goOn, text: T.CONTINUE })] : null) : null;
+  return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, body, silent, early, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
 }
 
 /** A picture in an answer: while it is made, when it is there, or why it is not. The one being made keeps its element (picture-motion.js). */
@@ -1131,6 +1129,13 @@ function picturePlace(w, high, ...inside) {
   const el = h('div', { class: `wc-pic-place${high > w ? ' is-tall' : ''}` }, ...inside);
   el.style.setProperty('--ratio', String(w / high)); // set here: the page's CSP takes no style attribute
   return el;
+}
+
+/** On from where the answer reached its length: a message like any other; what is in the box stays there. */
+function goOn() {
+  if (state.abort) return notice(T.STILL_ANSWERING);
+  if (direct()) return notice('Pick a chat model to go on.');
+  send({ text: T.CONTINUE_TEXT });
 }
 
 /** The same description once more: a new picture, at the price of one. */

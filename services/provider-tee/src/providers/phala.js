@@ -37,7 +37,7 @@ import { CheckFailed, ProviderError } from '../errors.js';
 import { attestGpus, fetchJwks } from '../nras.js';
 import { readChatStream, httpError, unreachableError, reportResponse } from '../openai-stream.js';
 import { createRecordGate, drainAfterDone, splitAtDone } from '../sse.js';
-import { PROOF, PROOF_FETCH } from '../constants.js';
+import { PROOF, PROOF_FETCH, TRANSPORT } from '../constants.js';
 import { fetchCollateral } from './phala-collateral.js';
 import { createOsImageVerifier, OsImageError } from './dstack-os.js';
 import { loadQvl } from '../../../../packages/idyl-provider-verify/src/dcap-qvl.js';
@@ -316,7 +316,7 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
             }
             return leftMs() - SENT_BEFORE_END_MS;
           };
-          const r = await request(url, { method: 'POST', headers, body, signal, pinSpki: handle.spki, writeMs });
+          const r = await request(url, { method: 'POST', headers, body, signal, pinSpki: handle.spki, writeMs, idleTimeoutMs: TRANSPORT.ANSWER_IDLE_TIMEOUT_MS });
           wire.status = r.status;
           wire.headers = r.headers ?? {};
           reportResponse(onResponse, { status: r.status, headers: wire.headers }); // R-P7: the API reads rate-limit headers per key

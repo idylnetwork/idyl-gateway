@@ -63,6 +63,7 @@ export function createResponder({ out, requestId, model, stream, includeUsage, m
       finish = d.finish_reason; // sent with the settlement, which follows at once: see complete()
       return;
     }
+    if (Object.keys(d).length === 0) return started ? out.event(': the answer goes on\n\n') : undefined; // nothing new yet; SSE comment, no client shows it
     any = true;
     start();
     const calls = Array.isArray(d.tool_calls) && d.tool_calls.length ? callsOf(d.tool_calls) : null;

@@ -1,5 +1,6 @@
 // Answer frames (inside the sealed stream, see envelope.js). Every frame: { n, final, t, ... }.
-//   t = 'data'        { d }  op-specific streaming payload. chat: { content?, reasoning?, tool_calls? } (OpenAI delta)
+//   t = 'data'        { d }  op-specific streaming payload. chat: { content?, reasoning?, tool_calls? } (OpenAI delta);
+//                          an empty d (after the first): nothing new yet, the answer goes on. It counts in the answer hash.
 //                          image: { image: { i, of, data } }, one part of the picture (pictures.js); all else as for chat
 //                          transcribe: { text }, once: the whole text (dictation.js)
 //   t = 'result'      { d }  op result (catalog, account, task.*, login.*), always final
@@ -8,7 +9,7 @@
 //   t = 'evidence'    R-K2 { bundle: signed evidence (evidence.js), provider_evidence: b64 | null }
 // Sequences (checked by createSequenceChecker below; the client uses it, the gateway's tests should too):
 //   chat answered:                 data* settlement evidence(final)
-//   chat cut after data (provider error, 10 min, gateway fault; CUT_CODES): data+ error settlement evidence(final),
+//   chat cut after data (provider error or silence, our update, gateway fault; CUT_CODES): data+ error settlement evidence(final),
 //     proof none_partial (a client disconnect is never seen by that client)
 //   chat refused after admission (section 4: no funds, agent cap, no route, provider check or refusal, no first
 //   token...): error settlement(final), codes in POST_ADMISSION_CODES  (R-B7: every admitted request settles)
@@ -84,9 +85,9 @@ export const settlementOf = (f) => ({ request_id: f.request_id, charge: f.charge
  * or a proof that differs between settlement and evidence.
  */
 /** Section 4: refusals after Admitted (settled, charge = what the provider billed, usually 0). */
-export const POST_ADMISSION_CODES = Object.freeze(['no_funds', 'agent_cap', 'key_limit_reached', 'no_route', 'provider_check_failed', 'provider_refused', 'request_not_sent', 'too_long', 'audio_unreadable', 'nothing_heard', 'rate_limited', 'first_token_timeout', 'total_timeout', 'provider_error']);
-/** Codes that may cut an answer after its first token (section 4: provider error, 10 min; 'internal' = gateway fault). */
-export const CUT_CODES = Object.freeze(['total_timeout', 'provider_error', 'internal']);
+export const POST_ADMISSION_CODES = Object.freeze(['no_funds', 'agent_cap', 'key_limit_reached', 'no_route', 'provider_check_failed', 'provider_refused', 'request_not_sent', 'too_long', 'audio_unreadable', 'nothing_heard', 'rate_limited', 'first_token_timeout', 'total_timeout', 'provider_error', 'gateway_update']);
+/** Codes that may cut an answer after its first token (section 4: provider error, its silence, our update, too long; 'internal' = gateway fault). */
+export const CUT_CODES = Object.freeze(['total_timeout', 'provider_error', 'provider_silent', 'gateway_update', 'internal']);
 /**
  * Refusals before admission: nothing reserved, no settlement. 'internal' is in neither list: as a FINAL frame it is a
  * pre-admission fault; after admission the gateway must send it non-final and settle (R-B7).

@@ -84,7 +84,7 @@ export function createApi({ models, authorize, chat, now = Date.now }) {
       if (idempotencyKey !== null && !/^[\x20-\x7e]{1,255}$/.test(idempotencyKey)) throw new ApiError(400, 'invalid_value', 'Idempotency-Key is up to 255 plain characters.', { param: 'Idempotency-Key', retry: false });
       const { payload, model, stream, includeUsage, toolsFromHistory } = chatPayload(await readJson(req));
       await chat({
-        key, payload, req, res, idempotencyKey, toolsFromHistory,
+        key, payload, stream, req, res, idempotencyKey, toolsFromHistory,
         responder: (more) => createResponder({ out: outOf(res), model, stream, includeUsage, maxTokens: payload.max_tokens ?? null, now, ...more }),
       });
     } catch (e) {
@@ -98,12 +98,25 @@ export function createApi({ models, authorize, chat, now = Date.now }) {
 
 export const modelNotFound = () => new ApiError(404, 'model_not_found', 'There is no model with this id. See GET /v1/models.', { param: 'model', retry: false });
 
+/** What of an answer may wait in memory for a client that does not read it. A small piece costs seven times its bytes; a picture is written at once, 11 MB. */
+export const MAX_UNSENT = Object.freeze({ PIECES: 8_192, BYTES: 16 * 1024 * 1024 });
+/** → write(piece); past MAX_UNSENT the connection ends, as if the client had left. */
+export function boundedWriter(res) {
+  let waiting = 0;
+  return (piece) => {
+    waiting++;
+    res.write(piece, () => waiting--);
+    if (waiting > MAX_UNSENT.PIECES || res.writableLength > MAX_UNSENT.BYTES) res.destroy();
+  };
+}
+
 function outOf(res) {
+  const write = boundedWriter(res);
   const open = () => !res.destroyed && !res.writableEnded;
   return {
     json: (status, headers, body) => sendJson(res, status, headers, body),
     begin: (headers) => { if (open()) res.writeHead(200, headers); },
-    event: (text) => { if (open()) res.write(text); },
+    event: (text) => { if (open()) write(text); },
     end: () => { if (open()) res.end(); },
   };
 }

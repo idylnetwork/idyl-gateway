@@ -17,14 +17,15 @@
 //   rateLimited(route, account_id?) → whether new requests should take another route now (R-P7); no account: the open catalog
 //   countInput(route, request)    → integer upper bound (R-B1)
 //   countInputAtLeast(request, enough) → integer lower bound, counted up to `enough` (synchronous)
+//   countInputAbout(request)      → integer, about the tokens the input is, a little high, never above the upper bound (synchronous)
 //   supportsTools(route)          → boolean: native tools (R-A4); toolsMode(route) → 'native'|'text'|'none'
 //   acceptedList()                → signed AcceptedList in force (served at /v1/accepted-list) | null
 //   acceptedListVersion(), tcbPolicyVersion()
 //   reportProof(route, proof)     → R-K1 bookkeeping (invalid → review + alert; missing → review above a rate)
 //   usageRecord({ route_id, provider_request_id?, provider_key_id, forwarded_at }) → usage | null | 'unsupported'
 //                                 (ledger, R-B4 b; Tinfoil: billing export matched by key + model + time with the ledger's matcher)
-//   routeParams(route_id)         → { max_tps, abort_delay_ms, source } | null      (the ledger, R-B4 c; null = not measured;
-//                                    route config values first, else src/route-params.js live measurements)
+//   routeParams(route_id)         → { max_tps, abort_delay_ms, source } | null      (the ledger, R-B4 c; null = not measured: it takes a
+//                                    generous default; { abort_bills_all: true } = no speed bounds it; route config values first, else src/route-params.js)
 //   marksSend(route)              → chat calls opts.onSend() directly before the first byte (R-B4 a); else the caller marks first
 //   keyIdFor(route, account_id)   → key id the account's requests use on that route (R-P4, R-B6, R-P5)
 //   loadAcceptedList(doc), clearReview(route_id), banKey(provider, key_id) → { ok, moved?, unassigned?, reason? },
@@ -44,7 +45,7 @@ import { createAcceptedList } from './accepted-list.js';
 import { MEASURED_ROUTE_PARAMS } from './route-params.js';
 import { evaluateMachine } from '../../../packages/idyl-provider-verify/src/g4.js';
 import { encodeEvidence } from '../../../packages/idyl-provider-verify/src/evidence.js';
-import { countInputUpperBound, countInputAtLeast } from './count.js';
+import { countInputUpperBound, countInputAtLeast, countInputAbout } from './count.js';
 import { createKeyPool, keyIdOf } from './key-pool.js';
 import { createSlowRoutes, PROBE_SOURCE, SLOW_COOLDOWN_MS } from './slow-routes.js';
 import { createOwnFailures } from './own-failures.js';
@@ -1196,6 +1197,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       return countInputUpperBound(request);
     },
     countInputAtLeast,
+    countInputAbout,
     /**
      * R-P7: whether new requests of this account should take another route now, because its key for this one backs off
      * after a 429, or it waits there for its own ones (rate-limits.js; nobody else is moved). No account (the open catalog): whether any key in use does, so nobody pays more than it shows.
@@ -1236,6 +1238,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       if (!r) return null;
       if (Number.isSafeInteger(r.max_tps) && r.max_tps > 0 && Number.isSafeInteger(r.abort_delay_ms) && r.abort_delay_ms >= 0) return { max_tps: r.max_tps, abort_delay_ms: r.abort_delay_ms, source: 'route_config' };
       const m = MEASURED_ROUTE_PARAMS[r.id];
+      if (r.abort_bills_all) return { abort_bills_all: true }; // it writes to its end: no speed says how much
       return m ? { max_tps: m.max_tps, abort_delay_ms: m.abort_delay_ms, source: m.source } : null;
     },
     /** Whether chat calls opts.onSend() itself, directly before the first byte leaves (else the caller marks before chat). */

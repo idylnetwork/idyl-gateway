@@ -556,25 +556,44 @@ export function markdownEl(doc, text, opts) {
   return renderInto(el, text, opts);
 }
 
+/** Two parsed blocks say the same. */
+const same = (a, b) =>
+  a === b || (!!a && !!b && typeof a === 'object' && typeof b === 'object' && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every((k) => same(a[k], b[k])));
+
 const timers = new WeakMap();
 /**
  * While an answer streams: renders now if the last render was a while ago, else once at the end of the interval with
- * the latest text (a long answer is not parsed again for every word).
+ * the latest text (a long answer is not parsed again for every word). The pause counts from the end of a render and
+ * grows with what it took, so that the window stays free however long the answer is. Only the blocks from the first one
+ * that changed are made again.
  */
 export function streamInto(el, text, { everyMs = 60, now = () => Date.now(), later = setTimeout } = {}) {
-  const st = timers.get(el) || { last: -Infinity, timer: null, text: '' };
+  const st = timers.get(el) || { last: -Infinity, took: 0, timer: null, text: '', blocks: [], end: null };
   timers.set(el, st);
   st.text = text;
   if (st.timer) return;
-  const wait = st.last + everyMs - now();
-  if (wait <= 0) {
+  const draw = () => {
+    const from = now();
+    const blocks = parse(st.text);
+    let keep = 0;
+    // Each block is one child. Somebody else drew here since: all of it.
+    if (st.end && el.lastChild === st.end && el.childNodes.length === st.blocks.length) while (keep < blocks.length && same(blocks[keep], st.blocks[keep])) keep++;
+    const doc = el.ownerDocument;
+    const frag = doc.createDocumentFragment();
+    for (const b of blocks.slice(keep)) frag.append(blockDom(doc, b, defaultOpts()));
+    if (keep) {
+      while (el.childNodes.length > keep) el.removeChild(el.lastChild);
+      el.append(frag);
+    } else el.replaceChildren(frag);
+    st.blocks = blocks;
+    st.end = el.lastChild;
     st.last = now();
-    renderInto(el, text);
-    return;
-  }
+    st.took = st.last - from;
+  };
+  const wait = st.last + Math.max(everyMs, 4 * st.took) - now();
+  if (wait <= 0) return void draw();
   st.timer = later(() => {
     st.timer = null;
-    st.last = now();
-    renderInto(el, st.text);
+    draw();
   }, wait);
 }

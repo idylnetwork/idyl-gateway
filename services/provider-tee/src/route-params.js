@@ -5,7 +5,7 @@
 //   abort_delay_ms: time from IDYL's abort to the provider stream closed on IDYL's side (highest seen). What the
 //            provider generates and bills after that close cannot be observed per request (Phala reports no usage
 //            after an abort); R-B6 reconciliation raises the tail when the bill shows more.
-// Other routes: not measured → routeParams null → C uses R-B4 (a), (b), (d) only.
+// Other routes: not measured → routeParams null → the ledger takes UNMEASURED_ROUTE, a generous default (R-B4, 2026-12-27).
 export const MEASURED_ROUTE_PARAMS = Object.freeze({
   'phala:z-ai/glm-5.3': Object.freeze({
     max_tps: 82,

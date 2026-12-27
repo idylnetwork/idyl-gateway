@@ -27,7 +27,9 @@ export const ERR = Object.freeze({
   TOO_LONG: 'too_long', // v0.19: more than the model's context window
   RATE_LIMITED: 'rate_limited', // R-P7 (IDYL's own limit and the provider's)
   FIRST_TOKEN_TIMEOUT: 'first_token_timeout', // R-B3
-  TOTAL_TIMEOUT: 'total_timeout', // R-B3
+  TOTAL_TIMEOUT: 'total_timeout', // a picture, or an answer that is not streamed
+  PROVIDER_SILENT: 'provider_silent', // v0.24, R-B3
+  GATEWAY_UPDATE: 'gateway_update', // v0.24, section 4 Draining
   PROVIDER_ERROR: 'provider_error',
   ANCHOR: 'anchor_unavailable', // R-G3.5
   BAD_REQUEST: 'bad_request',

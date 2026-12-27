@@ -6,11 +6,14 @@
 // Non-text parts (images) are refused before forwarding by api.chat (textOnly), so they are never under-counted.
 import { COUNT } from './constants.js';
 
+/** bytes of a text, or the size another measure gives it (countInputAbout). */
 const bytes = (v) => (v == null ? 0 : Buffer.byteLength(typeof v === 'string' ? v : JSON.stringify(v), 'utf8'));
 
 const COUNTED = new Set(['role', 'content', 'tool_calls', 'tool_call_id', 'name', 'reasoning_content', 'reasoning']);
 
-export function countInputUpperBound(request) {
+export const countInputUpperBound = (request) => sizeOf(request, bytes);
+
+function sizeOf(request, bytes) {
   const msgs = Array.isArray(request?.messages) ? request.messages : [];
   let n = COUNT.PER_REQUEST;
   for (const m of msgs) {
@@ -70,3 +73,42 @@ export function countInputAtLeast(request, enough = Infinity) {
   }
   return Math.floor((n * 10) / 11);
 }
+
+// ---- between the two: about how many tokens the input is, to say how long the answer may be (R-B3)
+// A provider refuses a request whose input and max_tokens together pass the window, and the bound above is four times too high for
+// English. So this is meant to come out a little high for every kind of text and every model, much too high for some (Hindi with
+// Gemma), and is never above the bound. A word is a token for every seven letters begun where the text is English or code (at least one
+// word in fifty is one of COMMON), else for every four: other languages in Latin letters are cut smaller; words are split where the
+// case changes. A digit and a sign are one each; a single space none, more of them one for every sixteen. Other letters: LETTERS, else
+// one each. An unbroken run without words (base64, keys) is at least three tokens for four characters. Held against the providers' own
+// counts: core.test.js.
+const PIECES = /[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[\u0400-\u052f]+|[\u0530-\u058f]+|[\u0590-\u07ff]+|[\u0900-\u0dff]+|[\u0e80-\u1cff]+| (?! )|\s+|[\s\S]/g;
+const LETTERS = [[0x0400, 0x052f, 0.45], [0x0530, 0x058f, 1.25], [0x0590, 0x07ff, 0.5], [0x0900, 0x0dff, 1.25], [0x0e80, 0x1cff, 2]]; // Cyrillic; Armenian; Hebrew, Arabic; India; Lao to Khmer
+const COMMON = new Set(['the', 'and', 'this', 'that', 'with', 'return', 'const', 'function', 'import', 'string', 'true', 'false', 'null', 'self', 'def', 'int']);
+const about = (s) => {
+  let n = 0;
+  let english = 0;
+  let other = 0;
+  let words = 0;
+  let common = 0;
+  for (const [p] of s.matchAll(PIECES)) {
+    const c = p.charCodeAt(0);
+    if (c < 128) {
+      if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90)) {
+        english += Math.ceil(p.length / 7);
+        other += Math.ceil(p.length / 4);
+        words++;
+        if (p.length < 9 && COMMON.has(p.toLowerCase())) common++;
+      } else if (p !== ' ') n += Math.ceil(p.length / 16);
+    } else n += Math.ceil(p.length * (LETTERS.find(([from, to]) => c >= from && c <= to)?.[2] ?? 1));
+  }
+  return n + (common * 50 >= words ? english : other);
+};
+const RUN = /[A-Za-z0-9+/=_-]{40,}/g;
+const aboutOf = (s) => {
+  let n = about(s);
+  for (const [run] of s.matchAll(RUN)) n += Math.max(0, Math.ceil(run.length * 0.75) - about(run));
+  return Math.min(n, Buffer.byteLength(s, 'utf8'));
+};
+const aboutSize = (v) => (v == null ? 0 : aboutOf(typeof v === 'string' ? v : JSON.stringify(v)));
+export const countInputAbout = (request) => sizeOf(request, aboutSize);

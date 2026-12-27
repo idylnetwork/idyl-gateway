@@ -19,6 +19,8 @@ import {
   REPLAY_WINDOW_MS,
   FIRST_TOKEN_TIMEOUT_MS,
   TOTAL_TIMEOUT_MS,
+  SILENCE_TIMEOUT_MS,
+  ALIVE_INTERVAL_MS,
   DRAIN_MAX_MS,
   ABORT_READ_MAX_MS,
   PROVIDER_CALL_MAX_MS,
@@ -50,6 +52,7 @@ import {
   OWN_REFUSALS_PER_ACCOUNT,
 } from './constants.js';
 import { createLogin } from './login.js';
+import { wantedLength, fitWindow } from './answer-length.js';
 import { SESSION_TTL_MS, API_KEYS_ACTIVE_MAX } from '../../ledger/src/constants.js';
 import { RateLimiter } from './ratelimit.js';
 import { createHash } from 'node:crypto';
@@ -170,7 +173,9 @@ function bounded(promiseFn, ms, signal) {
 export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
-    total: TOTAL_TIMEOUT_MS,
+    total: TOTAL_TIMEOUT_MS, // pictures only
+    silence: SILENCE_TIMEOUT_MS,
+    alive: ALIVE_INTERVAL_MS,
     drainMax: DRAIN_MAX_MS,
     abortRead: ABORT_READ_MAX_MS,
     plainTotal: PLAIN_TOTAL_TIMEOUT_MS,
@@ -215,6 +220,13 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   // account → highest issued_at refused without being recorded. A client clock up to +5 min ahead can hold its own
   // account's later ops for at most that long (G7's window); pruned once it can no longer block anything.
   const opsWatermark = new Map();
+  // health: how answers that had begun ended, per offering (its public id), counted since the start. Content-free: names and numbers.
+  const answerEnds = new Map();
+  const countEnd = (id, how) => {
+    const n = answerEnds.get(id) ?? {};
+    n[how] = (n[how] ?? 0) + 1;
+    answerEnds.set(id, n);
+  };
   const cutters = new Set(); // abort(reason) of each running chat (Draining bound)
   // alert is defined below; the all-addresses day cap is the one email cap worth a look
   let newAccountsFullAt = -Infinity; // said once an hour
@@ -403,11 +415,12 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
    * One chat of the OpenAI-compatible API (plain-api.js): the same pipeline, limits, reservation, settlement and records
    * as a sealed chat, with an API key as its credential. The request came over TLS that ends in this enclave, so there is
    * no envelope: request_id and issued_at are made here, and `sink.write` gets the protocol's frames as objects.
+   * `whole`: the answer is sent in one piece at its end (not streamed), so it has PLAIN_TOTAL_TIMEOUT_MS.
    * `info` is filled for the caller: { request_id, rate, param, grade }; nothing of it is logged or stored.
    * `idempotencyKey`: the caller's name for this request. A request of the same API key and name that is running or was
    * charged → { running } or { charged } ({ usedUp } after too many free tries) instead of a second one, and nothing is written to `sink`.
    */
-  async function handlePlain({ cred, payload, sink, info = {}, idempotencyKey = null }) {
+  async function handlePlain({ cred, payload, sink, info = {}, idempotencyKey = null, whole = false }) {
     if (cred?.kind !== 'api_key') throw new P.ProtocolError(ERR.AUTH);
     let request_id = P.newRequestId();
     if (idempotencyKey !== null) {
@@ -419,6 +432,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     info.request_id = request.request_id;
     await runRequest({
       plain: true,
+      whole,
       fsm: new RequestFsm(),
       out: frameWriter({ write: (frame) => frame }, sink, t.batch),
       sink,
@@ -621,21 +635,20 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   async function runChat(ctx, account, offering) {
     const { fsm, out, sink, request, requestId } = ctx;
     const payload = request.payload;
-    // R-B3: 10 min total, counted from admission, also bounds the provider calls before forwarding.
     const ac = new AbortController();
     let cutReason = null; // why the gateway aborted upstream
     const abort = (why) => {
       if (!cutReason) cutReason = why;
       ac.abort();
     };
-    const totalTimer = setTimeout(() => abort(ERR.TOTAL_TIMEOUT), ctx.plain ? Math.min(t.total, t.plainTotal) : t.total);
+    const wholeTimer = ctx.whole ? setTimeout(() => abort(ERR.TOTAL_TIMEOUT), t.plainTotal) : null; // else no limit of time in all (R-B3)
     cutters.add(abort);
     /**
      * Nothing more can go to the person: gone (Stop, or a lost connection), or a piece fits no frame. A provider that goes on
      * writing, and bills it, after its connection was closed (route field abort_bills_all) is read to its end instead, within the
-     * same time limits: the request keeps its place and its money, and it is charged by the provider's count. Closing there would
-     * leave the bill with IDYL (R-B0). Known limit: no first token in FIRST_TOKEN_TIMEOUT_MS still closes it, free for the person;
-     * counted as `closed_maybe_billed`.
+     * same limits: the request keeps its place and its money, and it is charged by the provider's count. Closing there would
+     * leave the bill with IDYL (R-B0). Known limits: no first token in FIRST_TOKEN_TIMEOUT_MS still closes it, free for the person; so do
+     * 5 minutes of silence and a release, charged for what came until then. Counted as `closed_maybe_billed`.
      */
     const leave = (why) => {
       if (ctx.gone) return;
@@ -650,7 +663,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     try {
       return await chatSteps();
     } finally {
-      clearTimeout(totalTimer);
+      clearTimeout(wholeTimer);
       cutters.delete(abort);
       sink.offClose?.(onClose);
     }
@@ -675,12 +688,12 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       let routes;
       let probe;
       let inputTokens = 0;
-      const askedMax = payload.max_tokens > offering.max_tokens ? offering.max_tokens : payload.max_tokens; // only open offerings have a most of their own
+      const length = wantedLength({ named: payload.max_tokens, offering, proto: P.requestProto(request), session: !ctx.plain && request.cred.kind === 'session', whole: ctx.whole });
       try {
         routes = await bounded(() => routesMap(), t.providerCall, ac.signal);
         // R-B1 (ledger): our own input count (provider-tee's countInput; the route is picked after the reservation, so
         // the largest count over the offering's routes); the ledger applies the margin and max_tokens.
-        probe = buildUpstream(payload, askedMax ?? offering.default_max_tokens);
+        probe = buildUpstream(payload, length.wanted);
         for (const id of offering.routes) {
           const r = routes.get(id);
           if (r) inputTokens = Math.max(inputTokens, await bounded(() => providers.countInput(r, probe), t.providerCall, ac.signal));
@@ -738,10 +751,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         counters.inc('draining_refused');
         return refuseEarly(ctx, ERR.ANCHOR);
       }
+      // R-B3: the answer gets shorter where the window ends, then (in the ledger, in the tick that takes the money) where the money does
+      const added = isOpen ? OPEN_ADDED_INPUT : 0;
+      const { first: max_tokens, then } = fitWindow(length, { window: route?.context_window ?? largest, bound: inputTokens + added, about: () => countAbout(probe, inputTokens) + added, atLeast: (enough) => atLeast(probe, enough) });
       const res = await reserve(ctx, account, {
         offering_id: offering.id,
-        input_tokens: inputTokens + (isOpen ? OPEN_ADDED_INPUT : 0), // held only: our own count of an answer has none of it (R-B2)
-        max_tokens: askedMax,
+        input_tokens: inputTokens + added, // held only: our own count of an answer has none of it (R-B2)
+        max_tokens,
+        fit: { least: length.least, usual: Math.min(length.usual, max_tokens), shared: length.shared, places: ACCOUNT_CONCURRENT_REQUESTS },
         prices: price, // fixed now and kept with the reservation: a route change or a restart never changes the charge
       });
       if (!res) return;
@@ -762,7 +779,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       } catch {
         enclaves = null;
       }
-      if (cutReason) return refuseReserved(ctx, cutReason === ERR.TOTAL_TIMEOUT ? ERR.TOTAL_TIMEOUT : ERR.INTERNAL);
+      if (cutReason) return refuseReserved(ctx, OWN_CUTS.has(cutReason) ? cutReason : ERR.INTERNAL);
       if (!Array.isArray(enclaves) || enclaves.length === 0) {
         counters.inc('alert', 'provider_check_failure');
         return refuseReserved(ctx, ERR.PROVIDER_CHECK);
@@ -779,11 +796,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       } catch {
         /* keep the reservation's count */
       }
-      if (cutReason) return refuseReserved(ctx, cutReason === ERR.TOTAL_TIMEOUT ? ERR.TOTAL_TIMEOUT : ERR.INTERNAL);
+      if (cutReason) return refuseReserved(ctx, OWN_CUTS.has(cutReason) ? cutReason : ERR.INTERNAL);
       ctx.accountId = account.id; // provider-tee: chat's 5th argument picks the account's provider key (R-P4)
       // R-O4: taken back since the money was held; looked at once more directly before the first byte (forward's onSend)
       if (isOpen && !saidYes(ledger.openConsentOf(account.id))) return refuseReserved(ctx, ERR.NO_ROUTE);
-      return forward(ctx, offering, route, enclave, upstream, ac, abort, () => cutReason);
+      return forward(ctx, offering, route, enclave, upstream, ac, abort, () => cutReason, then);
     }
   }
 
@@ -829,6 +846,15 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
   }
 
+  /** About how many tokens this input is (provider-tee count.js); the bound when it cannot be said. */
+  function countAbout(request, bound) {
+    try {
+      return providers.countInputAbout?.(request) ?? bound;
+    } catch {
+      return bound;
+    }
+  }
+
   function noteGrace(enclave) {
     if (enclave?.tcb_grace !== true) return;
     tcbGraceAt = now();
@@ -837,10 +863,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     alert('tcb_grace');
   }
 
-  async function forward(ctx, offering, route, enclave, upstream, ac, abort, getCut) {
+  async function forward(ctx, offering, route, enclave, upstream, ac, abort, getCut, shorter = []) {
     const { fsm, out, requestId } = ctx;
     ctx.route = route;
     ctx.routeAlias = publicRouteId(offering, route.id);
+    ctx.offeringId = offering.id;
     ctx.enclave = enclave;
     if (ctx.info) ctx.info.grade = route.grade;
     // markForwarded first: it makes "forwarded" durable for R-B4 (a) before the upstream POST.
@@ -870,8 +897,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     if (providers.marksSend?.(route) !== true) mark();
     fsm.to(S.Forwarding);
 
-    let noFirstToken = false; // cut for that, also when the person had left before (the cut's reason is then theirs)
-    const firstTimer = setTimeout(() => ((noFirstToken = true), abort(ERR.FIRST_TOKEN_TIMEOUT)), t.firstToken);
+    let closed = false; // by a limit of ours, also when the person had left before (the cut's reason is then theirs)
+    const firstTimer = setTimeout(() => abort(ERR.FIRST_TOKEN_TIMEOUT), t.firstToken);
     let providerRequestId = null;
     const journalTimer = setInterval(() => {
       try {
@@ -880,8 +907,16 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         /* never crash the process from a timer; R-B4 (c) bounds a stale journal */
       }
     }, t.journal);
+    // R-B3: once the answer has begun, this long without a piece from the provider ends it; every piece starts it again
+    let silenceTimer = null;
+    const heard = () => {
+      clearTimeout(silenceTimer);
+      silenceTimer = setTimeout(() => abort(ERR.PROVIDER_SILENT), t.silence);
+    };
+    const aliveTimer = setInterval(() => streamed && !ctx.gone && !ac.signal.aborted && out.alive(t.alive), t.alive);
     let deadlineTimer = null;
     let armDeadline = null;
+    let begun = false; // any piece of an answer, an empty one too
     let tokensArrived = false; // the provider generated output, whether or not it reached the client
     let final = null;
     let providerError = null;
@@ -907,23 +942,34 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         if (ac.signal.aborted) armDeadline();
         else ac.signal.addEventListener('abort', armDeadline, { once: true });
       });
-      try {
-        iter = providers.chat(route, upstream, ac.signal, enclave, { account_id: ctx.accountId, key_id: ctx.providerKeyId ?? undefined, input_tokens: ctx.counted.input_tokens, waitMs: RENEWAL_WAIT_MS, onSend })[Symbol.asyncIterator]();
-      } catch (e) {
-        throw fromProvider(e);
-      }
+      const send = (input_tokens) => {
+        try {
+          iter = providers.chat(route, upstream, ac.signal, ctx.enclave, { account_id: ctx.accountId, key_id: ctx.providerKeyId ?? undefined, input_tokens, waitMs: RENEWAL_WAIT_MS, onSend })[Symbol.asyncIterator]();
+        } catch (e) {
+          throw fromProvider(e);
+        }
+      };
+      send(ctx.counted.input_tokens);
       for (;;) {
         let step;
         try {
           step = await Promise.race([iter.next(), readDeadline]);
         } catch (e) {
-          throw fromProvider(e);
+          // R-B3: refused as a request, before a word and at no cost, it may be for its length: if the person is still there, once more, with a smaller number, under the
+          // same hold (answer-length.js). The money is held for the first number, which is never less.
+          const less = [400, 413, 422].includes(e?.http) && !begun && !ctx.gone && !ac.signal.aborted && !(e.usage?.input_tokens > 0 || e.usage?.output_tokens > 0) ? shorter.find((n) => n < upstream.max_tokens) : undefined;
+          if (less === undefined) throw fromProvider(e);
+          shorter = [];
+          upstream = { ...upstream, max_tokens: less };
+          send(0); // the account's share of the provider's tokens a minute has this input already
+          continue;
         }
         if (step.done) {
           completed = !step.timedOut;
           break;
         }
         const ev = step.value;
+        if (ev?.type === 'delta' || ev?.type === 'final') begun = true;
         if (ev?.type === 'delta' || ev?.usage) mark(); // an answer without a mark cannot be: never served uncharged
         if (ev?.type === 'final') {
           final = { ...ev, usage: safeUsage(ev.usage) };
@@ -947,6 +993,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         const generated = Number.isInteger(ev.tokens) && ev.tokens > 0 ? ev.tokens : ev.text || ev.reasoning || ev.tool_calls?.length ? 1 : 0;
         ctx.counted.output_tokens += generated;
         if (generated) tokensArrived = true;
+        if (tokensArrived) heard();
         if (ctx.gone && generated) clearTimeout(firstTimer);
         if (ac.signal.aborted || ctx.gone) continue; // nothing reaches the client after a cut
         // Forwarding → Streaming on the first token that becomes a data frame; an empty or role-only chunk is not
@@ -966,6 +1013,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       if (billed && !final?.usage) final = { ...final, usage: billed }; // what the provider billed, if it said
       if (billed) ctx.billed = billed;
     } finally {
+      closed = ac.signal.aborted;
       if (!completed) {
         ac.abort(); // R-B3: never leave the provider generating
         Promise.resolve()
@@ -973,6 +1021,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
           .catch(() => {});
       }
       clearTimeout(firstTimer);
+      clearTimeout(silenceTimer);
+      clearInterval(aliveTimer);
       clearInterval(journalTimer);
       clearTimeout(deadlineTimer); // after the abort above, which may have armed it
       if (armDeadline) ac.signal.removeEventListener('abort', armDeadline); // a later abort (a failed last write) arms nothing
@@ -982,11 +1032,13 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     // E5 (provider-tee): the R-B3 first-token timeout, reported by the signal given to chat (provider-tee: once per
     // request, its source)
     if (cutReason === ERR.FIRST_TOKEN_TIMEOUT && !waited) reportSlow(route, ac.signal);
-    if (noFirstToken && ctx.forwarded && route.abort_bills_all === true) alert('closed_maybe_billed');
+    if (closed && ctx.forwarded && route.abort_bills_all === true) alert('closed_maybe_billed'); // it may write on, and bill more than we count
     // A complete answer with no delta (an empty answer) is still an answer: Forwarding → Streaming → end.
     if (!streamed && final && completed && !providerError && !cutReason) startStreaming();
+    // An answer as long as it may be has ended at its length, whatever word the provider has for it (none, or tool_calls for half a call)
+    const finish = final?.usage?.output_tokens >= upstream.max_tokens ? 'length' : final?.finish_reason;
     // v0.14: why the model stopped, as the last data frame of a complete answer (known words only)
-    if (streamed && final && completed && !providerError && !cutReason && P.requestProto(ctx.request) >= P.FRAME_FIELDS_SINCE['data.finish_reason'] && P.FINISH_REASONS.includes(final.finish_reason)) out.finish(final.finish_reason);
+    if (streamed && final && completed && !providerError && !cutReason && P.requestProto(ctx.request) >= P.FRAME_FIELDS_SINCE['data.finish_reason'] && P.FINISH_REASONS.includes(finish)) out.finish(finish);
 
     const usage = final?.usage ?? null;
     const estimate = { ...ctx.counted };
@@ -1000,7 +1052,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       const code =
         cutReason === ERR.FIRST_TOKEN_TIMEOUT
           ? ERR.FIRST_TOKEN_TIMEOUT
-          : cutReason === ERR.TOTAL_TIMEOUT || cutReason === ERR.NO_ROUTE
+          : OWN_CUTS.has(cutReason) || cutReason === ERR.NO_ROUTE
             ? cutReason
             : providerError === 'rate_limited'
               ? ERR.RATE_LIMITED
@@ -1023,9 +1075,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       return refusedAfterAdmission(ctx, code, s);
     }
 
-    // Streamed: cut (disconnect, 10 min, provider error) → Settled with none_partial; else proof from provider-tee
+    // Streamed: cut (disconnect, silence, our update, provider error) → Settled with none_partial; else proof from provider-tee
     // (R-K1).
     const cut = cutReason !== null || providerError !== null || !final;
+    const how = !cut ? (finish === 'length' ? 'length' : 'complete') : (CUT_NAMES[cutReason] ?? 'provider_error');
+    countEnd(ctx.offeringId, how);
     const proof = cut ? 'none_partial' : route.grade === 'open' ? 'none' : PROOFS.has(final.proof) ? final.proof : 'missing'; // R-O7: an open route has no proof to miss
     const end = !cut && (proof === 'invalid' || proof === 'missing') ? S.Unverified : S.Settled;
     fsm.to(end);
@@ -1049,7 +1103,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       provider_request_id: providerRequestId,
     });
     ctx.ledgerEnded = true;
-    const cutCode = !cut ? null : cutReason === ERR.TOTAL_TIMEOUT ? ERR.TOTAL_TIMEOUT : providerError || !cutReason ? ERR.PROVIDER_ERROR : ERR.INTERNAL;
+    const cutCode = !cut ? null : OWN_CUTS.has(cutReason) || cutReason === ERR.PROVIDER_SILENT ? cutReason : providerError || !cutReason ? ERR.PROVIDER_ERROR : ERR.INTERNAL;
     const evidence = buildEvidence(ctx, proof);
     return answered(ctx, s, proof, evidence, cutCode);
   }
@@ -1112,7 +1166,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       } catch {
         enclave = null;
       }
-      if (cut) return await refuseReserved(ctx, cut === ERR.TOTAL_TIMEOUT ? ERR.TOTAL_TIMEOUT : ERR.INTERNAL);
+      if (cut) return await refuseReserved(ctx, OWN_CUTS.has(cut) ? cut : ERR.INTERNAL);
       if (!enclave) return await refuseReserved(ctx, ERR.PROVIDER_CHECK);
 
       const from = pictures.providers;
@@ -1156,7 +1210,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         }
         // an answer that does not decrypt under the key it was asked with: the route goes into review (R-K1)
         if (!cut && final?.proof === 'invalid') pictureProof(route, 'invalid');
-        const why = cut === ERR.FIRST_TOKEN_TIMEOUT || cut === ERR.TOTAL_TIMEOUT ? cut : cut ? ERR.INTERNAL : code ?? (final?.proof === 'invalid' ? ERR.PROVIDER_CHECK : ERR.PROVIDER_REFUSED);
+        const why = cut === ERR.FIRST_TOKEN_TIMEOUT || OWN_CUTS.has(cut) ? cut : cut ? ERR.INTERNAL : code ?? (final?.proof === 'invalid' ? ERR.PROVIDER_CHECK : ERR.PROVIDER_REFUSED);
         fsm.to(S.Refused);
         const s = await ledger.refuse({ request_id: requestId, reason: why, usage: NOTHING_BILLED });
         ctx.ledgerEnded = true;
@@ -1343,7 +1397,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       }
       if (!made) {
         if (cut === 'client_disconnected') ended = 'free';
-        const why = cut === ERR.TOTAL_TIMEOUT ? cut : cut ? ERR.INTERNAL : code;
+        const why = OWN_CUTS.has(cut) ? cut : cut ? ERR.INTERNAL : code;
         if (!ctx.forwarded) return await refuseReserved(ctx, why);
         fsm.to(S.Refused);
         const s = await ledger.refuse({ request_id: requestId, reason: why, usage: NOTHING_BILLED });
@@ -1502,7 +1556,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   /** [error(cut)] + settlement + evidence(final) (R-B7, R-K2). */
   function answered(ctx, s, proof, evidence, cutCode) {
     const frames = [];
-    if (cutCode) frames.push({ t: 'error', code: cutCode, request_id: ctx.requestId });
+    if (cutCode) frames.push({ t: 'error', code: P.errorCodeFor(cutCode, P.requestProto(ctx.request)), request_id: ctx.requestId });
     counters.inc('ended', ctx.fsm.state);
     if (!evidence) {
       // Evidence could not be signed (keys are in memory, so this should not happen). The grammar has no valid end
@@ -1901,7 +1955,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     limits: async () => ({
       requests_per_minute: ACCOUNT_REQUESTS_PER_MINUTE, concurrent_requests: ACCOUNT_CONCURRENT_REQUESTS, account_ops_per_minute: ACCOUNT_OPS_PER_MINUTE,
       api_keys_requests_per_minute: API_KEYS_REQUESTS_PER_MINUTE, api_keys_concurrent_requests: API_KEYS_CONCURRENT_REQUESTS,
-      first_token_timeout_ms: t.firstToken, total_timeout_ms: t.total, max_request_bytes: P.LIMITS.MAX_REQUEST_BYTES,
+      first_token_timeout_ms: t.firstToken, total_timeout_ms: 86_400_000 /* none (R-B3); the field is for older pages */, answer_max_tokens: P.LIMITS.ANSWER_MAX_TOKENS, silence_timeout_ms: t.silence, max_request_bytes: P.LIMITS.MAX_REQUEST_BYTES,
       session_ttl_ms: SESSION_TTL_MS, active_api_keys: API_KEYS_ACTIVE_MAX, ...(apiUrl() ? { api_url: apiUrl() } : {}),
     }),
   };
@@ -2081,9 +2135,9 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     gwProbe.stop(); // E5: no gateway probe runs during or after the drain
     log('draining', { inflight: inflight.size });
     // Policy (2026-12-15): a release pauses service for at most 10 min. Requests still running when that bound
-    // nears (less the bounded read to close and a settle margin) are cut as on the 10 min total (R-B3).
+    // nears (less the bounded read to close and a settle margin) are cut, and told why.
     const cutAt = setTimeout(() => {
-      for (const abort of cutters) abort(ERR.TOTAL_TIMEOUT);
+      for (const abort of cutters) abort(ERR.GATEWAY_UPDATE);
     }, Math.max(0, t.drainPause - t.abortRead - 60_000));
     let timer;
     const timedOut = await Promise.race([
@@ -2167,6 +2221,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         offerings_cost_unknown: catalog.costUnknown?.length ?? 0,
         ...(pictures ? { pictures: pictures.health() } : {}),
         ...(dictation ? { dictation: dictation.health() } : {}),
+        answer_ends: Object.fromEntries([...answerEnds].map(([id, n]) => [id, { ...n }])),
         fast_withdrawn: [...fastWas].filter(([, is]) => !is).map(([id]) => id),
       };
     },
@@ -2193,6 +2248,11 @@ function accountResult(a, proto, termsVersion, usage, openConsent) {
     ...(proto >= 18 && usage?.charged >= 0 ? { usage } : {}),
   };
 }
+
+/** The cuts of the gateway's own that a person is told by their own code, before the first word and after it. */
+const OWN_CUTS = new Set([ERR.TOTAL_TIMEOUT, ERR.GATEWAY_UPDATE]);
+/** Health `answer_ends`: how a cut answer ended; a cut without a reason of ours is the provider's. */
+const CUT_NAMES = Object.freeze({ client_disconnected: 'client_gone', [ERR.PROVIDER_SILENT]: 'silence', [ERR.GATEWAY_UPDATE]: 'drain', [ERR.TOTAL_TIMEOUT]: 'time', [ERR.INTERNAL]: 'internal' });
 
 /** R-G10 + R-B1: only allow-listed fields go upstream (no user, metadata, name); max_tokens is always sent. */
 export function buildUpstream(payload, maxTokens) {
@@ -2244,8 +2304,10 @@ function frameWriter(writer, sink, batchMs) {
     }
     return true;
   };
+  let sentAt = 0;
   const emit = (d) => {
     if (!write({ t: 'data', d })) return;
+    sentAt = Date.now();
     hasher.add(d); // the answer hash covers exactly the data frames sent
     if (!sentData) {
       sentData = true;
@@ -2295,6 +2357,10 @@ function frameWriter(writer, sink, batchMs) {
     data(d) {
       flushNow();
       emit(d);
+    },
+    /** An empty data frame, when none was sent for about `every` ms and nothing waits to be: the answer goes on (ALIVE_INTERVAL_MS). */
+    alive(every) {
+      if (!ended && !timer && Date.now() - sentAt >= every / 2) emit({});
     },
     /** v0.14: the last data frame of a complete answer. */
     finish(reason) {

@@ -255,7 +255,7 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
 
     /**
      * What the gateway enforces for this account: { requests_per_minute, concurrent_requests, account_ops_per_minute,
-     *   first_token_timeout_ms, total_timeout_ms, max_request_bytes, session_ttl_ms }
+     *   first_token_timeout_ms, silence_timeout_ms, answer_max_tokens, max_request_bytes, session_ttl_ms }
      */
     getLimits: run(async () => ok(await op('limits'))),
 
