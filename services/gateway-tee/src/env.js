@@ -12,9 +12,10 @@ import { isIP } from 'node:net';
 
 /**
  * Provider key pools (R-P4: more than one key per provider), entered by a human as CVM secrets. Comma-separated.
- * Names are internal (policy 2026-12-14: no provider names in public docs; this is code, not docs).
+ * Names are internal (policy 2026-12-14: no provider names in public docs; this is code, not docs). OUTSIDE: the provider
+ * without a TEE (grade open, open.js).
  */
-export const PROVIDER_SECRET_NAMES = Object.freeze(['IDYL_PROVIDER_KEYS_TINFOIL', 'IDYL_PROVIDER_KEYS_NEARAI', 'IDYL_PROVIDER_KEYS_PHALA']);
+export const PROVIDER_SECRET_NAMES = Object.freeze(['IDYL_PROVIDER_KEYS_TINFOIL', 'IDYL_PROVIDER_KEYS_NEARAI', 'IDYL_PROVIDER_KEYS_PHALA', 'IDYL_PROVIDER_KEYS_OUTSIDE']);
 
 /**
  * The admin endpoint's token (admin.js), entered by a human as a CVM secret. Unset or '' → the endpoint is off.
@@ -27,7 +28,7 @@ const ADMIN_TOKEN_RE = /^[A-Za-z0-9._\-]{32,512}$/;
  * provider-tee: a separate key per provider for probes and measurements (never a pool key: a probe's bill must never
  * be matched to a user's request), and Tinfoil's admin key for its billing export (R-B4 b). Comma-separated / one.
  */
-export const PROBE_SECRET_NAMES = Object.freeze(['IDYL_PROBE_KEYS_TINFOIL', 'IDYL_PROBE_KEYS_NEARAI', 'IDYL_PROBE_KEYS_PHALA']);
+export const PROBE_SECRET_NAMES = Object.freeze(['IDYL_PROBE_KEYS_TINFOIL', 'IDYL_PROBE_KEYS_NEARAI', 'IDYL_PROBE_KEYS_PHALA', 'IDYL_PROBE_KEYS_OUTSIDE']);
 export const BILLING_SECRET_NAMES = Object.freeze(['IDYL_BILLING_KEY_TINFOIL']);
 
 /** O4: the alert webhook (alert-sink.js): `<https URL>` or `<https URL> <chat_id>`; unset or '' → off. Validated at boot; the operator's cron check sends (alerts.mjs). */

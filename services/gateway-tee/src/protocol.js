@@ -47,6 +47,8 @@ export const ERR = Object.freeze({
   KEY_LIMIT: 'key_limit', // v0.14, R-U3: the ledger's API_KEYS_*_MAX
   TERMS_NOT_CURRENT: 'terms_not_current', // v0.15: not the version of the Terms in force, or none is
   TERMS_REQUIRED: 'terms_required', // v0.15: topup.address before the Terms in force are accepted for top-ups
+  CONSENT_REQUIRED: 'consent_required', // v0.23, R-O4: a model of grade open before this account said yes to the warning
+  CONSENT_NOT_CURRENT: 'consent_not_current', // v0.23: not the version of the warning in force, or none is
   KEY_LIMIT_REACHED: 'key_limit_reached', // v0.14: the key's own monthly spending limit
   AUDIO_UNREADABLE: 'audio_unreadable', // v0.22, dictation only: no provider can read the recording
   NOTHING_HEARD: 'nothing_heard', // v0.22: no word was understood in it

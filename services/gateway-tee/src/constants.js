@@ -39,6 +39,12 @@ export const DRAIN_MAX_MS = TOTAL_TIMEOUT_MS + ABORT_READ_MAX_MS + 60_000;
 export const DRAIN_PAUSE_MS = 10 * 60_000;
 
 /**
+ * Input tokens held for an open offering on top of our own bound (R-B1): that provider puts text of its own before a question,
+ * and bills it. The largest seen (2026-12-26): 304 counted for a question of 27 words.
+ */
+export const OPEN_ADDED_INPUT = 1024;
+
+/**
  * Largest provider evidence (base64 chars) sent in the evidence frame: idyl-protocol's MAX_FRAME_BYTES less the signed
  * bundle (hybrid signature ≈ 4.5 KiB, body < 2 KiB) and a margin. Above it only the hash is signed (R-K2, alerted).
  */

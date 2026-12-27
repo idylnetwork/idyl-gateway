@@ -15,6 +15,8 @@ export function modelObject(o) {
     available: o.available,
     ...(o.unavailable_reason ? { unavailable_reason: o.unavailable_reason } : {}),
     tier: o.tier,
+    ...(o.min_grade === 'open' ? { private_from_provider: false } : {}), // the company that runs it could read the text (R-O2)
+    ...(o.charged_after_stop ? { charged_after_stop: true } : {}), // closing the connection early saves nothing
     ...(o.context_window !== undefined ? { context_window: o.context_window } : {}),
     default_max_tokens: o.default_max_tokens,
     pricing: { currency: 'USD', unit: '1M tokens', input: usd(o.price_in), cached_input: usd(o.price_cached ?? o.price_in), output: usd(o.price_out) },
@@ -24,8 +26,8 @@ export function modelObject(o) {
 }
 export const modelList = (offerings) => ({ object: 'list', data: offerings.map(modelObject) });
 
-/** The public names of the two kinds of route, as an answer's `idyl.route` gives them. */
-export const ROUTE_NAMES = Object.freeze({ e2e: 'end-to-end', relay: 'relay' });
+/** The public names of the kinds of route, as an answer's `idyl.route` gives them. */
+export const ROUTE_NAMES = Object.freeze({ e2e: 'end-to-end', relay: 'relay', open: 'not-private' });
 
 /**
  * Throws when the model takes no tools or reasoning effort and the request sets one: never left out in silence.

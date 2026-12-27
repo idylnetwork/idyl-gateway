@@ -5,6 +5,7 @@
 // Pure: no network, no key. The proposal only ever ADDS what was measured; an entry no machine showed today stays in
 // the list and is only reported (removing it is a human decision: a machine may be down for a moment).
 import { projectEntries, tinfoilRuleEntries } from './measure.js';
+import { isOpenRoute } from './constants.js';
 import { RELEASE_RULE_KIND } from '../../../packages/idyl-protocol/src/lists.js';
 import { releaseAdmits } from '../../../packages/idyl-provider-verify/src/release-rule.js';
 
@@ -73,7 +74,7 @@ export function planRefresh({ current, measured, routes = [], hold = [], rules =
   const change = added.length > 0 || replacedProjects.length > 0;
   // A route with no machine measured, or any refusal: new values there are unknown, so "no change" cannot be said.
   const measuredRoutes = new Set(measured.machines.map((m) => m.route));
-  const notMeasured = routes.filter((r) => !measuredRoutes.has(r.id)).map((r) => r.id);
+  const notMeasured = routes.filter((r) => !measuredRoutes.has(r.id) && !isOpenRoute(r)).map((r) => r.id);
   const incomplete = notMeasured.length > 0 || measured.refused.length > 0;
   const entries = change
     ? [...kept.map((e) => (e.kind === 'project' ? (projects.find((p) => p.route === e.route) ?? e) : e)), ...added]

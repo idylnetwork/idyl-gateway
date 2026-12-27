@@ -38,10 +38,10 @@ export function createFastCheck({ catalog, measured, idleMs = () => 0, forget = 
     const r = released.get(id);
     return r && now() - r.at <= RELEASE_SPEED_MAX_AGE_MS ? r.p50_tps : null;
   };
-  // The standard offering's cheapest route, other than the one judged. route_prices is complete after loadCatalog.
+  // The standard offering's cheapest route, other than the one judged (never an open one: another provider's machine). route_prices is complete after loadCatalog.
   const rank = (o, id) => 3 * o.route_prices[id].price_in + o.route_prices[id].price_out;
   const usual = (offering, id) => {
-    const s = [...catalog.values()].find((o) => o.model === offering.model && o.tier === 'standard');
+    const s = [...catalog.values()].find((o) => o.model === offering.model && o.tier === 'standard' && o.min_grade !== 'open');
     return s?.routes.filter((r) => r !== id).sort((a, b) => rank(s, a) - rank(s, b))[0] ?? null;
   };
   return {

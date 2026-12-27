@@ -12,7 +12,7 @@
 
 import { ERR, P, openEnvelope, plainError, signEvidence, settlementFields } from './protocol.js';
 import { RequestFsm, S } from './state.js';
-import { pickRoute, publicCatalog, publicStatusOf, usesNativeTools, shownPrice, priceOf, dearer, rateLimitedOnly } from './routing.js';
+import { pickRoute, publicCatalog, publicStatusOf, usesNativeTools, shownPrice, priceOf, dearer, rateLimitedOnly, publicRouteId } from './routing.js';
 import { audioLength } from './audio-length.js';
 import { createCounters, createLogger, chatRefusal, OWN_REFUSALS } from './observe.js';
 import {
@@ -40,6 +40,7 @@ import {
   OPS_SEEN_PER_ACCOUNT,
   EVIDENCE_STORE_MAX_BYTES,
   DRAIN_PAUSE_MS,
+  OPEN_ADDED_INPUT,
   PROVIDER_EVIDENCE_MAX_B64,
   EVIDENCE_GETS_PER_MINUTE,
   ACCOUNT_READS_PER_MINUTE,
@@ -58,6 +59,7 @@ import { createRouteSpeed, sampleTokens } from './route-speed.js';
 import { createFastCheck } from './fast.js';
 import { blameOf, recordingOf } from './dictation.js';
 import { acceptedOf } from './terms.js';
+import { onlyText } from './open.js';
 
 const PROOFS = new Set(['valid', 'invalid', 'missing', 'channel_only']); // values a complete answer may carry (R-K1)
 const sha256hex = (b) => createHash('sha256').update(b).digest('hex');
@@ -161,9 +163,11 @@ function bounded(promiseFn, ms, signal) {
  *                               refusal flood never evicts chat records
  * @param {object} [o.pictures]  pictures.js: protocol v0.21 op image; none → unknown_op
  * @param {object} [o.dictation]  dictation.js: protocol v0.22 op transcribe; none → unknown_op
+ * @param {string|null} [o.openConsentVersion] R-O4: the warning in force (open.js); null → no open offering can be used
+ * @param {string|null} [o.openConsentOldest] a yes to a warning before this one counts no more; null → every yes counts
  * @param {object} [o.topup]     topup/topup.js: crypto top-ups (protocol v0.12); none → topup.networks says enabled false
  */
-export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null }) {
+export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
     total: TOTAL_TIMEOUT_MS,
@@ -358,6 +362,9 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
   }
 
+  /** R-O4: whether an account's yes stands, by the version of the warning it was to (null: no yes). Asked once: a later text does not ask again. */
+  const saidYes = (version) => openConsentVersion !== null && !!version && (openConsentOldest === null || version >= openConsentOldest);
+
   // ------------------------------------------------------------------------------------------------------
   // One request
 
@@ -464,7 +471,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   let statusKept = null;
   async function publicStatus() {
     if (statusKept && now() - statusKept.at < STATUS_BUILD_MS) return statusKept.body;
-    const body = { v: 1, at: now(), models: publicStatusOf(publicCatalog(catalog, await bounded(() => routesMap(), t.providerCall), { proto: P.PROTOCOL_MINOR, serveRoutes: false, choice: { ...choice, blocked: choice.blockedForAll } })) };
+    const body = { v: 1, at: now(), ...publicStatusOf(publicCatalog(catalog, await bounded(() => routesMap(), t.providerCall), { proto: P.PROTOCOL_MINOR, serveRoutes: false, choice: { ...choice, blocked: choice.blockedForAll } })) };
     statusKept = { at: body.at, body };
     return body;
   }
@@ -552,6 +559,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
 
     const offering = piece ? piece.of.takes(request.payload) : catalog.get(request.payload.offering);
     if (!offering) return refuseEarly(ctx, ERR.BAD_REQUEST);
+    if (offering.min_grade === 'open') {
+      if (P.requestProto(request) < P.OPEN_SINCE) return refuseEarly(ctx, ERR.BAD_REQUEST); // R-O12: to this client there is no such model
+      if (!onlyText(request.payload.messages)) {
+        if (ctx.info) ctx.info.param = 'messages';
+        return refuseEarly(ctx, ERR.BAD_REQUEST);
+      }
+      if (!saidYes(auth.open_consent)) return refuseEarly(ctx, ERR.CONSENT_REQUIRED);
+    }
 
     // R-G8: the same id while in flight → in progress (no await since the lookup and ownRefusal checks above)
     // (another account's id: bad_request, never revealed, as everywhere else)
@@ -615,9 +630,23 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     };
     const totalTimer = setTimeout(() => abort(ERR.TOTAL_TIMEOUT), ctx.plain ? Math.min(t.total, t.plainTotal) : t.total);
     cutters.add(abort);
-    const onClose = () => abort('client_disconnected');
+    /**
+     * Nothing more can go to the person: gone (Stop, or a lost connection), or a piece fits no frame. A provider that goes on
+     * writing, and bills it, after its connection was closed (route field abort_bills_all) is read to its end instead, within the
+     * same time limits: the request keeps its place and its money, and it is charged by the provider's count. Closing there would
+     * leave the bill with IDYL (R-B0). Known limit: no first token in FIRST_TOKEN_TIMEOUT_MS still closes it, free for the person;
+     * counted as `closed_maybe_billed`.
+     */
+    const leave = (why) => {
+      if (ctx.gone) return;
+      if (ctx.forwarded && ctx.route.abort_bills_all === true && !cutReason) {
+        cutReason = why;
+        ctx.gone = true;
+      } else abort(why);
+    };
+    const onClose = () => leave('client_disconnected');
     sink.onClose(onClose);
-    out.onBroken = (why) => abort(why === 'internal' ? ERR.INTERNAL : 'client_disconnected');
+    out.onBroken = (why) => leave(why === 'internal' ? ERR.INTERNAL : 'client_disconnected');
     try {
       return await chatSteps();
     } finally {
@@ -646,7 +675,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       let routes;
       let probe;
       let inputTokens = 0;
-      const askedMax = payload.max_tokens;
+      const askedMax = payload.max_tokens > offering.max_tokens ? offering.max_tokens : payload.max_tokens; // only open offerings have a most of their own
       try {
         routes = await bounded(() => routesMap(), t.providerCall, ac.signal);
         // R-B1 (ledger): our own input count (provider-tee's countInput; the route is picked after the reservation, so
@@ -697,9 +726,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       // takes the diagram's Sealed → [*] edge.
       // G1 again: a sign-out, revocation or suspension confirmed during the awaits above must not be followed by a new
       // reservation. The ledger answers in this tick, and reserve() below takes the reservation in the same one.
+      const isOpen = offering.min_grade === 'open';
       try {
-        const again = ledger.authenticate(request.cred);
-        if (typeof again?.then === 'function') await again; // test ledgers only
+        let again = ledger.authenticate(request.cred);
+        if (typeof again?.then === 'function') again = await again; // test ledgers only
+        if (isOpen && !saidYes(again.open_consent)) return refuseEarly(ctx, ERR.CONSENT_REQUIRED); // R-O4: taken back meanwhile
       } catch (e) {
         return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
       }
@@ -709,7 +740,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       }
       const res = await reserve(ctx, account, {
         offering_id: offering.id,
-        input_tokens: inputTokens,
+        input_tokens: inputTokens + (isOpen ? OPEN_ADDED_INPUT : 0), // held only: our own count of an answer has none of it (R-B2)
         max_tokens: askedMax,
         prices: price, // fixed now and kept with the reservation: a route change or a restart never changes the charge
       });
@@ -750,6 +781,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       }
       if (cutReason) return refuseReserved(ctx, cutReason === ERR.TOTAL_TIMEOUT ? ERR.TOTAL_TIMEOUT : ERR.INTERNAL);
       ctx.accountId = account.id; // provider-tee: chat's 5th argument picks the account's provider key (R-P4)
+      // R-O4: taken back since the money was held; looked at once more directly before the first byte (forward's onSend)
+      if (isOpen && !saidYes(ledger.openConsentOf(account.id))) return refuseReserved(ctx, ERR.NO_ROUTE);
       return forward(ctx, offering, route, enclave, upstream, ac, abort, () => cutReason);
     }
   }
@@ -807,6 +840,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   async function forward(ctx, offering, route, enclave, upstream, ac, abort, getCut) {
     const { fsm, out, requestId } = ctx;
     ctx.route = route;
+    ctx.routeAlias = publicRouteId(offering, route.id);
     ctx.enclave = enclave;
     if (ctx.info) ctx.info.grade = route.grade;
     // markForwarded first: it makes "forwarded" durable for R-B4 (a) before the upstream POST.
@@ -826,10 +860,18 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       }
       ctx.forwarded = true;
     };
+    // Directly before the first byte. Making the connection took time: the person may have left or, on an open route, taken the
+    // yes back (R-O4). Then nothing is sent and nothing is marked, so it costs nothing (R-O9).
+    const onSend = () => {
+      if (route.grade === 'open' && !saidYes(ledger.openConsentOf(ctx.accountId))) abort(ERR.NO_ROUTE);
+      if (ac.signal.aborted) throw new Error('not sent');
+      mark();
+    };
     if (providers.marksSend?.(route) !== true) mark();
     fsm.to(S.Forwarding);
 
-    const firstTimer = setTimeout(() => abort(ERR.FIRST_TOKEN_TIMEOUT), t.firstToken);
+    let noFirstToken = false; // cut for that, also when the person had left before (the cut's reason is then theirs)
+    const firstTimer = setTimeout(() => ((noFirstToken = true), abort(ERR.FIRST_TOKEN_TIMEOUT)), t.firstToken);
     let providerRequestId = null;
     const journalTimer = setInterval(() => {
       try {
@@ -866,7 +908,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         else ac.signal.addEventListener('abort', armDeadline, { once: true });
       });
       try {
-        iter = providers.chat(route, upstream, ac.signal, enclave, { account_id: ctx.accountId, key_id: ctx.providerKeyId ?? undefined, input_tokens: ctx.counted.input_tokens, waitMs: RENEWAL_WAIT_MS, onSend: mark })[Symbol.asyncIterator]();
+        iter = providers.chat(route, upstream, ac.signal, enclave, { account_id: ctx.accountId, key_id: ctx.providerKeyId ?? undefined, input_tokens: ctx.counted.input_tokens, waitMs: RENEWAL_WAIT_MS, onSend })[Symbol.asyncIterator]();
       } catch (e) {
         throw fromProvider(e);
       }
@@ -905,7 +947,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         const generated = Number.isInteger(ev.tokens) && ev.tokens > 0 ? ev.tokens : ev.text || ev.reasoning || ev.tool_calls?.length ? 1 : 0;
         ctx.counted.output_tokens += generated;
         if (generated) tokensArrived = true;
-        if (ac.signal.aborted) continue; // nothing reaches the client after a cut
+        if (ctx.gone && generated) clearTimeout(firstTimer);
+        if (ac.signal.aborted || ctx.gone) continue; // nothing reaches the client after a cut
         // Forwarding → Streaming on the first token that becomes a data frame; an empty or role-only chunk is not
         // one, so the first-token timer keeps running and a cut before any data ends Refused (section 4).
         if (!out.delta(ev)) continue;
@@ -939,6 +982,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     // E5 (provider-tee): the R-B3 first-token timeout, reported by the signal given to chat (provider-tee: once per
     // request, its source)
     if (cutReason === ERR.FIRST_TOKEN_TIMEOUT && !waited) reportSlow(route, ac.signal);
+    if (noFirstToken && ctx.forwarded && route.abort_bills_all === true) alert('closed_maybe_billed');
     // A complete answer with no delta (an empty answer) is still an answer: Forwarding → Streaming → end.
     if (!streamed && final && completed && !providerError && !cutReason) startStreaming();
     // v0.14: why the model stopped, as the last data frame of a complete answer (known words only)
@@ -956,8 +1000,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       const code =
         cutReason === ERR.FIRST_TOKEN_TIMEOUT
           ? ERR.FIRST_TOKEN_TIMEOUT
-          : cutReason === ERR.TOTAL_TIMEOUT
-            ? ERR.TOTAL_TIMEOUT
+          : cutReason === ERR.TOTAL_TIMEOUT || cutReason === ERR.NO_ROUTE
+            ? cutReason
             : providerError === 'rate_limited'
               ? ERR.RATE_LIMITED
               : providerError === 'unavailable' && !cutReason
@@ -973,7 +1017,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         request_id: requestId,
         reason: cutReason === 'client_disconnected' ? 'client_disconnected' : code,
         usage: usage ?? (tokensArrived ? null : NOTHING_BILLED),
-        estimate: tokensArrived ? estimate : null,
+        estimate: tokensArrived || usage ? estimate : null, // beside a count too: the ledger may not believe it (R-B2)
       });
       ctx.ledgerEnded = true;
       return refusedAfterAdmission(ctx, code, s);
@@ -982,7 +1026,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     // Streamed: cut (disconnect, 10 min, provider error) → Settled with none_partial; else proof from provider-tee
     // (R-K1).
     const cut = cutReason !== null || providerError !== null || !final;
-    const proof = cut ? 'none_partial' : PROOFS.has(final.proof) ? final.proof : 'missing';
+    const proof = cut ? 'none_partial' : route.grade === 'open' ? 'none' : PROOFS.has(final.proof) ? final.proof : 'missing'; // R-O7: an open route has no proof to miss
     const end = !cut && (proof === 'invalid' || proof === 'missing') ? S.Unverified : S.Settled;
     fsm.to(end);
     if (!cut) {
@@ -1339,6 +1383,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   function buildEvidence(ctx, proof) {
     ctx.out.flush(); // buffered data goes out first, so the signed answer hash covers everything the client gets
     try {
+      // R-O7: nothing is known about the provider's machine, and the record says just that. The route goes by the name the catalog has for it.
+      if (ctx.route.grade === 'open') {
+        const body = { request_id: ctx.requestId, request_hash: ctx.requestHash, answer_hash: ctx.out.answerHash(), route: ctx.routeAlias, proof, proof_grade: 'open' };
+        return { t: 'evidence', final: true, bundle: signEvidence(keys, body, P.requestProto(ctx.request)), provider_evidence: null };
+      }
       const fullEvidence = providerEvidenceB64(ctx.enclave.evidence);
       // Provider evidence is sent whole up to what fits in one frame beside the bundle. Above that the frame carries
       // null (the hash is signed) and the client fetches it in parts with op evidence.get (protocol v0.2).
@@ -1717,14 +1766,19 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     if (ctx.request.op === 'result') return opResult(ctx, account);
     // v0.11: the account's history and sign-ins belong to a signed-in person, never to an API key; v0.14: nor its balance
     if (P.SESSION_OPS.includes(ctx.request.op) && account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
-    if (ctx.request.op === 'account') return opResultFrame(ctx, accountResult(await ledger.account(account.id), P.requestProto(ctx.request), termsVersion, ledger.usageTotals?.(account.id)));
+    if (ctx.request.op === 'account') {
+      const a = await ledger.account(account.id);
+      const openConsent = openConsentVersion && { version: openConsentVersion, since: saidYes(a.open_consent?.version) ? a.open_consent.since : null };
+      return opResultFrame(ctx, accountResult(a, P.requestProto(ctx.request), termsVersion, ledger.usageTotals?.(account.id), openConsent));
+    }
     if (ctx.request.op === 'evidence.get') return opEvidencePart(ctx, account);
     if (ctx.request.op === 'task.get') return opTaskGet(ctx, account);
     if (Object.hasOwn(ACCOUNT_READS, ctx.request.op)) return opAccountRead(ctx, account);
     const endAll = ctx.request.op === 'sessions.end_all';
     const keyOp = ctx.request.op.startsWith('keys.');
     const terms = ctx.request.op === 'terms.accept';
-    if (!endAll && !keyOp && !terms && !ctx.request.op.startsWith('task.')) return refuseEarly(ctx, ERR.UNKNOWN_OP);
+    const openYes = ctx.request.op === 'open.consent';
+    if (!endAll && !keyOp && !terms && !openYes && !ctx.request.op.startsWith('task.')) return refuseEarly(ctx, ERR.UNKNOWN_OP);
     // One clock reading for G7's window and for pruning: an envelope that passed G7 before the awaits above may
     // have expired since; checked again here with the same time the memory is pruned with.
     const t1 = (opsClock = Math.max(opsClock, now())); // never runs backward (a clock step back cannot reopen ids)
@@ -1779,6 +1833,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     };
     if (!opsLimiter.take(shareOf(account)).ok) return refuseEarly(ctx, ERR.RATE_LIMITED); // recorded as its result
     if (terms) return opAcceptTerms(ctx, account);
+    if (openYes) return opOpenConsent(ctx, account);
     return keyOp ? opKey(ctx, account, entry) : endAll ? opEndSessions(ctx, account) : opTask(ctx, account);
   }
 
@@ -1934,6 +1989,17 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     if (version !== termsVersion) return refuseEarly(ctx, ERR.TERMS_NOT_CURRENT);
     try {
       return opResultFrame(ctx, await ledger.acceptTerms({ account_id: account.id, version, where }));
+    } catch (e) {
+      return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.INTERNAL);
+    }
+  }
+
+  /** open.consent (R-O4): yes to the warning in force, or null: taken back, which is always possible. Answered once it is durable. */
+  async function opOpenConsent(ctx, account) {
+    const { version } = ctx.request.payload;
+    if (version !== null && version !== openConsentVersion) return refuseEarly(ctx, ERR.CONSENT_NOT_CURRENT);
+    try {
+      return opResultFrame(ctx, await ledger.openConsent({ account_id: account.id, version }));
     } catch (e) {
       return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.INTERNAL);
     }
@@ -2113,7 +2179,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
 
 /** idyl-protocol's account result shape from the ledger's account view, for a client of version `proto` (v0.9: no
  *  'google' for an older client, whose closed shape would refuse it). */
-function accountResult(a, proto, termsVersion, usage) {
+function accountResult(a, proto, termsVersion, usage, openConsent) {
   const terms = acceptedOf(termsVersion, a.terms);
   return {
     account_id: a.account_id ?? a.id,
@@ -2123,6 +2189,7 @@ function accountResult(a, proto, termsVersion, usage) {
     login_methods: P.loginMethodsFor(a.login_methods, proto),
     blocked_providers: a.blocked_providers ?? [],
     ...(terms ? { terms } : {}),
+    ...(openConsent ? { open_consent: openConsent } : {}),
     ...(proto >= 18 && usage?.charged >= 0 ? { usage } : {}),
   };
 }

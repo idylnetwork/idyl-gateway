@@ -123,7 +123,10 @@ const abortableSleep = (ms, signal) => new Promise((ok, no) => {
   signal?.addEventListener?.('abort', onAbort, { once: true });
 });
 
-export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey, threshold = 1, store, credential = null, transport = createNodeTransport(), quoteVerifier, providerVerifiers = {}, providerVerify = null, createProviderVerifiers = null, routeProjects = null, jwks = null, now = Date.now, anchorRetryDelaysMs = ANCHOR_RETRY.DELAYS_MS, minListVersion = 0, allowStagingCompose = false, allowUnlabelledCompose = false, tlsUnobservable = false } = {}) {
+export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey, threshold = 1, store, credential = null, transport = createNodeTransport(), quoteVerifier, providerVerifiers = {}, providerVerify = null, createProviderVerifiers = null, routeProjects = null, jwks = null, now = Date.now, anchorRetryDelaysMs = ANCHOR_RETRY.DELAYS_MS, minListVersion = 0, allowStagingCompose = false, allowUnlabelledCompose = false, tlsUnobservable = false, openOfferings = false } = {}) {
+  // openOfferings (v0.23, R-O12): true only from an app that shows models of grade `open` (their provider reads the text) as such:
+  // with their label, and the warning before the first use. Else the catalog comes without them: every app built with this
+  // library speaks v0.23 to the gateway, also one whose screens know nothing of them.
   // allowStagingCompose: TEST builds only (the app passes it from its TEST-only module); G0 then accepts the TEST
   // staging compose under the same code-hash check (g0.js composeCode). Anything but true is false.
   const stagingOk = allowStagingCompose === true;
@@ -384,6 +387,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
           seq.push(f);
           if (f.t === 'data') { hasher.add(f.d); nData += 1; }
           if (f.t === 'result') { try { checkResult(op, f.d, { proto: PROTOCOL_MINOR }); } catch { throw new ProtocolError('bad_frame', 'result shape'); } }
+          if (f.t === 'result' && op === 'catalog' && openOfferings !== true) f.d.offerings = f.d.offerings.filter((o) => o.min_grade !== 'open');
           if (f.t === 'evidence') await checkAndStoreEvidence(f, { record, request, op, expectedId, nData, hasher, settlement: settlementOf(seq.settlement), resend });
           // A chat settlement with no data before it is held until its evidence is checked, so a replay's settlement
           // (the FIRST request's charge) is yielded marked `replayed` too and never looks like a second charge.
@@ -467,6 +471,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
    * R-K2 re-check of a stored entry → { ok: true, provider: 'valid', detail } | { ok: false, provider?, detail }.
    * Without a provider verifier for the bundle's provider, or without provider evidence, the entry is NOT ok:
    * { ok: false, provider: 'unchecked' } (the gateway part may still be fine; detail says which part failed).
+   * v0.23: an answer of grade `open` → { ok: false, provider: 'none', reason: 'no_provider_proof' }: the gateway's part holds.
    * v0.2: provider evidence null in the entry → fetched first (fetch: true, the default; this goes online: G0 if
    * needed, one sealed evidence.get per part, with `credential` or the client's). Not fetched → 'provider_unfetched'
    * (+ code); parts not joining to the signed hash → 'invalid'. fetch: false keeps the old offline behaviour.
@@ -638,6 +643,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     try { mismatch = !!proven && canonical(proven.sig_pub) !== canonical(entry?.gateway?.sig_pub ?? null); } catch { mismatch = true; }
     const v = verifyEvidence(entry?.bundle, mismatch ? null : g?.sig_pub, { request_id: entry?.request_id, boot_id: g?.boot_id, partial: true, provider_evidence: entry?.provider_evidence });
     if (!v.ok) return out(false, null, v.reason, `bundle:${v.reason}`);
+    if (entry.bundle.body.proof_grade === 'open') return out(false, 'none', 'provider_none', 'no_provider_proof'); // v0.23, R-O7: nothing to verify, and it says so
     const provider = providerOf(entry.bundle.body);
     const hasVerifier = providerVerify || createProviderVerifiers || Object.hasOwn(providerVerifiers, provider);
     if (!hasVerifier) return out(false, 'unchecked', 'provider_unchecked', 'no_verifier');

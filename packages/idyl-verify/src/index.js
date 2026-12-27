@@ -25,7 +25,7 @@
 //   transport defaults to createNodeTransport() (hybrid-only TLS, SPKI pin checked before sending); tests inject one.
 //   Modules: g0.js (pure G0), client.js, store.js, transport.js.
 export { createClient, providerOf, toolCoverageOf } from './client.js';
-export { toolsModeOf, TOOLS_MODES, TOOL_COVERAGE, routesOf, ROUTE_PROVIDERS /* @deprecated until the gateway's routing moves */, PROOF_GRADES } from './protocol.js'; // v0.4: catalog offering → 'native' | 'text' | 'none'
+export { toolsModeOf, TOOLS_MODES, TOOL_COVERAGE, routesOf, ROUTE_PROVIDERS /* @deprecated until the gateway's routing moves */, PROOF_GRADES, GRADES } from './protocol.js'; // v0.4: catalog offering → 'native' | 'text' | 'none'
 export { verifyGatewayEvidence, checkTls, recordFresh } from './g0.js';
 export { memoryStore, fileStore, KEYS, isActivityKey } from './store.js';
 export { createNodeTransport, spkiSha256, TRANSPORT_LIMITS } from './transport.js';

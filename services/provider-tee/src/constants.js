@@ -5,8 +5,8 @@
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 
-/** The three providers (names are internal: policy 2026-12-14). */
-export const PROVIDERS = Object.freeze(['tinfoil', 'near', 'phala']);
+/** The providers (names are internal: policy 2026-12-14). `outside` has no TEE: the one provider of grade `open` (R-O1). */
+export const PROVIDERS = Object.freeze(['tinfoil', 'near', 'phala', 'outside']);
 
 /**
  * Route id = `<provider>:<upstream model>` (idyl-verify takes the provider as the prefix before
@@ -15,9 +15,12 @@ export const PROVIDERS = Object.freeze(['tinfoil', 'near', 'phala']);
 export const ROUTE_ID_SEP = ':';
 export const routeIdOf = (provider, upstream) => `${provider}${ROUTE_ID_SEP}${upstream}`;
 
-/** Grade per provider (glossary): e2e = the provider's model enclave decrypts; relay = its gateway enclave does. */
-export const GRADE = Object.freeze({ tinfoil: 'e2e', near: 'e2e', phala: 'relay' });
-
+/**
+ * Grade per provider (glossary): e2e = the provider's model enclave decrypts; relay = its gateway enclave does; open = the
+ * provider itself reads the text and nothing about its machine is proven (R-O1). Fixed here: no configuration changes it.
+ */
+export const GRADE = Object.freeze({ tinfoil: 'e2e', near: 'e2e', phala: 'relay', outside: 'open' });
+export const isOpenRoute = (r) => GRADE[r?.provider] === 'open';
 /**
  * R-A4 + policy 2026-12-15 ("the agent works with tools on every provider where it can"): how a route carries tool
  * calls. 'native' = OpenAI tools/tool_choice/tool messages/tool_calls go to the model inside the provider's protection
@@ -27,17 +30,17 @@ export const GRADE = Object.freeze({ tinfoil: 'e2e', near: 'e2e', phala: 'relay'
  * The measured route config may override per route (`tools`).
  */
 export const TOOLS_MODES = Object.freeze(['native', 'text', 'none']);
-export const TOOLS_DEFAULT = Object.freeze({ tinfoil: 'native', near: 'native', phala: 'native' });
+export const TOOLS_DEFAULT = Object.freeze({ tinfoil: 'native', near: 'native', phala: 'native', outside: 'native' }); // outside: readable at the provider, as all of it is (R-O6)
 
 /**
- * Whether a provider module sends the request's `reasoning_effort` upstream: all three do (tinfoil.js,
- * near-fields.js, phala.js). A route publishes `reasoning_effort: true` only when
+ * Whether a provider module sends the request's `reasoning_effort` upstream: all do (tinfoil.js,
+ * near-fields.js, phala.js, outside.js). A route publishes `reasoning_effort: true` only when
  * its module forwards it AND the measured route config names the levels the upstream model takes (`reasoning_efforts`,
  * set after checking that model); otherwise false (unknown = false).
  */
 /** Reasoning effort levels, least thinking first (idyl-protocol REASONING_EFFORTS). */
 export const EFFORTS = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
-export const EFFORT_FORWARDED = Object.freeze({ tinfoil: true, near: true, phala: true });
+export const EFFORT_FORWARDED = Object.freeze({ tinfoil: true, near: true, phala: true, outside: true });
 
 /**
  * What protects native tool fields per provider, put on the final event of an answer that used them (`tool_coverage`):
@@ -45,6 +48,7 @@ export const EFFORT_FORWARDED = Object.freeze({ tinfoil: true, near: true, phala
  * channel to the model enclave (Tinfoil); 'relay_e2ee_args_channel_defs' = Phala relay: tool-call arguments and tool
  * results under E2EE v2.1 to the attested gateway enclave, tool definitions/names/tool_choice readable only inside the
  * hybrid TLS channel pinned to that same enclave, gateway → worker over TLS pinned to the worker's attested key.
+ * None for `outside`: nothing keeps them from the provider.
  */
 export const TOOL_COVERAGE = Object.freeze({ near: 'e2e', tinfoil: 'channel', phala: 'relay_e2ee_args_channel_defs' });
 
@@ -75,7 +79,7 @@ export const OWN_REFUSALS = Object.freeze({
  * follow product R15 (review I1: 10 / 10 / 60 min). Never above CACHE_MAX_AGE_MS.
  */
 export const CACHE_MAX_AGE_MS = HOUR;
-export const CACHE_AGE_MS = Object.freeze({ tinfoil: 10 * MIN, near: 60 * MIN, phala: 10 * MIN });
+export const CACHE_AGE_MS = Object.freeze({ tinfoil: 10 * MIN, near: 60 * MIN, phala: 10 * MIN, outside: 60 * MIN }); // outside: only that its host answered
 
 /**
  * Route status after a failed full check (E5: provider down → route down). TO_SET (proposed): a down route is
@@ -140,6 +144,7 @@ export const PROOF = Object.freeze({
   MISSING: 'missing',
   NONE_PARTIAL: 'none_partial',
   CHANNEL_ONLY: 'channel_only',
+  NONE: 'none', // R-O7: an answer of grade open; never of any other
 });
 
 /**

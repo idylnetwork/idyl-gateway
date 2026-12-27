@@ -10,7 +10,7 @@ import { ADMIN_OPS, ADMIN_RESULTS } from './admin.js';
 
 const REASONS = new Set([...Object.values(ERR), 'ok']);
 const STATES = new Set(Object.values(S));
-const PROOFS = new Set(['valid', 'invalid', 'missing', 'none_partial', 'channel_only']);
+const PROOFS = new Set(['valid', 'invalid', 'missing', 'none_partial', 'channel_only', 'none']); // none: a model of grade open (R-O7)
 
 /** provider-tee's alert names from the stack outage drill; health.js says which of them page. */
 export const D_ALERTS = Object.freeze([
@@ -25,7 +25,7 @@ export const PICTURE_ALERTS = Object.freeze(['picture_route', 'picture_proof', '
 export const DICTATION_ALERTS = Object.freeze(['dictation_route', 'dictation_off']);
 /** Crypto top-ups (topup/topup.js, main.js); health.js says which of them page. */
 export const TOPUP_ALERTS = Object.freeze([
-  'topup_held', 'topup_holds_full', 'topup_duplicate', 'topup_unknown_token', 'topup_taken_back', 'topup_correction_unmatched', 'topup_dismissals_dropped', 'topup_clock', 'topup_queue_long', 'topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_sums_differ', 'topup_sum_unanswered', 'topup_small_credits_full', 'topup_early_full', 'topup_early_not_final', 'topup_address_half', 'topup_paused', 'topup_resumed', 'topup_token_day_high', 'topup_token_price_high', 'topup_token_live', 'topup_token_off', 'topup_bonus_corrected', 'topup_bad_answer', 'topup_unsigned_answer', 'topup_service_down', 'topup_poll_failed', 'topup_events_gap', 'topup_events_changed', 'topup_ledger_unknown',
+  'topup_held', 'topup_holds_full', 'topup_duplicate', 'topup_unknown_token', 'topup_taken_back', 'topup_correction_unmatched', 'topup_dismissals_dropped', 'topup_clock', 'topup_queue_long', 'topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_sums_differ', 'topup_sum_unanswered', 'topup_small_credits_full', 'topup_early_full', 'topup_early_not_final', 'topup_address_half', 'topup_addresses_low', 'topup_paused', 'topup_resumed', 'topup_token_day_high', 'topup_token_price_high', 'topup_token_live', 'topup_token_off', 'topup_bonus_corrected', 'topup_bad_answer', 'topup_unsigned_answer', 'topup_service_down', 'topup_poll_failed', 'topup_events_gap', 'topup_events_changed', 'topup_ledger_unknown',
   'topup_address_refused', 'topup_address_cap', 'topup_pool_empty', 'topup_assignments_paused', 'topup_state_lost', 'topup_state_write_failed', 'topup_state_refused', 'topup_key_missing',
 ]);
 /** provider-tee's content-free log events (createProviders `log`); their fields pass only through the enums below. */
@@ -97,7 +97,7 @@ const COUNTERS = Object.freeze({
     'accepted_list_conflict', 'key_banned', 'key_pool_exhausted', 'reconcile_loss', 'replay_store_failed', 'billing_public_ids_missing', 'accepted_archive_failed', 'maintenance_mode', 'vm_boot_id_missing', 'result_shape_refused',
     // Gateway: R-C1 route not used (sold below its cost) or cached price dropped, R-G6 answer from a machine in its TCB grace, E5
     // route down after first-token timeouts
-    'offering_price_below_cost', 'cached_price_below_cost', 'tcb_grace', 'own_refusal_store_failed', 'usage_totals_failed', 'usage_totals_mismatch',
+    'offering_price_below_cost', 'cached_price_below_cost', 'tcb_grace', 'closed_maybe_billed', 'own_refusal_store_failed', 'usage_totals_failed', 'usage_totals_mismatch',
     // R-G3.6: the anchor did not take a release list the gateway accepted (anchor-wiring.js; offered again later)
     'anchor_release_list_offer_failed', 'release_list_checker_refused',
     'mail_send_failed', // email sign-in: the mail service did not take a code (mailer.js); a warning

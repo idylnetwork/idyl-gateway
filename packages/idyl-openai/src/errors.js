@@ -29,6 +29,7 @@ const TABLE = Object.freeze({
   no_funds: [402, 'insufficient_quota', noFunds(null), 'insufficient_quota', false],
   key_limit_reached: [402, 'insufficient_quota', `This API key has reached its monthly spending limit. Raise the limit in ${CONSOLE}, under API keys, or lower max_tokens.`, 'key_limit_reached', false],
   bad_request: [400, 'invalid_request_error', 'The request is not valid for this model.', 'bad_request', false],
+  consent_required: [403, 'invalid_request_error', `This model is not private: the company that runs it could read your messages. Nothing was sent or charged. To use it, choose it once in ${CONSOLE} and agree there; that counts for your API keys too.`, 'consent_required', false],
   price_changed: [409, 'invalid_request_error', 'The price of this model has changed.', 'price_changed', false],
   in_progress: [409, 'invalid_request_error', 'A request with this Idempotency-Key is still running. This one was not sent or charged.', 'request_in_progress', false],
   already_charged: [409, 'invalid_request_error', 'A request with this Idempotency-Key was already charged. This one was not sent or charged. IDYL does not store answers, so it cannot give that one again: use a new key to ask again.', 'already_charged', false],

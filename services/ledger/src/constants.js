@@ -57,6 +57,8 @@ export const TAKE_BACK_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
 export const TAKES_PER_EVENT_MAX = 20;
 /** Accepted versions of the Terms kept per account (each is kept for ever). */
 export const TERMS_KEPT_MAX = 50;
+/** R-O4: how many of an account's consents to open models are kept; the oldest ended one goes first. */
+export const OPEN_CONSENTS_KEPT_MAX = 50;
 /** Bound on one provider call during recovery (R-B4 (b)); past it the record counts as not there yet. */
 export const PROVIDER_CALL_TIMEOUT_MS = 10_000;
 /** close() waits at most this long for the anchor before giving up (R-B4 recovers the rest). */

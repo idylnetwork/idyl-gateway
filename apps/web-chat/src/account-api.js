@@ -31,7 +31,7 @@ const usageOf = (u) => (u ? { charged_micro: u.charged, requests: u.requests, re
 /** The catalog's offerings as the Models page shows them (listModels). */
 export const modelsOf = (offerings) => offerings.map((o) => ({
   id: o.id, model: o.model, tier: o.tier, price_in_micro: o.price_in, price_cached_micro: o.price_cached ?? null, price_out_micro: o.price_out, context_window: o.context_window ?? null,
-  efforts: o.reasoning_efforts ?? [], default_max_tokens: o.default_max_tokens, available: o.available, unavailable_reason: o.unavailable_reason ?? null,
+  efforts: o.reasoning_efforts ?? [], default_max_tokens: o.default_max_tokens, min_grade: o.min_grade ?? null, available: o.available, unavailable_reason: o.unavailable_reason ?? null,
 }));
 /** The gateway takes one history read per account at a time: waits before asking again (another tab may be reading). */
 const USAGE_RETRY_MS = [250, 500, 1000, 2000, 4000];
@@ -88,7 +88,7 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     const m = mem;
     const a = await answered((signal) => op('account', {}, signal)).catch((e) => { if (m === mem && e?.code !== 'auth_failed') onBalance(false); throw e; });
     if (m === mem) onBalance(true);
-    return { account_id: a.account_id, balance_micro: a.balance_usd_micro, owed_micro: a.owed_usd_micro ?? 0, sign_in_methods: a.login_methods, terms: a.terms ?? null, usage: usageOf(a.usage) };
+    return { account_id: a.account_id, balance_micro: a.balance_usd_micro, owed_micro: a.owed_usd_micro ?? 0, sign_in_methods: a.login_methods, terms: a.terms ?? null, open_consent: a.open_consent ?? null, usage: usageOf(a.usage) };
   });
 
   /**
@@ -191,7 +191,8 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     /** topup.networks itself, at most TOPUP_TTL old, or asked for now: the coins' prices while an address is open, and what is left of a day in IDYL's own token. */
     getNetworks: run(async ({ now: anew = false } = {}) => { if (anew && mem.topup) mem.topup.at = -Infinity; return ok(await topupState()); }),
     /** { account_id, balance_micro, owed_micro (below zero by this much: a deposit was taken back), sign_in_methods: ['wallet'|'email'|'google'|'passkey'],
-     *  terms: { version, sign_in, top_up } (the Terms in force and whether the gateway has this account's acceptance at each place) | null (none in force) } */
+     *  terms: { version, sign_in, top_up } (the Terms in force and whether the gateway has this account's acceptance at each place) | null (none in force),
+     *  open_consent: { version, since } (the warning about models that are not private; since when the yes stands, null = ask) | null (no such models) } */
     getAccount: run(async () => ok(await account())),
 
     /**
@@ -218,7 +219,7 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     /**
      * { models: [{ id, model, tier, price_in_micro, price_cached_micro (null when the model has
      *   none of its own), price_out_micro (per 1M tokens), context_window|null,
-     *   efforts: [level], default_max_tokens, available, unavailable_reason|null }], offerings } (offerings: the catalog as the chat uses it)
+     *   efforts: [level], default_max_tokens, min_grade ('open' = not private)|null, available, unavailable_reason|null }], offerings } (offerings: the catalog as the chat uses it)
      */
     listModels: run(async () => {
       const offerings = await catalog();
@@ -248,6 +249,9 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     getDeposits: run(async ({ cursor = null } = {}) => { const m = mem; const d = await op('topup.deposits', cursor ? { cursor } : {}); if (!cursor) m.deposits = d; if (d.deposits.some((x) => UNDERWAY.has(x.status))) m.expected = now() + EXPECTED_MS; return ok(d, d.deposits); }),
     /** { version, where, accepted_at }: the gateway keeps that this account accepted the Terms; where: 'sign_in' | 'top_up'. */
     acceptTerms: run(async (version, where) => ok(await op('terms.accept', { version, where }))),
+
+    /** { version, since }: the account's yes to models that are not private, kept by the gateway for every device and API key (R-O4). version null takes it back. */
+    openConsent: run(async (version) => { const r = await op('open.consent', { version }); mem.asked = new Map(); return ok({ version: r.version, since: r.since }); }),
 
     /**
      * What the gateway enforces for this account: { requests_per_minute, concurrent_requests, account_ops_per_minute,

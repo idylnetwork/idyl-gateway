@@ -66,6 +66,10 @@ export const ERROR_CODES = Object.freeze({
   // no deposit address before the account accepted the version in force for top-ups.
   terms_not_current: { where: 'gateway', retry: 'ask', rule: 'read `account` again for the version in force' },
   terms_required: { where: 'gateway', retry: 'ask', rule: 'terms.accept with where top_up, then ask again' },
+  // v0.23 (R-O4): the model's provider reads the text, and this account has not said yes to that;
+  // before admission, nothing sent. consent_not_current: the yes named another version of the text than the one in force.
+  consent_required: { where: 'gateway', retry: 'ask', rule: 'R-O4 (show the warning, then open.consent)' },
+  consent_not_current: { where: 'gateway', retry: 'ask', rule: 'R-O4 (read `account` again for the version in force)' },
   // v0.19: IDYL's own check before sending: this model's route cannot carry the request as it is. Nothing was sent, charge 0.
   request_not_sent: { where: 'gateway', retry: 'no', rule: 'section 4 (after admission; the same request is refused again, another model may take it)' },
   // v0.19: the messages, with the longest answer asked for, are longer than the model's context window. Charge 0.
@@ -102,6 +106,8 @@ export const ERROR_CODES_SINCE = Object.freeze({
   too_long: { since: 19, fallback: 'provider_refused' }, // the same
   audio_unreadable: { since: 22, fallback: 'provider_refused' }, // only op transcribe answers these two, which v0.22 brought
   nothing_heard: { since: 22, fallback: 'provider_refused' },
+  consent_required: { since: 23, fallback: 'bad_request' }, // an older client cannot name such an offering at all
+  consent_not_current: { since: 23, fallback: 'bad_request' },
 });
 /** The code a client of protocol minor version `proto` is sent for `code` (itself, or the fallback it knows). */
 export const errorCodeFor = (code, proto) => {

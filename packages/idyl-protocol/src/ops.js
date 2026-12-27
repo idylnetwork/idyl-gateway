@@ -140,6 +140,10 @@ export const OPS = Object.freeze({
   // Kept with the account, the first time per version and place; said again, the answer is that first time. Only the version
   // in force (`login.methods`, `account`) is taken: terms_not_current for another one, or when none is in force.
   'terms.accept': { payload: T.obj({ version: TermsVersion, where: T.oneOf(...TERMS_PLACES) }) },
+  // v0.23 (R-O4): the signed-in person read the warning of this version and says yes to models whose provider reads the text
+  // (grade `open`), for this account and its API keys; null takes it back. Until then such a request gets consent_required.
+  // Only the version in force (`account`) can be said yes to: consent_not_current for another one, or when none is.
+  'open.consent': { payload: T.obj({ version: T.nullable(TermsVersion) }) },
 });
 
 export function checkOpPayload(op, payload) {
@@ -157,12 +161,16 @@ export const TOOLS_MODES = Object.freeze(['native', 'text', 'none']);
 /** @deprecated kept only until the gateway's routing.js has moved; the public catalog names no provider. */
 export const ROUTE_PROVIDERS = Object.freeze(['tinfoil', 'near', 'phala']);
 export const PROOF_GRADES = Object.freeze(['e2e', 'relay']);
+/** v0.23 (R-O1): with `open`: the provider itself reads the text, and nothing about its machine is proven. Never mixed with the others. */
+export const GRADES = Object.freeze([...PROOF_GRADES, 'open']);
+/** The first version that knows the grade `open`: an older client is never shown an offering of it, nor served a record of one (R-O12). */
+export const OPEN_SINCE = 23;
 /** The routes of a catalog offering (v0.4); [] from an older gateway (unknown, not "none"). */
 export const routesOf = (offering) => (Array.isArray(offering?.routes) ? offering.routes : []);
 // Opaque route id: lower-case ASCII letters, digits and '-', 1-64, naming no provider or provider product. False
 // positives such as `linear` or `nearest` are acceptable (pick another label).
 const ROUTE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const NAMES_PROVIDER = /tinfoil|phala|redpill|dstack|near(?![a-z])|(?<![a-z])near/i;
+const NAMES_PROVIDER = /tinfoil|phala|redpill|dstack|outside|near(?![a-z])|(?<![a-z])near/i;
 const OpaqueRouteId = (v, p) => (typeof v === 'string' && ROUTE_ID.test(v) && !NAMES_PROVIDER.test(v) ? v : T.lit('an opaque label: [a-z0-9-], 1-64, naming no provider')(Symbol(), p));
 /** Reasoning effort levels, least thinking first ('none': thinking off). A model takes some of them (v0.8). */
 export const REASONING_EFFORTS = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -187,7 +195,7 @@ const OfferingShape = T.obj({
   // v0.13 (version-gated): the price of input tokens the provider read from its prompt cache, at most price_in.
   // Absent = cached input costs price_in. All three are the price of the route in use now and may change with it.
   price_cached: T.opt(T.int(0)),
-  default_max_tokens: T.int(1), min_grade: T.oneOf('e2e', 'relay'),
+  default_max_tokens: T.int(1), min_grade: T.oneOf(...GRADES), // `open` (v0.23): all its routes are, and no other offering has one
   available: T.bool(), tools: T.bool(),        // tools: routes pass tool calls (R-A4)
   // v0.16 (version-gated): only with available false. Absent then: unknown, or the account's own settings leave no route.
   unavailable_reason: T.opt(T.oneOf(...UNAVAILABLE_REASONS)),
@@ -201,6 +209,9 @@ const OfferingShape = T.obj({
   // v0.6 (version-gated): the model's context window in tokens (input + output) on the routes that may serve the
   // offering: the smallest among them. Absent = unknown (the app uses its own default).
   context_window: T.opt(T.int(1, 16_777_216)),
+  // v0.23: only with min_grade open, only true: the provider goes on writing after a stop, so the whole answer is charged; the
+  // app says that Stop does not make it cheaper. Absent: a stopped answer costs what was written until then.
+  charged_after_stop: T.opt(T.lit(true)),
   // v0.14: which request fields that depend on the route (ROUTE_PARAMS) a request may use now; another is bad_request.
   route_params: T.opt(T.arr(T.oneOf(...ROUTE_PARAMS), 8)),
   // v0.4 (2026-12-15, version-gated): the routes that may serve the offering (grade >= min_grade, G3), so the
@@ -211,13 +222,14 @@ const OfferingShape = T.obj({
   // internal ids are `<provider>:<model>`).
   // Availability stays the offering's `available`; tools stay `tools_mode` (R-A4), not per route.
   routes: T.opt(T.arr(T.obj({
-    id: OpaqueRouteId, proof_grade: T.opt(T.oneOf(...PROOF_GRADES)), p50_tps: T.opt(T.int(1, 1_000_000)),
+    id: OpaqueRouteId, proof_grade: T.opt(T.oneOf(...GRADES)), p50_tps: T.opt(T.int(1, 1_000_000)),
   }), 64)),
 });
 const Offering = (v, p) => {
   OfferingShape(v, p);
   if (v.price_cached !== undefined && v.price_cached > v.price_in) throw new ProtocolError('bad_request', `${p}.price_cached: above price_in`);
   if (v.unavailable_reason !== undefined && v.available) throw new ProtocolError('bad_request', `${p}.unavailable_reason: the offering is available`);
+  if (v.charged_after_stop && v.min_grade !== 'open') throw new ProtocolError('bad_request', `${p}.charged_after_stop: only in an open offering`);
   if (v.tools_mode !== undefined && v.tools !== (v.tools_mode === 'native')) throw new ProtocolError('bad_request', `${p}.tools: must equal tools_mode === 'native'`);
   if (v.reasoning_efforts) {
     const own = REASONING_EFFORTS.filter((x) => v.reasoning_efforts.includes(x));
@@ -226,6 +238,7 @@ const Offering = (v, p) => {
   if (v.routes) {
     // G3, I3: a route serves an offering only at grade >= min_grade (an e2e offering has no relay route). A route
     // without proof_grade is not judged: the app shows it as of unknown grade, never as e2e.
+    if (v.routes.some((r) => (r.proof_grade === 'open') !== (v.min_grade === 'open'))) throw new ProtocolError('bad_request', `${p}.routes: open and other routes in one offering (R-O2)`);
     if (v.min_grade === 'e2e' && v.routes.some((r) => r.proof_grade === 'relay')) throw new ProtocolError('bad_request', `${p}.routes: a relay route below min_grade e2e (G3)`);
     if (new Set(v.routes.map((r) => r.id)).size !== v.routes.length) throw new ProtocolError('bad_request', `${p}.routes: duplicate route id`);
   }
@@ -278,11 +291,19 @@ const Dictation = (v, p) => {
   return v;
 };
 
+const OpenConsent = (v, p) => {
+  T.obj({ version: T.nullable(TermsVersion), since: T.nullable(T.int(0)) })(v, p);
+  if ((v.version === null) !== (v.since === null)) throw new ProtocolError('bad_request', `${p}: version and since stand together`);
+  return v;
+};
+
 /** Result shapes ('result' frame d). */
 export const RESULTS = Object.freeze({
   catalog: T.obj({ offerings: T.arr(Offering, 1024), images: T.opt(Images), dictation: T.opt(Dictation) }),
   // owed_usd_micro (v0.12): how far below zero the balance is, only when it is (a top-up was taken back); the balance then reads 0.
-  account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), owed_usd_micro: T.opt(T.int(1)), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16), terms: T.opt(T.obj({ version: TermsVersion, sign_in: T.bool(), top_up: T.bool() })), usage: T.opt(AccountUsage) }),
+  account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), owed_usd_micro: T.opt(T.int(1)), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16), terms: T.opt(T.obj({ version: TermsVersion, sign_in: T.bool(), top_up: T.bool() })), usage: T.opt(AccountUsage),
+    // v0.23 (R-O4), while the gateway has models of grade `open`: the version of the warning in force, and since when this account's yes stands; null: ask.
+    open_consent: T.opt(T.obj({ version: TermsVersion, since: T.nullable(T.int(0)) })) }),
   task: T.obj({ task_id: T.hex(16), budget_cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0), closed: T.bool() }),
   // v0.5: op task.get. Integer USD micro-units; no content, no request ids.
   'task.status': T.obj({ cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0), status: T.oneOf('open', 'closed') }),
@@ -377,6 +398,7 @@ export const RESULTS = Object.freeze({
   }),
   'topup.transfer': T.obj({ network: T.oneOf('solana'), blockhash: matching(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/, 'a blockhash'), last_valid_block_height: T.int(1) }),
   'terms.accept': T.obj({ version: TermsVersion, where: T.oneOf(...TERMS_PLACES), accepted_at: T.int(0) }),
+  'open.consent': OpenConsent, // v0.23: what stands now: the version said yes to and since when, or null and null
   session: T.obj({ session: T.nonEmpty(4096), expires_at: T.int(0), account_id: T.nonEmpty(128), created: T.opt(T.bool()) }),
 });
 export const RESULT_OF = Object.freeze({
@@ -386,12 +408,12 @@ export const RESULT_OF = Object.freeze({
   'evidence.get': 'evidence.part',
   'usage.list': 'usage.list', 'keys.list': 'keys.list', 'keys.create': 'keys.create', 'keys.update': 'keys.update', 'keys.revoke': 'keys.revoke',
   'credits.list': 'credits.list', 'sessions.list': 'sessions.list', 'session.end': 'session.end', 'sessions.end_all': 'sessions.end_all', limits: 'limits',
-  'topup.networks': 'topup.networks', 'topup.address': 'topup.address', 'topup.deposits': 'topup.deposits', 'topup.transfer': 'topup.transfer', 'terms.accept': 'terms.accept',
+  'topup.networks': 'topup.networks', 'topup.address': 'topup.address', 'topup.deposits': 'topup.deposits', 'topup.transfer': 'topup.transfer', 'terms.accept': 'terms.accept', 'open.consent': 'open.consent',
 });
 /** v0.12: the top-up ops. */
 export const TOPUP_OPS = Object.freeze(['topup.networks', 'topup.address', 'topup.deposits', 'topup.transfer']);
 /** v0.11, keys.* and account v0.14, terms.accept v0.15: ops that take a session credential only (an API key gets session_required). */
-export const SESSION_OPS = Object.freeze(['image', 'transcribe', 'account', 'keys.list', 'keys.create', 'keys.update', 'keys.revoke', 'usage.list', 'credits.list', 'sessions.list', 'session.end', 'sessions.end_all', 'terms.accept', ...TOPUP_OPS]);
+export const SESSION_OPS = Object.freeze(['image', 'transcribe', 'account', 'keys.list', 'keys.create', 'keys.update', 'keys.revoke', 'usage.list', 'credits.list', 'sessions.list', 'session.end', 'sessions.end_all', 'terms.accept', 'open.consent', ...TOPUP_OPS]);
 /**
  * Compatibility (v0.4, 2026-12-15): result fields added after v0.3, with the minor version that added them.
  * Path segments: a key, or '*' for every element of an array. A gateway strips, for a client of version p, every
@@ -399,7 +421,7 @@ export const SESSION_OPS = Object.freeze(['image', 'transcribe', 'account', 'key
  * so every shape stays closed per version. Every future result field is added here.
  */
 export const RESULT_FIELDS_SINCE = Object.freeze({
-  account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }],
+  account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }, { path: ['open_consent'], since: 23 }],
   'login.methods': [{ path: ['terms_version'], since: 15 }],
   'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }, { path: ['credits', '*', 'bonus'], since: 20 }],
   catalog: [{ path: ['dictation'], since: 22 }, { path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
@@ -410,7 +432,7 @@ export const RESULT_FIELDS_SINCE = Object.freeze({
   limits: [{ path: ['active_api_keys'], since: 14 }, { path: ['api_keys_requests_per_minute'], since: 14 }, { path: ['api_keys_concurrent_requests'], since: 14 }, { path: ['api_url'], since: 14 }],
 });
 /** Ops added after v0.3 (a gateway refuses them from an older client with unknown_op). */
-export const OPS_SINCE = Object.freeze({ transcribe: 22, image: 21, 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11, 'topup.networks': 12, 'topup.address': 12, 'topup.deposits': 12, 'topup.transfer': 12, 'keys.list': 14, 'keys.create': 14, 'keys.update': 14, 'keys.revoke': 14, 'terms.accept': 15 });
+export const OPS_SINCE = Object.freeze({ 'open.consent': 23, transcribe: 22, image: 21, 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11, 'topup.networks': 12, 'topup.address': 12, 'topup.deposits': 12, 'topup.transfer': 12, 'keys.list': 14, 'keys.create': 14, 'keys.update': 14, 'keys.revoke': 14, 'terms.accept': 15 });
 /** Whether a client of protocol minor version `proto` may use op (gateway: otherwise answer unknown_op). */
 export const opAllowed = (op, proto) => Object.hasOwn(OPS, op) && (OPS_SINCE[op] ?? 0) <= proto;
 
@@ -429,6 +451,7 @@ export function resultFor(op, d, proto) {
   const out = structuredClone(d);
   // A client that cannot say that IDYL's own token has no room left today is not offered it then: it would show an address for it.
   if (op === 'topup.networks' && proto < 20) for (const n of out?.networks ?? []) n.assets = n.assets.filter((a) => !['account', 'all'].includes(a.own?.day.used));
+  if (op === 'catalog' && proto < OPEN_SINCE && Array.isArray(out?.offerings)) out.offerings = out.offerings.filter((o) => o.min_grade !== 'open'); // R-O12
   for (const f of fieldsAbove(op, proto)) walk(out, f.path, (o, k) => { if (!Array.isArray(o)) delete o[k]; });
   return out;
 }
@@ -438,6 +461,7 @@ export function checkResult(op, d, { proto = PROTOCOL_MINOR } = {}) {
   for (const f of fieldsAbove(op, proto)) {
     walk(d, f.path, (o, k) => { if (!Array.isArray(o) && Object.hasOwn(o, k)) throw new ProtocolError('bad_request', `result(${op}): ${f.path.join('.')} is v0.${f.since}, the client is v0.${proto}`); });
   }
+  if (op === 'catalog' && proto < OPEN_SINCE && Array.isArray(d?.offerings) && d.offerings.some((o) => o?.min_grade === 'open')) throw new ProtocolError('bad_request', `result(catalog): grade open is v0.${OPEN_SINCE}, the client is v0.${proto}`);
   const shape = Object.hasOwn(RESULTS, String(resultOf(op))) ? RESULTS[resultOf(op)] : null;
   if (!shape) throw new ProtocolError('unknown_op', `result of unknown op ${String(op).slice(0, 64)}`);
   return check(shape, d, `result(${op})`);

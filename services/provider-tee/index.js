@@ -14,7 +14,8 @@
 //   releaseThreshold  distinct release keys that must sign it: the measured config's release_threshold (default 1;
 //                out of 1..releaseKeys.length → every list refused, fail closed)
 //   acceptedList the signed AcceptedList to start with (optional; later: providers.loadAcceptedList(doc))
-//   modules      override (tests); default: the real Tinfoil, NEAR AI and Phala modules
+//   openHost     the host name of the provider without a TEE (grade open), from the measured config; none: its routes stay down
+//   modules      override (tests); default: the real modules
 // Without release keys or an AcceptedList in force every check fails closed (G4: measurement ∉ list).
 import { createProviderApi } from './src/api.js';
 
@@ -22,12 +23,12 @@ export { ProviderError, CheckFailed } from './src/errors.js';
 export { createProviderApi, loadRoutes } from './src/api.js';
 export { PROVIDERS, GRADE, ROUTE_ID_SEP, routeIdOf, MEASUREMENT_KINDS, PROOF } from './src/constants.js';
 
-export async function defaultModules() {
+export async function defaultModules({ openHost = null } = {}) {
   const out = {};
-  const load = async (name, path) => {
+  const load = async (name, path, how) => {
     try {
       const m = await import(path);
-      out[name] = m.createModule();
+      out[name] = m.createModule(how);
     } catch {
       /* a provider module that cannot load leaves its routes down (fail closed) */
     }
@@ -35,10 +36,11 @@ export async function defaultModules() {
   await load('tinfoil', './src/providers/tinfoil.js');
   await load('near', './src/providers/near.js');
   await load('phala', './src/providers/phala.js');
+  if (openHost !== null) await load('outside', './src/providers/outside.js', { host: openHost });
   return out;
 }
 
 export async function createProviders(opts = {}) {
-  const modules = opts.modules ?? (await defaultModules());
+  const modules = opts.modules ?? (await defaultModules({ openHost: opts.openHost ?? null }));
   return createProviderApi({ ...opts, modules });
 }

@@ -38,7 +38,7 @@
 // R-P3 (AcceptedList at runtime; quarantine per machine; route quarantined only when no accepted machine is left),
 // R-P4 (key pool), R-K1 (proof values and route review), I2 (forward only to a key with a valid entry).
 import { TINFOIL_ROUTER_IDENTITY } from '../../../packages/idyl-protocol/src/lists.js';
-import { isRouterRoute, GRADE, TOOLS_MODES, TOOLS_DEFAULT, EFFORT_FORWARDED, EFFORTS, TOOL_COVERAGE, REFUSED_PARAMS, PROVIDERS, routeIdOf, CACHE_AGE_MS, CACHE_MAX_AGE_MS, DOWN_RETRY_MS, RENEW_CHECK_MS, RENEW_CHECK_MIN_MS, RENEW_CHECK_EVERY_MS, RENEW_BEFORE_MS, RENEW_AFTER_MS, RENEW_SLACK_MS, RENEW_LOOK_MS, CONFIRM_MS, UNREACHED, QUARANTINE_RETRY_MS, MISSING_REVIEW, PROOF, MEASUREMENT_KINDS } from './constants.js';
+import { isRouterRoute, isOpenRoute, GRADE, TOOLS_MODES, TOOLS_DEFAULT, EFFORT_FORWARDED, EFFORTS, TOOL_COVERAGE, REFUSED_PARAMS, PROVIDERS, routeIdOf, CACHE_AGE_MS, CACHE_MAX_AGE_MS, DOWN_RETRY_MS, RENEW_CHECK_MS, RENEW_CHECK_MIN_MS, RENEW_CHECK_EVERY_MS, RENEW_BEFORE_MS, RENEW_AFTER_MS, RENEW_SLACK_MS, RENEW_LOOK_MS, CONFIRM_MS, UNREACHED, QUARANTINE_RETRY_MS, MISSING_REVIEW, PROOF, MEASUREMENT_KINDS } from './constants.js';
 import { ProviderError, CheckFailed } from './errors.js';
 import { createAcceptedList } from './accepted-list.js';
 import { MEASURED_ROUTE_PARAMS } from './route-params.js';
@@ -55,6 +55,8 @@ import { createHash } from 'node:crypto';
 
 const NOTHING_BILLED = Object.freeze({ input_tokens: 0, output_tokens: 0 });
 const PROOFS = new Set(Object.values(PROOF));
+/** Providers that came after the released state format: kept apart in it (saveState). */
+const LATER = ['outside'];
 
 /** Validate the measured route config (R-G5: routes live in the compose / measured config, never in env). */
 /** True when every message content is a string or an array of { type: 'text' } parts. */
@@ -97,6 +99,9 @@ export function loadRoutes(list) {
       (r.reasoning_efforts === undefined || (r.reasoning_effort === undefined && Array.isArray(r.reasoning_efforts) && r.reasoning_efforts.length > 0 && EFFORTS.filter((x) => r.reasoning_efforts.includes(x)).join() === r.reasoning_efforts.join())) &&
       (r.context_window === undefined || (Number.isSafeInteger(r.context_window) && r.context_window >= 1 && r.context_window <= 16_777_216)) &&
       kindOk(r) &&
+      (!isOpenRoute(r) || r.project === undefined) &&
+      // the provider goes on writing, and bills it, after its connection was closed: the gateway reads such an answer to its end
+      (r.abort_bills_all === undefined || (r.abort_bills_all === true && isOpenRoute(r) && r.max_tps === undefined && r.abort_delay_ms === undefined)) &&
       (r.project === undefined || (typeof r.project === 'string' && /^[\x21-\x7e]{1,200}$/.test(r.project)));
     if (!ok) throw new Error(`provider-tee: bad route ${typeof r?.id === 'string' ? r.id.slice(0, 80) : '?'}`);
     if (out.has(r.id)) throw new Error(`provider-tee: duplicate route ${r.id}`);
@@ -116,7 +121,8 @@ export function loadRoutes(list) {
  *   routes:  measured route config (loadRoutes)
  *   pools:   { provider: [key, ...] } from the gateway's validateEnv (CVM secrets); 'nearai' is read as 'near'
  *   modules: { provider: module } — module = { check(route, ctx) → { machines: [{ facts, data, handle }] },
- *            chat(handle, request, signal, ctx) → async iterable, usageRecord?(...) }
+ *            chat(handle, request, signal, ctx) → async iterable, usageRecord?(...) }; of a provider without a TEE (grade open):
+ *            check → { handle }, no machines, as nothing is proven
  *   releaseKeys: release public key(s) that sign the AcceptedList (R-G7), from the measured config
  *   releaseThreshold: how many distinct release keys must have signed it (the measured config's release_threshold;
  *            default 1). Not an integer in 1..releaseKeys.length → every list is refused (fail closed).
@@ -181,8 +187,14 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
   // v 2 adds `reviews` and `slow`: an older build refuses it (never silently drops a review on a rollback); v 1 loads.
   const persisted = { v: 2, accepted_list_highest: 0, accepted_list_highest_sha256: null, bans: {}, pools: {}, reviews: [], slow: {}, no_balance: [] };
   if (stateStore) {
-    const got = stateStore.load();
+    let got = stateStore.load();
     if (got != null) {
+      if (got.later !== undefined) {
+        const { pools: p = {}, bans: b = {} } = got.later ?? {};
+        const ok = [p, b].every((m) => m && typeof m === 'object' && Object.keys(m).every((k) => LATER.includes(k))) && typeof got.later === 'object' && got.later !== null;
+        if (!ok) throw new Error('provider-tee: provider state malformed');
+        got = { ...got, pools: { ...got.pools, ...p }, bans: { ...got.bans, ...b } };
+      }
       const okBans = got && typeof got.bans === 'object' && !Array.isArray(got.bans) && Object.entries(got.bans).every(([p, ids]) => PROVIDERS.includes(p) && Array.isArray(ids) && ids.every((x) => typeof x === 'string' && /^[0-9a-f]{16}$/.test(x)));
       const okHash = got?.accepted_list_highest_sha256 == null || /^[0-9a-f]{64}$/.test(got.accepted_list_highest_sha256);
       const okPools =
@@ -211,6 +223,11 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
   }
   const saveState = (next) => {
     if (!stateStore) return;
+    // `later`: an older build stops on a provider it does not know under `pools` or `bans`, and ignores this
+    const apart = (m, keep) => Object.fromEntries(Object.entries(m).filter(([p]) => LATER.includes(p) === keep));
+    const later = { pools: apart(next.pools, true), bans: apart(next.bans, true) };
+    next = { ...next, pools: apart(next.pools, false), bans: apart(next.bans, false) };
+    if (Object.keys(later.pools).length + Object.keys(later.bans).length > 0) next.later = later;
     if (next.no_balance.length === 0) {
       const { no_balance: _n, ...rest } = next;
       next = rest;
@@ -419,7 +436,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     const t = now();
     const out = [];
     for (const [k, e] of m) {
-      const why = v == null ? 'no_list' : e.accepted_list_version !== v ? 'list_version' : t - e.checked_at > ageLimit(route.provider) ? 'age' : e.checked_at > t + 60_000 ? 'checked_in_future' : e.valid_until != null && t >= e.valid_until ? 'valid_until' : null;
+      const listed = isOpenRoute(route) ? null : v == null ? 'no_list' : e.accepted_list_version !== v ? 'list_version' : null; // R-O1: no list says anything about an open route
+      const why = listed ? listed : t - e.checked_at > ageLimit(route.provider) ? 'age' : e.checked_at > t + 60_000 ? 'checked_in_future' : e.valid_until != null && t >= e.valid_until ? 'valid_until' : null;
       if (why) {
         m.delete(k);
         lastDrop.set(route.id, { why: `entry_invalid:${why}`, at: t });
@@ -476,6 +494,35 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     ...(e.tcb_grace_until != null ? { tcb_grace: true, tcb_grace_until: e.tcb_grace_until } : {}), // R-G6 (the gateway alerts)
   });
 
+  function checkThrew(route, e) {
+    const term = e instanceof CheckFailed ? e.term : 'fetch';
+    const reason = e instanceof CheckFailed ? e.reason : e?.code || 'error';
+    checkFailed(route.id, term, reason);
+    dropRoute(route.id, 'check_failed'); // a failure is never answered from an older result (R-P2)
+    noteCheck(route.id, false, term);
+    markDown(state.get(route.id), 'down', now() + DOWN_RETRY_MS, route.id, 'check_failed');
+    return [];
+  }
+
+  /**
+   * R-O1: the check of a route of grade open. There is no machine to verify: it says that the provider's host answers under its
+   * certificate, and its entry names no key, no measurement and no evidence. Only fullCheck calls it, for such a route.
+   */
+  async function openCheck(route) {
+    const gen = dropGen.get(route.id) ?? 0;
+    let handle;
+    try {
+      ({ handle } = await modules[route.provider].check(route, { now }));
+    } catch (e) {
+      return checkThrew(route, e);
+    }
+    if ((dropGen.get(route.id) ?? 0) !== gen) return [];
+    cache.set(route.id, new Map([[null, { provider: route.provider, route: route.id, enclave_key: null, machine: null, measurement: null, checked_at: now(), accepted_list_version: null, tcb_policy_version: null, handle, valid_until: null, tcb_grace_until: null, evidence: null }]]));
+    noteCheck(route.id, true);
+    lastDrop.delete(route.id);
+    return validEntries(route);
+  }
+
   /**
    * soft (a forced re-check while valid entries are cached): when every machine failed ONLY because an attestation
    * service is unavailable AND showed measurements all in the list, the cached entries of exactly those enclave keys are
@@ -484,6 +531,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
    */
   async function fullCheck(route, { soft = false } = {}) {
     recheckDue.delete(route.id); // any full check satisfies a due re-check
+    if (isOpenRoute(route)) return openCheck(route);
     const gen = dropGen.get(route.id) ?? 0;
     const mod = modules[route.provider];
     const policyVersion = list.tcbPolicy()?.version ?? null;
@@ -497,13 +545,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     try {
       result = await mod.check(route, { now, tcbPolicy: list.tcbPolicy() });
     } catch (e) {
-      const term = e instanceof CheckFailed ? e.term : 'fetch';
-      const reason = e instanceof CheckFailed ? e.reason : e?.code || 'error';
-      checkFailed(route.id, term, reason);
-      dropRoute(route.id, 'check_failed'); // a failure is never answered from an older result (R-P2)
-      noteCheck(route.id, false, term);
-      markDown(state.get(route.id), 'down', now() + DOWN_RETRY_MS, route.id, 'check_failed');
-      return [];
+      return checkThrew(route, e);
     }
     const last = sessions.get(route.id);
     const noSession = result?.machines?.length === 1 && result.machines[0]?.error instanceof CheckFailed && result.machines[0].error.reason === 'no_live_session';
@@ -857,7 +899,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           keyLimits.observe(route.provider, key.id, res, { route: route.id, sentAt: sent.at });
         };
         try {
-          for await (const ev of sendOn(entry, { route, key: key.key, now, onResponse, onSend: opts.onSend, cacheSalt: cacheSalt(route.provider, opts.probe === true ? PROBE_SOURCE : `a:${opts.account_id}`) })) {
+          for await (const ev of sendOn(entry, { route, key: key.key, now, onResponse, onSend: opts.onSend, ...(isOpenRoute(route) ? {} : { cacheSalt: cacheSalt(route.provider, opts.probe === true ? PROBE_SOURCE : `a:${opts.account_id}`) }) })) {
             if (ev?.type === 'enclave' || ev?.type === 'waiting') {
               yield ev;
               continue;
@@ -926,7 +968,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           keyAnswered(route.provider, key.id, sent);
           fails5xx.delete(route.id);
         }
-        let proof = PROOFS.has(final.proof) ? final.proof : PROOF.MISSING;
+        let proof = isOpenRoute(route) ? PROOF.NONE : PROOFS.has(final.proof) && final.proof !== PROOF.NONE ? final.proof : PROOF.MISSING; // R-O7
         if (signal?.aborted) proof = PROOF.NONE_PARTIAL;
         // R-P2: a valid proof must name its signer, and the signer must be one of the route's entries.
         if (proof === PROOF.VALID && (typeof final.signer !== 'string' || !known.has(final.signer))) {
@@ -939,7 +981,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           usage: final.usage ?? undefined,
           provider_request_id: typeof final.provider_request_id === 'string' ? final.provider_request_id : null,
           key_id: key.id,
-          ...(usesNativeTools(request) ? { tool_coverage: TOOL_COVERAGE[route.provider] } : {}),
+          ...(usesNativeTools(request) && TOOL_COVERAGE[route.provider] ? { tool_coverage: TOOL_COVERAGE[route.provider] } : {}),
           ...(typeof final.finish_reason === 'string' ? { finish_reason: final.finish_reason } : {}), // as the provider gave it; the gateway passes only known words
           proof,
           hashes: final.hashes ?? {},
@@ -1133,6 +1175,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         reasoning_effort: r.reasoning_effort, // the upstream model honours the request's reasoning_effort (constants.js)
         reasoning_efforts: r.reasoning_efforts, // the levels it takes; [] when none
         ...(REFUSED_PARAMS[r.provider] ? { refused_params: REFUSED_PARAMS[r.provider] } : {}), // request fields it refuses
+        ...(r.abort_bills_all ? { abort_bills_all: true } : {}),
         ...(r.context_window !== undefined ? { context_window: r.context_window } : {}), // tokens, from the route config (provider's figure)
         ...(r.availability !== undefined ? { availability: r.availability } : {}),
         ...(r.cost !== undefined ? { cost: r.cost } : {}),
@@ -1149,7 +1192,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       const ids = typeof accountId === 'string' ? [pool.keyIdFor(accountId)] : pool.describe().key_ids.filter((k) => k.in_use && !k.banned && !k.gone).map((k) => k.id);
       return ids.length > 0 && ids.every((id) => id && balances.keyState(r.provider, id));
     },
-    async countInput(_route, request) {
+    async countInput(routeArg, request) {
       return countInputUpperBound(request);
     },
     countInputAtLeast,

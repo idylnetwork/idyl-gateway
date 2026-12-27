@@ -5,6 +5,7 @@
 //   provider_attestation_hash = sha256 of the provider evidence bytes (sent as provider_evidence in the frame);
 //   checked_at = when the gateway checked the provider enclave (cached ≤ 1 h, G4);
 //   proof_grade = the privacy grade of the route that served it (v0.13, R-C2): e2e or relay (ops.js PROOF_GRADES);
+//   v0.23, proof_grade open (R-O7): a body of its own without the fields about a provider's enclave, which it has none of;
 //   tcb_policy_version = version of the TCB policy the gateway applied (R-G6: one policy for G0 and G4).
 import crypto from 'node:crypto';
 import { canonicalBytes } from './canonical.js';
@@ -12,8 +13,8 @@ import { DOMAIN, LIMITS, PROTOCOL_MINOR, PROTO_ASSUMED_WHEN_ABSENT } from './con
 import { ProtocolError } from './errors.js';
 import { hybridSign, hybridVerify } from './hybrid-sig.js';
 import { T, check } from './schema.js';
-import { PROOF } from './frames.js';
-import { PROOF_GRADES } from './ops.js';
+import { PROOF, OPEN_PROOF } from './frames.js';
+import { PROOF_GRADES, OPEN_SINCE } from './ops.js';
 import { hex, sha256, u32be } from './bytes.js';
 
 /**
@@ -24,15 +25,23 @@ import { hex, sha256, u32be } from './bytes.js';
  */
 export const TOOL_COVERAGE = Object.freeze(['e2e', 'channel', 'relay_e2ee_args_channel_defs']);
 
-export const EvidenceBody = T.obj({
+const ProvenBody = T.obj({
   type: T.lit('idyl.evidence'), v: T.lit(1),
   request_id: T.hex(16), request_hash: T.hex(32), answer_hash: T.hex(32),
   route: T.nonEmpty(128), enclave_key: T.nonEmpty(4096), provider_attestation_hash: T.hex(32),
   checked_at: T.int(0), accepted_list_version: T.int(1),
-  proof: T.oneOf(...PROOF), boot_id: T.hex(16), tcb_policy_version: T.int(1),
+  proof: T.oneOf(...PROOF.filter((x) => x !== 'none')), boot_id: T.hex(16), tcb_policy_version: T.int(1),
   tool_coverage: T.opt(T.oneOf(...TOOL_COVERAGE)), // v0.4: present only for an answer that used tools
   proof_grade: T.opt(T.oneOf(...PROOF_GRADES)), // v0.13: absent = not stated (an older gateway), never read as e2e
 });
+/** v0.23 (R-O7): the record of an answer whose provider proves nothing: which request, which answer, and that. */
+const OpenBody = T.obj({
+  type: T.lit('idyl.evidence'), v: T.lit(1),
+  request_id: T.hex(16), request_hash: T.hex(32), answer_hash: T.hex(32),
+  route: T.nonEmpty(128), proof: T.oneOf(...OPEN_PROOF), boot_id: T.hex(16), proof_grade: T.lit('open'),
+});
+const isOpen = (body) => body?.proof_grade === 'open';
+export const EvidenceBody = (v, p) => (isOpen(v) ? OpenBody : ProvenBody)(v, p);
 
 /**
  * Compatibility rule: evidence body fields added after v0.3, with their version. The bundle is signed,
@@ -45,7 +54,7 @@ export function evidenceBodyFor(body, proto) {
   for (const f of EVIDENCE_FIELDS_SINCE) if (f.since > proto) delete out[f.key];
   return out;
 }
-const laterField = (body, proto) => EVIDENCE_FIELDS_SINCE.some((f) => f.since > proto && Object.hasOwn(body ?? {}, f.key));
+const laterField = (body, proto) => (isOpen(body) && proto < OPEN_SINCE) || EVIDENCE_FIELDS_SINCE.some((f) => f.since > proto && Object.hasOwn(body ?? {}, f.key));
 /** Whether a signed evidence body can be served to a client of version `proto` (recorded results: never re-signed). */
 export const evidenceFitsProto = (body, proto) => !laterField(body, proto);
 
@@ -55,6 +64,7 @@ export const evidenceFitsProto = (body, proto) => !laterField(body, proto);
  */
 export function signEvidence(body0, evidenceKey, { deterministic = false, proto } = {}) {
   if (proto === undefined && laterField(body0, PROTO_ASSUMED_WHEN_ABSENT)) throw new ProtocolError('bad_request', 'evidence: a body with a v0.4+ field needs { proto } (the client\'s version)');
+  if (isOpen(body0) && proto < OPEN_SINCE) throw new ProtocolError('bad_request', 'evidence: no record of grade open for a client before v0.23 (R-O12)');
   const body = proto === undefined ? body0 : evidenceBodyFor(body0, proto);
   check(EvidenceBody, body, 'evidence');
   return { body, sig: hybridSign(evidenceKey.secret, evidenceKey.publicKey, DOMAIN.EVIDENCE, canonicalBytes(body), { deterministic }) };

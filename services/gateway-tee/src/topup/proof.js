@@ -33,6 +33,13 @@ export function addressProven({ address, family, proof, manifestKeys, environmen
   return null;
 }
 
+/** Of a proven address: how many of its family come after it in the owner's signed list, and how many that list has. Given out in this order. */
+export function leftInList({ leaf, header }) {
+  const parts = JSON.parse(header).batches.filter((b) => b.family === leaf.family);
+  const sum = (of) => parts.reduce((n, b) => n + of(b), 0);
+  return { left: sum((b) => Math.max(0, b.first_index + b.count - Math.max(b.first_index, leaf.index + 1))), all: sum((b) => b.count) };
+}
+
 function provenBy(manifestKey, { address, family, proof, environment }) {
   try {
     const { leaf, leaf_position, siblings, header, signature, signer_key_id } = proof;

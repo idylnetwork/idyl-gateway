@@ -3,15 +3,15 @@
 // a string can never become HTML). Answers render with Desktop's Markdown renderer (markdown.js, a byte-identical
 // copy). The sign-in stays in this browser until the gateway ends it, or in this tab only (session.js); never a cookie.
 import { createWebGateway } from './gateway.js';
-import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan, nothingCame } from './chat.js';
+import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan, nothingCame, kindAgreed } from './chat.js';
 import { mergeMessages, openHistory, memoryHistory, titleOf } from './history.js';
 import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
-import { h, mark, $, fmtMicro, fmtBalance, scoreBadge, installTips, installInputMark, focusAfterMouse } from './dom.js';
+import { h, mark, $, fmtMicro, fmtBalance, scoreBadge, lockIcon, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
 import { createStage, stageOf } from './picture-motion.js';
-import { groupModels, modelName, scoreOf } from './model-info.js';
+import { groupModels, isOpen, modelName, scoreOf, SECTIONS as PARTS, OPEN_WARNING, OPEN_WARNING_VERSION, OPEN_TAG, OPEN_LINE } from './model-info.js';
 import { createAccountApi } from './account-api.js';
 import { createAccountView, SECTIONS, isSection, sectionOf } from './account-view.js';
 import { goToGoogle, googleOffered, takeAnswer } from './google.js';
@@ -38,13 +38,25 @@ const state = {
   googleId: null, // Google's name for IDYL, from login.methods
   terms: undefined, // the version of the Terms in force, null = none, undefined = the gateway has not said yet
   catalogRead: false, // the gateway has said (or failed to say) which models there are
-  sendLater: false, // Enter was pressed before the gateway was checked
+  sendLater: null, // { conv, open }: Enter was pressed before the gateway was checked, in this conversation (its id), with a model of this kind
   signing: false, // a sign-in of this tab is under way
   stay: false, // signed out in this tab: another tab's sign-in is offered, never taken unasked
   balanceAt: null, balanceOld: false, balanceAsked: 0, // when the balance was read last; the last try failed; when that was
   unsaid: null, // why it did not say: the code of the last read of login.methods that failed
-  history: null, pictures: null /* where they are kept */, seen: new Map() /* picture id → { bytes, type, src } of the open conversation */, kept: new Set(), wrote: new Set() /* ids of the messages written in this tab */, dropped: new Set() /* and taken back */, elsewhere: new Set() /* answers another tab is writing */, convs: [], conv: null, pref: { offering: null, effort: null, cap: DEFAULT_CAP }, abort: null,
+  history: null, pictures: null /* where they are kept */, seen: new Map() /* picture id → { bytes, type, src } of the open conversation */, kept: new Set(), wrote: new Set() /* ids of the messages written in this tab */, dropped: new Set() /* and taken back */, elsewhere: new Set() /* answers another tab is writing */, convs: [], conv: null, pref: noPick(), abort: null,
 };
+/** What is picked: a model (open: it is not private, R-O1), its settings; pickedIn: the id of the conversation a person picked it in; own: the pick of a new chat while the open conversation has a model of the other kind. */
+function noPick() { return { offering: null, open: false, pickedIn: null, own: null, effort: null, cap: DEFAULT_CAP }; }
+
+let acts = 0;
+/**
+ * A person did something: picked a model, sent a message, opened a conversation or a section, signed out. Whatever still waited for an answer
+ * before it is over: no model is set and no message is sent by something older than what was done last (R-O3). → the count, to compare after a wait
+ */
+function act() {
+  $('#open-warning')?.close();
+  return ++acts;
+}
 
 const credential = () => (state.session && state.session.expires_at > Date.now() ? { kind: 'session', value: state.session.session } : null);
 
@@ -91,11 +103,12 @@ export async function start({ config, root = document.body }) {
       setTopup: (on) => { state.topup = on; }, // drawn with the account, which comes right after
       setOfferings: (list) => { takeOfferings(list); renderComposer(); },
       offerings: () => state.offerings,
-      useModel: (id) => { state.pref.offering = id; state.pref.chosen = true; globalThis.location.hash = 'chat'; openConv(null); },
+      useModel,
+      openTaken: () => { if (state.account) state.account = { ...state.account, open_consent: { ...state.account.open_consent, since: null } }; },
     },
     gatewayState: () => state.gw,
   });
-  globalThis.addEventListener('hashchange', () => { clearStrangeHash(); if (!$('#app')?.hidden) showSection(); });
+  globalThis.addEventListener('hashchange', () => { act(); clearStrangeHash(); if (!$('#app')?.hidden) showSection(); });
   state.chat = createChat({ gateway: state.gateway, credential, balance: () => state.account?.balance_usd_micro ?? null,
     freshBalance: () => Promise.race([refreshAccount({ sending: true }).then((a) => a?.balance_micro ?? null), new Promise((r) => { setTimeout(r, FRESH_WAIT, null); })]),
   });
@@ -202,13 +215,15 @@ function setWantPictures(on) {
 /**
  * Every model; one that cannot be used now is shown grey. The page's own pick is always one that can be used. A model a person
  * chose, or an open conversation's, stays picked while it is grey, with the reason beside the message box: nobody's model
- * changes unasked.
+ * changes unasked. One that is gone gives way to another of its own kind, never to one of the other (R-O3): then nothing is picked.
  */
 function takeOfferings(list) {
   state.offerings = list;
   const keep = state.pref.chosen || state.conv;
-  if (!(keep && isPictureModel(state.pref.offering)) && !list.some((o) => o.id === state.pref.offering && (keep || o.available))) state.pref.offering = list.find((o) => o.available)?.id ?? null;
+  if (keep && isPictureModel(state.pref.offering)) return;
+  if (!list.some((o) => o.id === state.pref.offering && isOpen(o) === state.pref.open && (keep || o.available))) state.pref.offering = firstOf(state.pref.open);
 }
+const firstOf = (open) => state.offerings.find((o) => o.available && isOpen(o) === open)?.id ?? null;
 /** The picture model is in the list while the operator has pictures switched on; grey while they are not available. */
 const isPictureModel = (id) => id === state.api.images()?.offering;
 const picked = () => state.offerings.find((o) => o.id === state.pref.offering) ?? (state.catalogRead && isPictureModel(state.pref.offering) ? pictureModel(state.api.images()) : undefined);
@@ -285,7 +300,7 @@ async function verifyGateway() {
     setGw({ state: 'verified', record });
     verified.resolve();
   } catch (e) {
-    state.sendLater = false;
+    state.sendLater = null;
     setGw({ state: 'failed', code: e?.code || 'unknown' });
     return;
   }
@@ -302,8 +317,8 @@ async function verifyGateway() {
   else renderSignIn(google && T.GOOGLE_TEXT[google.why], Boolean(google));
 }
 
-/** The balance in the top line, read anew; null: no answer, or signed out (a refused sign-in is over). */
-async function refreshAccount({ sending = false } = {}) {
+/** The balance in the top line, read anew; null: no answer (told: and that is said), or signed out (a refused sign-in is over). */
+async function refreshAccount({ sending = false, told = false } = {}) {
   const { session, account: before } = state;
   const r = await state.api.getAccount();
   if (r.data?.balance_micro === 0 && state.session === session) { // what "Top up" can promise now
@@ -312,8 +327,9 @@ async function refreshAccount({ sending = false } = {}) {
   }
   if (state.session !== session) return null;
   if (r.state === 'refused' && r.code === 'auth_failed') { leaveAccount(T.refusalText('auth_failed')); return null; }
+  if (!r.data && told) notice(r.message);
   if (r.data && state.account === before && (sending || !state.abort)) { // an answer being written says the newer balance itself
-    const now = { account_id: r.data.account_id, balance_usd_micro: r.data.balance_micro, owed_micro: r.data.owed_micro, login_methods: r.data.sign_in_methods };
+    const now = { account_id: r.data.account_id, balance_usd_micro: r.data.balance_micro, owed_micro: r.data.owed_micro, login_methods: r.data.sign_in_methods, open_consent: r.data.open_consent };
     const by = before ? signed(now) - signed(before) : 0;
     state.account = now;
     renderTop();
@@ -353,9 +369,10 @@ async function afterSignIn(created = false) {
   renderTop();
   await catalog;
   if (!state.sendLater || state.session !== session) return;
-  state.sendLater = false;
+  const same = state.sendLater.conv === state.conv?.id && state.sendLater.open === state.pref.open;
+  state.sendLater = null;
   notice(null);
-  send();
+  if (same) send(); // else the text stays in the box: it was written for another conversation, or another kind of model
 }
 
 /** The console with what this browser has: the account's own conversations. Everything else comes from the verified gateway. */
@@ -528,8 +545,9 @@ function shell(config) {
         h('section', { id: 'view-chat', class: 'wc-chat', hidden: true, 'aria-label': 'Chat' },
           h('div', { id: 'thread', class: 'wc-thread', 'aria-live': 'polite' }),
           form,
+          h('p', { id: 'open-line', class: 'wc-open-line', hidden: true, dataset: { tip: PARTS.open.tip } }, lockIcon('open'), h('span', {}, OPEN_LINE, h('span', { id: 'open-price', class: 'tnum' })), h('span', { class: 'sr', text: ` ${PARTS.open.tip}` })),
           h('p', { class: 'wc-label' }, T.WEB_LABEL, ' ', h('a', { href: T.DESKTOP_URL, target: '_blank', rel: 'noopener noreferrer', text: 'Get IDYL Desktop' }))))),
-    verifyDialog());
+    verifyDialog(), warningDialog());
 }
 
 function gwChip() {
@@ -618,8 +636,9 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   state.offerings = []; // the prices are this account's
   state.catalogText = null;
   state.catalogRead = false;
-  state.sendLater = false;
-  state.pref = { offering: null, effort: null, cap: DEFAULT_CAP };
+  state.sendLater = null;
+  state.pref = noPick();
+  act();
   for (const part of ['#top', '#convs', '#thread']) $(part).replaceChildren(); // nothing of the account stays in the page
   $('#prompt').value = '';
   $('#app').hidden = true;
@@ -872,22 +891,38 @@ async function deleteConv(conv) {
 async function openConv(id) {
   if (state.abort) return notice(T.STILL_ANSWERING);
   const { session } = state;
+  const at = act();
   // Before the conversation is read: an answer that ends in between is then in it. A new chat waits for nothing: what is sent at once goes into it.
   const held = id ? await answersHeld() : null;
   const conv = id ? await state.history.get(id) : null;
-  if (state.session !== session) return; // signed out meanwhile
+  if (state.session !== session || state.abort || at !== acts) return; // signed out, something was sent, or another one opened meanwhile
+  act();
   if (state.conv?.id !== id) state.seen.clear();
   state.conv = conv;
   if (conv) state.kept.add(conv.id);
   if (conv) othersAnswers(conv, conv.messages, held);
   if (state.conv) {
-    state.pref.offering = !state.catalogRead || isPictureModel(state.conv.offering) || state.offerings.some((o) => o.id === state.conv.offering) ? state.conv.offering : state.pref.offering;
+    takeConvModel(state.conv);
     state.pref.effort = state.conv.effort ?? null; // null = Auto: never the last conversation's effort
+  } else if (state.pref.own) {
+    Object.assign(state.pref, state.pref.own, { own: null });
+    if (state.catalogRead) takeOfferings(state.offerings); // it may be gone by now
   }
   following = true;
   renderSide();
   renderThread();
   renderComposer();
+}
+/** The conversation's model; gone from the list: the one picked now, or the first one, of the same kind (R-O3). A new chat goes back to the kind the person had (pref.own). */
+function takeConvModel(conv) {
+  const { pref } = state;
+  const open = conv.open === true;
+  const own = pref.own ?? { offering: pref.offering, open: pref.open };
+  if (!state.catalogRead || isPictureModel(conv.offering) || state.offerings.some((o) => o.id === conv.offering && isOpen(o) === open)) pref.offering = conv.offering;
+  else if (pref.open !== open) pref.offering = firstOf(open);
+  pref.open = open;
+  pref.pickedIn = null;
+  pref.own = own.offering && own.open !== open ? own : null;
 }
 
 function newConv(text) {
@@ -989,9 +1024,10 @@ function renderThread() {
   const t = $('#thread');
   const conv = state.conv;
   if (!conv || !conv.messages.length) {
-    t.replaceChildren(h('div', { class: 'wc-empty' },
-      h('h2', { class: 'wc-empty-title' }, 'Private chat, ', h('em', { text: 'sealed' }), ' to a verified gateway.'),
-      h('p', { class: 'muted', text: T.EMPTY_TEXT }),
+    const { open } = state.pref;
+    t.replaceChildren(h('div', { class: 'wc-empty', dataset: { open } },
+      open ? h('h2', { class: 'wc-empty-title', text: T.OPEN_EMPTY.title }) : h('h2', { class: 'wc-empty-title' }, 'Private chat, ', h('em', { text: 'sealed' }), ' to a verified gateway.'),
+      h('p', { class: 'muted', text: open ? T.OPEN_EMPTY.text : T.EMPTY_TEXT }),
       direct() ? h('p', { class: 'muted', id: 'picture-empty', text: T.PICTURE_EMPTY }) : h('div', { class: 'wc-examples' }, T.EXAMPLE_PROMPTS.map((p) => h('button', { type: 'button', class: 'wc-example', onclick: () => { const ta = $('#prompt'); ta.value = p; ta.focus(); }, text: p })))));
     return;
   }
@@ -1039,10 +1075,11 @@ function messageEl(m, open = false) {
   const foot = [];
   if (m.pending && state.elsewhere.has(m.id)) foot.push(h('span', { class: 'muted', text: T.OTHER_TAB }));
   else if (m.pending && !making(m)) foot.push(pendingEl(m)); // a picture's own row says it
-  if (m.label && !m.pending) foot.push(h('span', { class: `wc-badge is-${m.label}`, title: [T.LABEL_TITLE[m.label], T.PROOF_TEXT[m.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[m.label] }));
+  if (m.label === 'open' && !m.pending) foot.push(h('span', { class: 'wc-badge is-open', dataset: { tip: T.LABEL_TITLE.open }, text: T.LABEL_TEXT.open }));
+  else if (m.label && !m.pending) foot.push(h('span', { class: `wc-badge is-${m.label}`, title: [T.LABEL_TITLE[m.label], T.PROOF_TEXT[m.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[m.label] }));
   if (Number.isSafeInteger(m.charge) && !m.pending && !m.direct) foot.push(h('span', { class: 'wc-charge tnum', text: `Charged ${fmtMicro(m.charge)}` }));
   if (m.evidence && !m.pending) foot.push(evidenceEl(m)); // of an answer that takes several requests: when all are there
-  const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing ? `${T.refusalText(m.error)} Nothing was sent.` : T.answerErrorText(m), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: 'Stopped.' }) : null;
+  const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing ? `${T.refusalText(m.error)} Nothing was sent.` : T.answerErrorText(m), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: T.stoppedText(m) }) : null;
   const silent = !m.pending && !m.error && m.thinking && !m.content.trim() && !m.pictures?.length ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
   return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, body, silent, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
 }
@@ -1095,8 +1132,7 @@ function picturePlace(w, high, ...inside) {
 function drawAgain(p) {
   if (state.abort) return notice(T.STILL_ANSWERING);
   if (!state.api.images()) return notice(T.PICTURES_AWAY);
-  state.pref.offering = pictureModel(state.api.images()).id;
-  state.pref.chosen = true;
+  setPick(pictureModel(state.api.images()).id);
   renderComposer();
   if (direct() && !picked().available) return; // the line beside the box says why
   send({ text: p.prompt, size: p.size });
@@ -1128,7 +1164,7 @@ function evidenceEl(m) {
     h('summary', { text: 'Evidence' }),
     h('p', { class: 'wc-fine', text: 'Signed by the verified gateway’s evidence key for this request and this exact answer; this page checked the signature and both hashes before showing the label.' }),
     h('dl', {}, rows.map(([k, v]) => [h('dt', { text: k }), h('dd', { class: k === T.GRADE_LABEL ? '' : 'mono', text: String(v) })])),
-    h('p', { class: 'wc-fine', text: m.evidence.providerEvidence ? 'The provider’s attestation is kept with this answer in this browser; this browser does not re-check its hardware chain (Desktop does).' : 'The provider’s attestation is identified by its hash above; this browser does not re-check its hardware chain (Desktop does).' }),
+    b.proof_grade === 'open' ? null : h('p', { class: 'wc-fine', text: m.evidence.providerEvidence ? 'The provider’s attestation is kept with this answer in this browser; this browser does not re-check its hardware chain (Desktop does).' : 'The provider’s attestation is identified by its hash above; this browser does not re-check its hardware chain (Desktop does).' }),
     m.earlierEvidence?.length ? h('p', { class: 'wc-fine', text: `This answer took ${m.earlierEvidence.length + 1} requests to the model. This is the last one; the file has all of them.` }) : null,
     h('button', { type: 'button', class: 'wc-link', onclick: () => download(`idyl-evidence-${b.request_id || 'answer'}.json`, m.earlierEvidence?.length ? [...m.earlierEvidence, m.evidence] : m.evidence), text: 'Save evidence as a file' }));
 }
@@ -1155,7 +1191,8 @@ function composer() {
   return h('form', { id: 'composer', class: 'wc-composer', onsubmit: (ev) => { ev.preventDefault(); send(); } },
     h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
     h('div', { class: 'wc-controls' },
-      h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onchange: (ev) => { state.pref.offering = ev.target.value; state.pref.chosen = true; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } })),
+      h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onpointerdown: act, onkeydown: (ev) => { if (ev.key !== 'Tab') act(); }, onchange: async (ev) => { if (!await choose(ev.target.value)) return; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } }),
+        h('span', { id: 'open-tag', class: 'wc-open-tag', hidden: true, dataset: { tip: PARTS.open.tip }, onclick: (ev) => ev.preventDefault(), text: OPEN_TAG })),
       h('label', { class: 'wc-sel mo-yield', id: 'effort-wrap' }, h('span', { class: 'sr', id: 'effort-name', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { if (direct()) state.pref.size = ev.target.value; else state.pref.effort = ev.target.value || null; focusAfterMouse($('#prompt')); } })),
       h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Spending cap for this conversation' }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value).then(() => focusAfterMouse($('#prompt'))) })),
       h('span', { id: 'spent', class: 'wc-spent tnum mo-yield' }),
@@ -1204,8 +1241,11 @@ function renderComposer() {
   // Themed lists draw the brain and the note; a plain system list shows only text, so there the score is a word.
   const themed = globalThis.CSS?.supports('appearance', 'base-select');
   const images = state.api.images();
-  model.replaceChildren(...(state.offerings.length ? groupModels(state.offerings).map((g) => h('optgroup', { label: g.title, title: g.note },
-    themed ? h('legend', {}, g.title, h('small', { text: g.note })) : null,
+  const groups = groupModels(state.offerings);
+  const inParts = groups.some((g) => g.section === 'open'); // two kinds: each under its own heading (R-O2)
+  const names = (g) => (!inParts ? { label: g.title } : { label: `${PARTS[g.section].title} · ${g.title}`, 'aria-label': `${PARTS[g.section].title}: ${g.title}` });
+  const listOf = (section) => groups.filter((g) => g.section === section).map((g) => h('optgroup', { ...names(g), title: g.note || null },
+    themed ? h('legend', {}, g.title, g.note ? h('small', { text: g.note }) : null) : null,
     g.items.map((o) => {
       const score = scoreOf(o);
       const facts = `${fmtMicro(o.price_in)} in · ${fmtMicro(o.price_out)} out`; // per 1M tokens
@@ -1216,10 +1256,20 @@ function renderComposer() {
         return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { dataset: { facts: T.unavailableShort(o) } })), scoreBadge(o));
       }
       if (!themed) return h('option', props, modelName(o) + (score === null ? '' : ` (intelligence ${score})`) + `, ${facts}`);
+      if (inParts) return h('option', props, h('span', { class: 'wc-opt', dataset: { tip: PARTS[g.section].tip } }, h('span', { text: modelName(o) }), h('small', { dataset: { facts, tip: 'Prices per 1M tokens.' } })), scoreBadge(o));
       return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { title: 'Prices per 1M tokens.', dataset: { facts } })), scoreBadge(o));
-    }))).concat(images ? pictureOption(images, themed) : []) : [h('option', { value: '', text: state.catalogRead ? 'No models available' : 'Getting the models…' })]));
+    })));
+  const heading = (section) => (inParts && themed ? [partHead(section)] : []);
+  const pictures = images ? [pictureOption(images, themed, names({ section: 'private', title: T.PICTURE_GROUP.title }))] : []; // made in a Trusted Execution Environment
+  const privates = [...listOf('private'), ...pictures];
+  model.replaceChildren(...(state.offerings.length ? [...(privates.length ? heading('private') : []), ...privates, ...(inParts ? [...heading('open'), ...listOf('open')] : [])] : [h('option', { value: '', text: state.catalogRead ? 'No models available' : 'Getting the models…' })]));
   const off = picked();
-  if (!off && state.offerings.length) model.prepend(h('option', { value: '', selected: true, disabled: true, text: 'No model available' }));
+  if (!off && state.offerings.length) model.prepend(h('option', { value: '', selected: true, disabled: true, text: state.offerings.some((o) => o.available) ? 'Pick a model' : 'No model available' }));
+  const open = isOpen(off);
+  $('#open-tag').hidden = $('#open-line').hidden = !open;
+  if (open) $('#open-price').textContent = ` · ${fmtMicro(off.price_in)} in · ${fmtMicro(off.price_out)} out per 1M tokens`;
+  const empty = $('.wc-empty'); // what it says is true of one kind only
+  if (empty && empty.dataset.open !== String(state.pref.open)) renderThread();
   const why = $('#unavailable');
   const out = Boolean(off && !off.available);
   why.hidden = !out;
@@ -1253,12 +1303,102 @@ function renderComposer() {
 }
 
 /** The picture model in the model list, in a group of its own; grey while they are not available. */
-function pictureOption(images, themed) {
+function pictureOption(images, themed, names) {
   const o = pictureModel(images);
   const props = { value: o.id, selected: o.id === state.pref.offering, disabled: !o.available, ...(o.available ? {} : { title: T.unavailableText(o) }) };
   const facts = o.available ? `${fmtMicro(images.price_image)} per picture` : 'Not available now';
-  return h('optgroup', { label: T.PICTURE_GROUP.title, title: T.PICTURE_GROUP.note }, themed ? h('legend', {}, T.PICTURE_GROUP.title, h('small', { text: T.PICTURE_GROUP.note })) : null,
+  return h('optgroup', { ...names, title: T.PICTURE_GROUP.note }, themed ? h('legend', {}, T.PICTURE_GROUP.title, h('small', { text: T.PICTURE_GROUP.note })) : null,
     themed ? h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: o.model }), h('small', { dataset: { facts } }))) : h('option', props, `${o.model} (${facts})`));
+}
+
+// ---- models that are not private (R-O1 to R-O9) -------------------------------------------------------------------
+const saidYes = () => Boolean(state.account?.open_consent?.since);
+function setPick(id) {
+  act();
+  Object.assign(state.pref, { offering: id, open: isOpen(state.offerings.find((o) => o.id === id)), pickedIn: state.conv?.id ?? null, own: null, chosen: true });
+}
+/** One that is not private only after the person's yes. → whether it may be picked now */
+async function mayPick(id) {
+  if (!isOpen(state.offerings.find((o) => o.id === id)) || saidYes()) return true;
+  renderComposer(); // what was picked stays
+  return askOpen();
+}
+/** Picked in the list, for the conversation that is open. */
+async function choose(id) {
+  if (!await mayPick(id)) return false;
+  setPick(id);
+  return true;
+}
+/** Picked on the Models page, for a new chat: that is opened first, so that no open conversation ever gets the model. */
+async function useModel(id) {
+  const busy = () => {
+    if (!state.abort) return false;
+    globalThis.location.hash = 'chat';
+    notice(T.STILL_ANSWERING);
+    return true;
+  };
+  if (busy() || !await mayPick(id)) return;
+  globalThis.location.hash = 'chat';
+  await openConv(null);
+  setPick(id);
+  renderComposer();
+}
+
+/**
+ * Before the first use, once per account (R-O4): → true once the yes stands. The gateway keeps it and is asked first: it may have been
+ * given on another device. Whatever the person does meanwhile ends the question: then the answer is no, and nothing is picked or sent.
+ */
+async function askOpen() {
+  const { session } = state;
+  const at = act();
+  const account = await refreshAccount({ sending: true, told: true });
+  if (!account || at !== acts) return false;
+  state.account = { ...state.account, open_consent: account.open_consent };
+  if (saidYes()) return true;
+  if (account.open_consent?.version !== OPEN_WARNING_VERSION) { // this page is older than the warning in force, or newer
+    notice(T.refusalText('consent_not_current'));
+    return false;
+  }
+  return await openWarning(session) && at === acts;
+}
+/** The yes to the words on the screen goes to the gateway, and to no others; → null once it stands there, else what to say. */
+async function giveYes(session) {
+  const r = await state.api.openConsent(OPEN_WARNING_VERSION);
+  if (state.session !== session) return '';
+  if (r.data) { state.account = { ...state.account, open_consent: r.data }; return null; }
+  if (r.code === 'auth_failed') { leaveAccount(r.message); return ''; }
+  return r.message;
+}
+function openWarning(session) {
+  const d = $('#open-warning');
+  const [no, ok] = d.querySelectorAll('button');
+  const err = d.querySelector('.wc-err');
+  err.hidden = true;
+  return new Promise((resolve) => {
+    let given = false;
+    ok.onclick = async () => {
+      ok.disabled = true;
+      const why = await giveYes(session);
+      ok.disabled = false;
+      if (!d.open) return; // closed meanwhile: nothing is used without another click
+      err.hidden = !why;
+      err.textContent = why ?? '';
+      if (why === null) { given = true; d.close(); }
+    };
+    no.onclick = () => { d.close(); openModelList(); };
+    d.onclose = () => resolve(given);
+    d.showModal();
+  });
+}
+const warningDialog = () => h('dialog', { id: 'open-warning', class: 'wc-verify wc-ask', 'aria-labelledby': 'open-warning-title' },
+  h('h2', { id: 'open-warning-title', text: OPEN_WARNING.title }), OPEN_WARNING.body.map((t) => h('p', { text: t })), h('p', { class: 'wc-err', role: 'alert', hidden: true }),
+  h('div', { class: 'wc-ask-row' }, h('button', { type: 'button', class: 'btn-ghost', text: OPEN_WARNING.cancel }), h('button', { type: 'button', class: 'btn-gold', text: OPEN_WARNING.ok })));
+/** The list of models, open for a choice; on the Models page the person has it already. */
+function openModelList() {
+  if ($('#view-chat').hidden) return;
+  const model = $('#model');
+  model.focus();
+  try { model.showPicker(); } catch { /* an older browser: it has the focus */ }
 }
 
 async function setCap(v) {
@@ -1273,32 +1413,47 @@ async function setCap(v) {
 
 /** again: { text, size } of a picture to be made once more; else what is in the box goes out. */
 async function send(again = null) {
-  if (state.abort) return;
-  const wrote = [];
-  try { await sendNow(again, wrote); } finally { wrote.forEach(releaseAnswer); }
+  for (let asked = false; ; asked = true) {
+    if (state.abort) return;
+    const wrote = [];
+    let ask;
+    try { ask = await sendNow(again, wrote); } finally { wrote.forEach(releaseAnswer); }
+    // A model that is not private and no yes (R-O4): the text is in the box. After the yes it goes out by itself, once.
+    if (!ask || asked || !await askOpen()) return;
+    notice(null);
+    if (ask !== 'send') return;
+  }
 }
-/** wrote: takes the ids of the messages it adds. */
+/** wrote: takes the ids of the messages it adds. → 'send': the person's yes is missing, the text is in the box; 'ask': the same, but they have written something else there meanwhile. */
 async function sendNow(again, wrote) {
   const ta = $('#prompt');
   const text = again?.text ?? ta.value.trim();
   if (!text) return;
   if (state.gw.state === 'checking' || !state.catalogRead) { // just opened: goes out by itself in a moment
-    state.sendLater = true;
+    state.sendLater = { conv: state.conv?.id, open: state.pref.open };
     return notice(T.SEND_SOON);
   }
   if (state.gw.state !== 'verified') return notice(T.gatewayCheckText(state.gw.code));
   const off = picked();
   if (!off) return notice('Pick a model first.');
   if (!off.available) return; // the line beside the box says why; the text stays
+  if (!kindAgreed(state.conv, off, state.pref.pickedIn === state.conv?.id)) { // the last look, whatever led here: the text stays
+    takeConvModel(state.conv);
+    renderComposer();
+    return notice(T.NOT_PICKED_HERE);
+  }
+  if (isOpen(off) && !saidYes()) return 'send';
   const drawing = off.kind === 'picture';
   if (drawing && text.length > PROMPT_MAX) return notice(T.PROMPT_TOO_LONG(PROMPT_MAX));
   const conv = state.conv ?? newConv(text);
   state.conv = conv;
   conv.offering = off.id;
+  if (isOpen(off)) conv.open = true; else delete conv.open;
   conv.effort = state.pref.effort;
   if (!again) ta.value = '';
   const session = state.session;
   state.abort = new AbortController();
+  const sent = act();
   renderComposer();
   let live = null; // the reply being written
   const shown = () => live && document.querySelector(`[data-id="${live.id}"]`);
@@ -1369,6 +1524,7 @@ async function sendNow(again, wrote) {
   }
   clearInterval(timer);
   clearTimeout(thinkTimer);
+  await keep(conv).catch(() => { /* said below */ });
   state.abort = null;
   if (state.session !== session) { // signed out meanwhile: keep the text in its own history, touch nothing on screen
     await keep(conv);
@@ -1380,21 +1536,29 @@ async function sendNow(again, wrote) {
   }
   if (['price_changed', 'rate_limited', 'no_route', 'provider_check_failed'].includes(reply?.error)) await refreshCatalog(); // the price now (another route may take over), with the line that says so; or the model turns grey
   else if (reply?.pictures?.some((p) => p.state !== 'done')) await refreshCatalog(); // pictures may not be available any more
-  // The model went away before it answered: the text goes back to the box, ready for another model
-  if (nothingCame(reply) && !ta.value && state.session === session) {
+  const here = () => state.session === session && state.conv === conv; // another conversation may be opened from here on: its box and its place are not ours
+  let ask = null;
+  if (reply?.error === 'consent_required') {
+    ask = ta.value ? 'ask' : 'send';
+    state.account = { ...state.account, open_consent: { ...state.account?.open_consent, since: null } };
+  }
+  // The model went away before it answered, or waits for the person's yes: the text goes back to the box
+  if (nothingCame(reply) && !ta.value && here()) {
     ta.value = text;
     for (const id of wrote) state.dropped.add(id);
     conv.messages = conv.messages.filter((m) => !state.dropped.has(m.id));
-    notice(T.refusalText(reply.error));
+    notice(T.replyRefusal(reply));
     if (!conv.messages.length) {
       // Kept before the picture was asked for: goes again, unless another tab wrote in it meanwhile.
       const more = state.kept.has(conv.id) && await state.history.update(conv.id, (old) => { const next = merged(old, conv); return next.messages.length ? next : null; }).catch(() => null);
       if (!more) {
         state.kept.delete(conv.id);
+        if (!here()) return null;
         state.conv = null;
         renderThread();
         renderComposer();
-        return renderTop();
+        renderTop();
+        return sent === acts ? ask : null;
       }
     }
   }
@@ -1410,6 +1574,7 @@ async function sendNow(again, wrote) {
   renderThread();
   renderComposer();
   renderTop();
+  return sent === acts ? ask : null; // else they did something else meanwhile: the text waits in the box
 }
 
 // ---- verify panel -----------------------------------------------------------------------------------------------
@@ -1427,12 +1592,13 @@ function renderVerifyBody() {
   if (!body) return;
   const g = state.gw;
   const r = g.record;
+  const lists = T.verifyLists(state.offerings.some(isOpen));
   const rows = r ? [['Release', r.release_hash], ['Release list version', r.list_version], ['Gateway boot', r.boot_id], ['Encryption key id', r.key_id], ['TLS key (SHA-256 of its public key)', r.tls_spki], ['Checked at', new Date(r.verified_at).toISOString()]] : [];
   body.replaceChildren(
     h('p', { class: `wc-verify-state is-${g.state}`, text: g.state === 'verified' ? 'This page verified IDYL’s gateway.' : g.state === 'checking' ? 'Checking IDYL’s gateway…' : `${T.gatewayCheckText(g.code)} Nothing was sent.` }),
     rows.length ? h('dl', { class: 'wc-verify-facts' }, rows.map(([k, v]) => [h('dt', { text: k }), h('dd', { class: 'mono', text: String(v) })])) : null,
-    h('h3', { text: 'Checked in this browser' }), h('ul', {}, T.VERIFY_TEXT.checked.map((t) => h('li', { text: t }))),
-    h('h3', { text: 'What a browser cannot check' }), h('ul', {}, T.VERIFY_TEXT.cannot.map((t) => h('li', { text: t }))),
+    h('h3', { text: 'Checked in this browser' }), h('ul', {}, lists.checked.map((t) => h('li', { text: t }))),
+    h('h3', { text: 'What a browser cannot check' }), h('ul', {}, lists.cannot.map((t) => h('li', { text: t }))),
     h('h3', { text: T.VERIFY_TEXT.howTitle }), h('ul', {}, T.VERIFY_TEXT.how.map((t) => h('li', { text: t }))),
     h('p', {}, h('a', { href: 'https://github.com/idylnetwork/idyl-gateway', target: '_blank', rel: 'noopener noreferrer', text: 'Public source' }), ' · ', h('a', { href: '/v1/web-manifest', target: '_blank', rel: 'noopener noreferrer', text: 'This page’s files and hashes' }), ' · ', h('a', { href: T.DESKTOP_URL, target: '_blank', rel: 'noopener noreferrer', text: 'IDYL Desktop' })));
 }

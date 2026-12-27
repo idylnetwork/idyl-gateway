@@ -1,6 +1,7 @@
 // The console's API keys page: create (the key is shown once), name, monthly limit, last use, revoke, and how to use one.
 // Markup only, like account-view.js, which gives the shared pieces in `ui`.
 import { h, fmtMicro } from './dom.js';
+import { OPEN_KEYS } from './text.js';
 
 const DOCS = 'https://idylnetwork.com/docs.html#api';
 const PQ_DOCS = 'https://idylnetwork.com/docs.html#api-post-quantum-encryption';
@@ -30,7 +31,7 @@ export const curlExample = (base) => [
   '  -d \'{"model": "MODEL_ID", "max_tokens": 500, "messages": [{"role": "user", "content": "Hello"}]}\'',
 ].join('\n');
 
-/** The page's cards. ui: { card, note, table, copyButton, when, problem, guard(result) → true when the page moved on or signed out } */
+/** The page's cards. ui: { card, note, table, copyButton, when, problem, openModels (there are models that are not private), guard(result) → true when the page moved on or signed out } */
 export function keysScreen({ api, ui }, data, refresh) {
   const { card, note, table, copyButton, when, problem, guard } = ui;
   const code = (text) => h('div', { class: 'ac-code' }, h('pre', { tabindex: 0 }, h('code', { text })), copyButton(text));
@@ -121,6 +122,7 @@ export function keysScreen({ api, ui }, data, refresh) {
 
   return [
     note('Use your balance from your own programs. One key per program makes it easy to see and stop each one.'),
+    ui.openModels ? note(OPEN_KEYS) : null,
     create(data),
     list(data),
     data.api_url ? direct(data.api_url) : null,

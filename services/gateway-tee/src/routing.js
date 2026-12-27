@@ -7,6 +7,20 @@
 const TIERS = new Set(['standard', 'fast', 'unrestricted']);
 import * as P from '../../../packages/idyl-protocol/src/index.js';
 const GRADES = { relay: 0, e2e: 1 };
+/**
+ * R-O3: `open` (the provider itself reads the text) is no step of that scale. An open route serves an open offering and
+ * nothing else, and nothing else serves an open offering.
+ */
+const serves = (grade, min) => (grade === 'open' || min === 'open' ? grade === min : Object.hasOwn(GRADES, grade) && GRADES[grade] >= GRADES[min]);
+/** The most output tokens one request to an open offering may ask for; an offering may set less (`max_tokens`). */
+export const OPEN_MAX_TOKENS = 131_072;
+/**
+ * R-B0: the most for an offering with a route whose provider bills to its end after a stop (`abort_bills_all`), which must be set:
+ * the gateway's own limits (constants.js: 9 to 10 minutes) close an answer and leave that bill with IDYL, so the longest answer has
+ * to end before them. With the wait for its first token that takes 50 tokens a second; the slowest measured of these routes
+ * (2026-12-26) writes 66.
+ */
+export const TO_ITS_END_MAX_TOKENS = 24_000;
 
 /**
  * R-C1 "a route is never sold below what it costs": what each route costs IDYL, per 1M tokens in micro-USD (the
@@ -36,6 +50,8 @@ export function unpricedRoutes(list, routeCosts) {
   return out;
 }
 
+/** `max_tokens` of an offering: open ones only, at most OPEN_MAX_TOKENS and not below the default. */
+const mostOk = ({ min_grade, max_tokens: most, default_max_tokens }) => (min_grade === 'open' ? (most === undefined || Number.isSafeInteger(most)) && (most ?? 0) <= OPEN_MAX_TOKENS && default_max_tokens <= (most ?? OPEN_MAX_TOKENS) : most === undefined);
 const isPrice = (v) => Number.isSafeInteger(v) && v >= 0;
 const cachedOk = (p) => p.price_cached === undefined || (isPrice(p.price_cached) && p.price_cached <= p.price_in);
 
@@ -60,7 +76,8 @@ const priceRank = (p) => 3 * p.price_in + p.price_out;
  * an offering with no route left is not published; its id is in the returned map's `belowCost` either way (config ids,
  * not request data). Fail safe: an offering with a route of unknown cost (main.js refuses boot before that) is left out
  * too, listed in `costUnknown` (health warns); and with knownRoutes given (provider-tee's route ids), a catalog route
- * the provider module does not know refuses boot (a typo never goes unchecked).
+ * the provider module does not know refuses boot (a typo never goes unchecked). A Map (route id → grade) also checks R-O2:
+ * an offering has only open routes or none, and the open offerings come last; anything else refuses boot.
  * price_cached (optional, whole, 0 to price_in): the price of input the provider read from its cache; absent = price_in.
  * One below the route's cached cost is dropped, not the route: cached input is then sold at the input price, so nothing
  * is sold at a loss; ids in `cachedBelowCost` (health warns, check-release refuses).
@@ -73,6 +90,7 @@ export function loadCatalog(list, { routeCosts = null, knownRoutes = null } = {}
   const costUnknown = [];
   const cachedBelowCost = [];
   const seen = new Set();
+  let openSeen = false;
   for (const o of list) {
     const ok =
       o &&
@@ -86,7 +104,8 @@ export function loadCatalog(list, { routeCosts = null, knownRoutes = null } = {}
       cachedOk(o) &&
       Number.isInteger(o.default_max_tokens) &&
       o.default_max_tokens > 0 &&
-      o.min_grade in GRADES &&
+      (o.min_grade === 'open' ? o.tier !== 'fast' : Object.hasOwn(GRADES, o.min_grade)) && // `fast` is judged against a standard twin (fast.js)
+      mostOk(o) &&
       Array.isArray(o.routes) &&
       o.routes.length > 0 &&
       o.routes.every((r) => typeof r === 'string');
@@ -94,12 +113,19 @@ export function loadCatalog(list, { routeCosts = null, knownRoutes = null } = {}
     if (seen.has(o.id)) throw new Error(`catalog: duplicate offering ${o.id}`);
     if (new Set(o.routes).size !== o.routes.length) throw new Error(`catalog: duplicate route in offering ${o.id}`);
     seen.add(o.id);
+    const isOpen = o.min_grade === 'open';
+    if (openSeen && !isOpen) throw new Error(`catalog: offering ${o.id} stands after an open one; open offerings come last`);
+    openSeen ||= isOpen;
     if (o.route_prices !== undefined) {
       const rp = o.route_prices;
       if (!rp || typeof rp !== 'object' || Array.isArray(rp)) throw new Error(`catalog: bad route_prices in offering ${o.id}`);
       for (const [r, p] of Object.entries(rp)) if (!o.routes.includes(r) || !p || !isPrice(p.price_in) || !isPrice(p.price_out) || !cachedOk(p) || Object.keys(p).some((k) => !['price_in', 'price_out', 'price_cached'].includes(k))) throw new Error(`catalog: bad route_prices in offering ${o.id}`);
     }
     if (knownRoutes) for (const r of o.routes) if (!knownRoutes.has(r)) throw new Error(`catalog: offering ${o.id} names route ${r.slice(0, 80)}, unknown to the provider module`);
+    // R-O2; a Set says nothing of the routes, so with one no offering is open (fail closed)
+    const known = (r) => (knownRoutes instanceof Map ? knownRoutes.get(r) : null);
+    if (knownRoutes && o.routes.some((r) => (known(r)?.grade === 'open') !== isOpen)) throw new Error(`catalog: offering ${o.id} mixes open routes with others`);
+    if (o.routes.some((r) => known(r)?.abort_bills_all === true) && !(o.max_tokens <= TO_ITS_END_MAX_TOKENS)) throw new Error(`catalog: offering ${o.id} needs max_tokens of at most ${TO_ITS_END_MAX_TOKENS}: its provider bills to the end what our time limits close`);
     const kept = [];
     const prices = Object.create(null);
     let below = false;
@@ -123,7 +149,7 @@ export function loadCatalog(list, { routeCosts = null, knownRoutes = null } = {}
     if (unknown) costUnknown.push(o.id); // R-C1 cannot be checked: not published (fail safe)
     if (cachedBelow) cachedBelowCost.push(o.id);
     if (unknown || kept.length === 0) continue;
-    byId.set(o.id, Object.freeze({ ...o, route_prices: Object.freeze(prices), routes: Object.freeze(kept) }));
+    byId.set(o.id, Object.freeze({ ...o, ...(isOpen ? { max_tokens: o.max_tokens ?? OPEN_MAX_TOKENS } : {}), route_prices: Object.freeze(prices), routes: Object.freeze(kept) }));
   }
   return Object.assign(byId, { belowCost: Object.freeze(belowCost), costUnknown: Object.freeze(costUnknown), cachedBelowCost: Object.freeze(cachedBelowCost) });
 }
@@ -149,7 +175,7 @@ export function passesG3(r, offering, account, offeringRoutes, preference = 'gra
   if (!r || r.status !== 'up') return false;
   if (!offering.routes.includes(r.id)) return false; // I3: never another offering's route
   if ((account.blocked_providers || []).includes(r.provider)) return false; // R-P5
-  if (!(r.grade in GRADES) || GRADES[r.grade] < GRADES[offering.min_grade]) return false;
+  if (!serves(r.grade, offering.min_grade)) return false;
   if (r.grade === 'relay') {
     const e2eUp = preference !== 'price_first' && offeringRoutes.some(
       (o) => o.grade === 'e2e' && o.status === 'up' && !(account.blocked_providers || []).includes(o.provider),
@@ -235,7 +261,7 @@ export function pickRoute(offering, allRoutes, account, { nativeTools = false, p
   ok.sort(
     (a, b) =>
       (preference === 'price_first' ? priceRank(priceOf(offering, a.id)) - priceRank(priceOf(offering, b.id)) : 0) ||
-      GRADES[b.grade] - GRADES[a.grade] ||
+      (GRADES[b.grade] ?? 0) - (GRADES[a.grade] ?? 0) ||
       (effort ? (effortOf(b) === true) - (effortOf(a) === true) : 0) ||
       (b.availability ?? 1) - (a.availability ?? 1) ||
       (a.cost ?? 0) - (b.cost ?? 0) ||
@@ -372,6 +398,7 @@ export function publicCatalog(catalog, allRoutes, { proto = P.PROTO_ASSUMED_WHEN
       ...(effort !== undefined ? { reasoning_effort: effort } : {}), // v0.5: false greys out the app's effort control
       ...(efforts !== undefined ? { reasoning_efforts: efforts } : {}), // v0.8: the levels the app offers
       ...(now.length ? { route_params: supportedRouteParams(now) } : {}), // v0.14
+      ...(o.routes.some((id) => allRoutes.get(id)?.abort_bills_all) ? { charged_after_stop: true } : {}), // v0.23: gateway.js runChat `leave`
       ...(contextWindow !== undefined ? { context_window: contextWindow } : {}), // the smallest window the offering may be served with
       // v0.4: the routes that may serve it (grade ≥ min_grade, G3), opaque ids and their grade (SERVE_ROUTES above)
       ...(serveRoutes ? { routes: routesFor(o, allRoutes, speedOf) } : {}),
@@ -392,14 +419,21 @@ function unavailableReason(o, allRoutes, account, choice) {
   return may.every((r) => r.shown_out === 'verification') ? 'verification' : 'temporary';
 }
 
-/** The public status of a catalog: a model's name, its kind and whether it can be used now. Nothing else. */
-export const publicStatusOf = (offerings) => offerings.map((o) => ({ id: o.id, model: o.model, tier: o.tier, available: o.available, ...(o.available ? {} : { reason: o.unavailable_reason ?? 'temporary' }) }));
+/**
+ * The public status of a catalog: a model's name, its kind and whether it can be used now. Nothing else. The open ones
+ * (R-O2) stand apart, so a page that knows only `models` never shows them among the private ones.
+ */
+export function publicStatusOf(offerings) {
+  const of = (list) => list.map((o) => ({ id: o.id, model: o.model, tier: o.tier, available: o.available, ...(o.available ? {} : { reason: o.unavailable_reason ?? 'temporary' }) }));
+  const open = offerings.filter((o) => o.min_grade === 'open');
+  return { models: of(offerings.filter((o) => o.min_grade !== 'open')), ...(open.length ? { open: of(open) } : {}) };
+}
 
 /** An offering's routes as v0.4 shows them: static G3 (grade ≥ min_grade), known grades, one per id, ≤ 64; no provider. */
 function routesFor(o, allRoutes, speedOf = () => null) {
   return [...new Set(o.routes)]
     .map((id) => allRoutes.get(id))
-    .filter((r) => r && r.grade in GRADES && GRADES[r.grade] >= GRADES[o.min_grade] && P.PROOF_GRADES.includes(r.grade))
+    .filter((r) => r && serves(r.grade, o.min_grade) && P.GRADES.includes(r.grade))
     .slice(0, 64)
     .map((r) => {
       const p50 = speedOf(r.id); // R-C3: 7-day p50 from real traffic (route-speed.js), absent until enough samples

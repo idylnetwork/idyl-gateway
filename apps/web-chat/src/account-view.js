@@ -1,14 +1,14 @@
 // The account console's screens: markup only. Data and refusals come from account-api.js, looks from
 // styles/account.css (classes ac-*). Each screen: what it showed last, then only what is different; "Loading…" when nothing is
 // known yet, and the message with "Try again".
-import { h, fmtMicro, fmtBalance, fmtOwed, scoreBadge, copyValue } from './dom.js';
+import { h, fmtMicro, fmtBalance, fmtOwed, scoreBadge, copyValue, partHead } from './dom.js';
 import { createTopupView } from './topup-view.js';
 import { CAP_CHOICES, DEFAULT_CAP, NO_LIMIT } from './chat.js';
 import { modelsOf, topupWord } from './account-api.js';
 import * as T from './text.js';
 import { keysScreen } from './keys-view.js';
 import { redrawn, redrawnIn } from './patch.js';
-import { INDEX_NAME, contextText, groupModels, modelName } from './model-info.js';
+import { INDEX_NAME, SECTIONS as PARTS, OPEN_YES, contextText, groupModels, isOpen, modelName } from './model-info.js';
 
 export const SECTIONS = Object.freeze([
   { id: 'home', name: 'Home' }, { id: 'chat', name: 'Chat' }, { id: 'models', name: 'Models', detail: { id: 'keys', name: 'API keys' } },
@@ -117,16 +117,18 @@ function catalogView(models, useModel) {
     const q = search.value.trim().toLowerCase();
     const list = models.filter((m) => (!available.checked || m.available) &&
       [m.model, m.id, m.tier].some((value) => value?.toLowerCase().includes(q)));
-    return h('div', { class: 'ac-groups' }, list.length ? groupModels(list).map((g) => h('section', { class: 'ac-results', dataset: { group: g.key } },
-      h('div', { class: 'ac-group' }, h('h2', { text: g.title }), note(g.note)),
-      table(g.title + ' models', ['Model', 'Input', 'Cached', 'Output', 'Context', 'Reasoning effort', 'Status', 'Use'], g.items.map((m) => [
-        h('span', { class: 'ac-model' }, h('span', { text: modelName(m) }), scoreBadge(m), copyValue(m.id)),
+    const inParts = models.some(isOpen); // else there is one kind, and nothing to tell apart
+    const tip = (g) => (inParts ? { dataset: { tip: PARTS[g.section].tip } } : {});
+    return h('div', { class: 'ac-groups' }, list.length ? groupModels(list).map((g, i, all) => [inParts && all[i - 1]?.section !== g.section ? partHead(g.section, { role: 'heading', 'aria-level': 2 }) : null, h('section', { class: 'ac-results', dataset: { group: g.key } },
+      h('div', { class: 'ac-group' }, h('h2', { text: g.title }), g.note ? note(g.note) : null),
+      table(`${inParts ? `${PARTS[g.section].title}: ` : ''}${g.title} models`, ['Model', 'Input', 'Cached', 'Output', 'Context', 'Reasoning effort', 'Status', 'Use'], g.items.map((m) => [
+        h('span', { class: 'ac-model' }, h('span', { text: modelName(m), ...tip(g) }), scoreBadge(m), copyValue(m.id)),
         fmtMicro(m.price_in_micro), m.price_cached_micro === null ? h('span', { dataset: { tip: 'No cached price: all input costs the input price' }, text: '—' }) : fmtMicro(m.price_cached_micro), fmtMicro(m.price_out_micro),
         m.context_window ? h('span', { dataset: { tip: num(m.context_window) + ' tokens, input and output together' }, text: contextText(m.context_window) }) : '—',
         effortRange(m.efforts),
         m.available ? h('span', { class: 'ac-ok', text: 'Available' }) : h('span', { class: 'ac-off', text: T.unavailableText(m) }),
         m.available ? h('button', { type: 'button', class: 'btn-ghost btn-sm', 'aria-label': 'Chat with ' + modelName(m), dataset: { offering: m.id }, onclick: () => useModel(m.id), text: 'Chat' }) : '—',
-      ])))) : h('p', { class: 'ac-results ac-empty', role: 'status', text: 'No matching models. Try another name or change the filter.' }));
+      ])))]) : h('p', { class: 'ac-results ac-empty', role: 'status', text: 'No matching models. Try another name or change the filter.' }));
   };
   const results = redrawn(draw());
   const refresh = () => results.update(draw());
@@ -142,7 +144,7 @@ function catalogView(models, useModel) {
 
 /**
  * createAccountView({ api, actions, gatewayState }) → { show(section, box), leave(), forget() (signed out), changed(balance?, owed?) (after an answer), setCatalog(offerings) }
- *   actions: signOut (the button), signedOut(text, everywhere) (the sign-in is over already), signInKept() (for this browser, not this tab only), openVerify, setAccount(account op result), setTopup(api.getTopup's word), setOfferings(list), offerings() (the list the chat has), useModel(id), keepHistory(),
+ *   actions: signOut (the button), signedOut(text, everywhere) (the sign-in is over already), signInKept() (for this browser, not this tab only), openVerify, setAccount(account op result), setTopup(api.getTopup's word), setOfferings(list), offerings() (the list the chat has), useModel(id), openTaken() (the yes to models that are not private was taken back), keepHistory(),
  *            setKeepHistory(on, checkbox), deleteAllConversations
  */
 export function createAccountView({ api, actions, gatewayState }) {
@@ -157,7 +159,7 @@ export function createAccountView({ api, actions, gatewayState }) {
   const problem = (r, retry) => h('div', { class: 'ac-problem', role: 'alert' },
     h('p', { text: r.message }),
     retry ? h('button', { type: 'button', class: 'btn-ghost btn-sm', onclick: retry, text: 'Try again' }) : null);
-  const setAccount = (a) => actions.setAccount({ account_id: a.account_id, balance_usd_micro: a.balance_micro, owed_micro: a.owed_micro, login_methods: a.sign_in_methods });
+  const setAccount = (a) => actions.setAccount({ account_id: a.account_id, balance_usd_micro: a.balance_micro, owed_micro: a.owed_micro, login_methods: a.sign_in_methods, open_consent: a.open_consent });
 
   /** A fresh answer: kept for the next visit, and the account in it for every section and the top line. */
   function take(id, data, from) {
@@ -433,7 +435,7 @@ export function createAccountView({ api, actions, gatewayState }) {
         const mine = turn;
         // for the page's own later calls: true when it was left meanwhile, or the sign-in is over
         const guard = (r) => mine !== turn || (signedOut(r) && (actions.signedOut(), true));
-        return keysScreen({ api, ui: { card, note, table, copyButton, when, problem, guard } }, d, refresh);
+        return keysScreen({ api, ui: { card, note, table, copyButton, when, problem, guard, openModels: actions.offerings().some(isOpen) } }, d, refresh);
       },
     },
     limits: {
@@ -491,8 +493,20 @@ export function createAccountView({ api, actions, gatewayState }) {
     },
     settings: {
       load: () => api.getSettings(),
-      render: ({ account: a, sessions, more }) => {
+      render: ({ account: a, sessions, more }, refresh) => {
         const verified = gatewayState().state === 'verified';
+        /** Takes the yes back (R-O4): the next use asks again. */
+        async function stopOpen(btn) {
+          const mine = turn;
+          btn.disabled = true;
+          const r = await api.openConsent(null);
+          if (r.data) actions.openTaken();
+          if (mine !== turn) return;
+          if (signedOut(r)) return actions.signedOut();
+          if (r.data) return refresh((now) => ({ ...now, account: { ...now.account, open_consent: { ...now.account.open_consent, since: null } } }));
+          btn.disabled = false;
+          document.querySelector('#open-yes [role=alert]')?.replaceChildren(problem(r));
+        }
         return [
           card('Sign-in', facts([['Sign-in method', a.sign_in_methods.map((m) => METHOD[m] ?? m).join(', ')], ['Account ID', copyValue(a.account_id)]]),
             note(T.RECOVERY_NOTICE), h('button', { type: 'button', id: 'sign-out', class: 'btn-ghost btn-sm', onclick: actions.signOut, text: 'Sign out' })),
@@ -502,6 +516,8 @@ export function createAccountView({ api, actions, gatewayState }) {
             h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'keep-history', checked: actions.keepHistory(), onchange: (e) => actions.setKeepHistory(e.target.checked, e.target) }), ' Keep conversations in this browser'),
             note(T.HISTORY_NOTE), h('button', { type: 'button', class: 'wc-link', onclick: actions.deleteAllConversations, text: 'Delete all conversations' }),
             api.images() ? [h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'want-pictures', checked: actions.wantPictures(), onchange: (e) => actions.setWantPictures(e.target.checked) }), ' Let models create pictures in Chat'), note(T.PICTURES_NOTE(fmtMicro(api.images().price_image), api.images().per_answer))] : null),
+          a.open_consent?.since ? h('section', { class: 'ac-card', id: 'open-yes' }, h('h2', { text: OPEN_YES.title }), note(OPEN_YES.given(new Date(a.open_consent.since).toLocaleDateString('en-US', { dateStyle: 'long' }))),
+            h('button', { type: 'button', class: 'btn-ghost btn-sm', onclick: (ev) => stopOpen(ev.currentTarget), text: OPEN_YES.takeBack }), h('div', { role: 'alert' })) : null,
           card('Gateway check', h('p', { text: verified ? 'This page verified IDYL’s gateway before sending anything.' : 'The gateway is not verified.' }),
             h('button', { type: 'button', class: 'btn-ghost btn-sm', onclick: actions.openVerify, text: 'What this page checks' })),
         ];

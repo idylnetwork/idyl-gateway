@@ -3,7 +3,7 @@
 // AcceptedList itself, under the real TCB policy) and collect the measurements the machines show. Used by
 // bin/measure.mjs (entries for a new list) and bin/accepted-refresh.mjs (the daily comparison). Nothing is signed or
 // sent to a model; the public attestation endpoints need no API key.
-import { isRouterRoute, kindsOf } from './constants.js';
+import { isOpenRoute, isRouterRoute, kindsOf } from './constants.js';
 import { DEFAULT_TCB_POLICY } from '../../../packages/idyl-protocol/src/tcb.js';
 import { TINFOIL_RELEASE_IDENTITY, TINFOIL_ROUTER_IDENTITY, RELEASE_RULE_KIND } from '../../../packages/idyl-protocol/src/lists.js';
 import { evaluateMachine } from '../../../packages/idyl-provider-verify/src/g4.js';
@@ -26,6 +26,7 @@ export async function measure(routes, { modules, now = Date.now, tcbPolicy = DEF
   // a stand-in list that lists everything: every G4 term but the list itself is judged
   const anyList = { tcbPolicy: () => tcbPolicy, version: () => 0, accepts: () => true };
   for (const r of routes) {
+    if (isOpenRoute(r)) continue; // no TEE: nothing to measure
     const mod = modules[r.provider];
     if (!mod) {
       refused.push({ route: r.id, machine: null, term: 'module', reason: 'no_module' });

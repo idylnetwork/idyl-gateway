@@ -6,11 +6,13 @@
 //   - Shorter answers near a low balance or cap (as Desktop): max_tokens so the gateway's hold fits.
 //   - The price shown for the model goes with each message (max_price): dearer by now, it is refused at no charge.
 //   - R-K1 label from the proof at the end; cut answers marked; R-B7 charge and balance from the settlement frame.
+//   - Models that are not private (R-O1): never "Verified" (R-O7); one that is billed to its end says so after Stop (R-O9).
 //   - Pictures (pictures.js): a model with the tool may ask for one; this page gets it from the gateway, shows it and tells the model in
 //     one line. One answer is then several requests: its label is that of the worst of them, its charge the sum. At most the catalog's
 //     per_answer pictures and that many steps and two more, whatever the model asks for.
 // One turn at a time per conversation.
 import { createPictureAssembler } from '../../../packages/idyl-protocol/src/pictures.js';
+import { isOpen } from './model-info.js';
 import { TOOL_NAME, SYSTEM_TEXT, TOOL_RESULT, pictureMode, pictureTool, pictureArgs, resultFor, addToolCalls, cleanCalls, stepMessages, earlierAnswer, earlierPictures, madeIn } from './pictures.js';
 
 /** The shortest answer asked for (Desktop answer-limit.js). */
@@ -77,11 +79,13 @@ export async function readFrames(frames, end, onDelta, onThinking = () => {}, on
   }
 }
 
-/** The model went away before it gave anything, and nothing was charged: the message is taken back, its text returns to the box. */
-export const nothingCame = (reply) => ['no_route', 'provider_check_failed'].includes(reply?.error) && !reply.content && !reply.pictures && !(reply.charge > 0);
+/** R-O3, R-O4: a conversation that has messages goes to a model of the other kind only when the person picked that model in it (pickedHere). */
+export const kindAgreed = (conv, offering, pickedHere) => !conv?.messages.length || isOpen(offering) === (conv.open === true) || pickedHere;
+/** The model went away before it gave anything, or the person has yet to say yes to it (R-O4), and nothing was charged: the message is taken back, its text returns to the box. */
+export const nothingCame = (reply) => ['no_route', 'provider_check_failed', 'consent_required'].includes(reply?.error) && !reply.content && !reply.pictures && !(reply.charge > 0);
 
 const newEnd = () => ({ final: false, data: 0, calls: [], settlement: null, evidence: null, providerEvidence: null, error: null, replayed: false });
-const WORST = ['cut', 'unverified', 'verified'];
+const WORST = ['cut', 'unverified', 'open', 'verified'];
 const TASK_GONE = new Set(['unknown_task', 'task_closed']);
 const capOf = (v) => (v === NO_LIMIT ? null : v);
 
@@ -239,7 +243,8 @@ export function createChat({ gateway, credential, balance = () => null, freshBal
     busy.add(conv.id);
     const user = { id: newId(), role: 'user', content: text, at: now() };
     conv.messages.push(user);
-    const reply = { id: newId(), role: 'assistant', content: '', offering: offering.id, pending: true, at: now() };
+    const open = isOpen(offering);
+    const reply = { id: newId(), role: 'assistant', content: '', offering: offering.id, ...(open ? { open } : {}), pending: true, at: now() };
     conv.messages.push(reply);
     try {
       const mode = pictureMode(images, offering, wantPictures);
@@ -301,9 +306,10 @@ export function createChat({ gateway, credential, balance = () => null, freshBal
         // Refused before any answer.
         if (end.error && end.data === 0) return fail(reply, end.error, false);
         const whole = isWhole(r, signal);
-        const label = whole && !end.replayed ? answerLabel(end.settlement.proof) : 'cut';
+        const label = whole && !end.replayed ? answerLabel(end.settlement.proof, { open, grade: end.evidence?.body?.proof_grade }) : 'cut';
         if (!reply.label || WORST.indexOf(label) < WORST.indexOf(reply.label)) Object.assign(reply, { label, proof: end.settlement?.proof ?? null });
         if (!whole) reply.error = signal?.aborted ? 'stopped' : end.error || thrown?.code || 'cut';
+        if (reply.error === 'stopped' && offering.charged_after_stop && !end.settlement) reply.chargedWhole = end.data ? 'begun' : 'unsure'; // R-O9
         const evidence = evidenceOf(end);
         if (evidence) {
           if (reply.evidence) (reply.earlierEvidence ??= []).push(reply.evidence);
@@ -337,7 +343,9 @@ export function createChat({ gateway, credential, balance = () => null, freshBal
   return { send, sendPicture, busy: (id) => busy.has(id), roomOf };
 }
 
-function answerLabel(proof) {
+/** open: of a model that is not private there is no proof to check, whatever the gateway says (R-O7). grade: the answer's own, from its evidence. */
+function answerLabel(proof, { open = false, grade } = {}) {
   if (proof === 'none_partial') return 'cut';
-  return proof === 'valid' || proof === 'channel_only' ? 'verified' : 'unverified';
+  if (open) return 'open';
+  return (proof === 'valid' || proof === 'channel_only') && grade !== 'open' ? 'verified' : 'unverified'; // R-O3
 }

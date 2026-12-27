@@ -48,6 +48,7 @@ import { createAcmeClient, createCertManager, loadOrCreateKey, writeDurable } fr
 import { mainName, extraNames, webName, createExtraCerts } from './extra-names.js';
 import { plainApiOf, createPlainApi } from './plain-api.js';
 import { termsVersionOf } from './terms.js';
+import { openProviderOf } from './open.js';
 
 const STARTED_AT = Date.now(); // health: alert counters restart from 0 with the process
 
@@ -157,6 +158,12 @@ async function boot() {
   } catch {
     throw new BootRefused('terms_version in the measured config is not valid');
   }
+  let openProvider; // the provider without a TEE (grade open): null = none
+  try {
+    openProvider = openProviderOf(config);
+  } catch (e) {
+    throw new BootRefused(String(e.message).slice(0, 200)); // fixed text only
+  }
   if (typeof config.tls?.acme_directory !== 'string' || !config.tls.acme_directory.startsWith('https://')) throw new BootRefused('no ACME directory in the measured config');
   const certPath = join(DATA_DIR, 'tls', 'cert.pem');
   const stored = existsSync(certPath) ? readFileSync(certPath) : null;
@@ -210,6 +217,7 @@ async function boot() {
     // R-B4 (b): Tinfoil's billing export (admin key: a CVM secret; key public ids: measured config), ledger matcher
     billing: tinfoilAdmin ? { tinfoil: { adminKey: tinfoilAdmin, publicIds, match: matchTinfoilRecord } } : {},
     routes: config.routes,
+    openHost: openProvider?.host ?? null,
     releaseKeys: config.release_keys ?? [],
     releaseThreshold: config.release_threshold ?? 1, // R-G7: distinct signers of the AcceptedList (provider-tee)
     acceptedList: readStoredList(acceptedPath, () => log('alert', { alert: 'accepted_list_refused' })),
@@ -256,7 +264,7 @@ async function boot() {
   const dRoutes = await providers.routes();
   let catalog;
   try {
-    catalog = loadCatalog(config.catalog, { routeCosts: routePrices, knownRoutes: new Set([...(dRoutes instanceof Map ? dRoutes.values() : dRoutes)].map((r) => r.id)) });
+    catalog = loadCatalog(config.catalog, { routeCosts: routePrices, knownRoutes: new Map([...(dRoutes instanceof Map ? dRoutes.values() : dRoutes)].map((r) => [r.id, r])) }); // R-O2, R-B0
   } catch (e) {
     throw new BootRefused(String(e.message).slice(0, 200)); // fixed text and config ids only
   }
@@ -356,7 +364,7 @@ async function boot() {
   });
   const pictures = pics?.spec ? createPictures({ ...pics, ledger }) : null;
   const dictation = speech?.spec ? createDictation({ ...speech, ledger }) : null;
-  const gateway = createGateway({ topup, pictures, dictation, termsVersion, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
+  const gateway = createGateway({ topup, pictures, dictation, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
   // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
   const probeTimer = setInterval(() => {
     try {

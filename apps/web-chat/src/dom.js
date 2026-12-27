@@ -1,6 +1,6 @@
 // Small DOM and formatting helpers. DOM nodes only: a string becomes text, never HTML (the page's CSP has Trusted
 // Types with no policy).
-import { BRAIN_PATHS, scoreOf, scoreText } from './model-info.js';
+import { BRAIN_PATHS, SECTIONS, scoreOf, scoreText } from './model-info.js';
 
 const SVG = 'http://www.w3.org/2000/svg';
 
@@ -39,8 +39,9 @@ export function mark(size = 26) {
   return svg;
 }
 
-/** Outline icons on a 24 x 24 grid: two sheets, a check mark. */
-const ICONS = { copy: ['M10 8h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z', 'M5 16a1 1 0 0 1-1-1V6a2 2 0 0 1 2-2h9a1 1 0 0 1 1 1'], done: ['M5 12.5l4.5 4.5L19 7.5'] };
+/** Outline icons on a 24 x 24 grid: two sheets, a check mark, a padlock closed over one and open. */
+const LOCK = 'M7 11h10a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z';
+const ICONS = { private: [LOCK, 'M8.5 11V7.5a3.5 3.5 0 0 1 7 0V11', 'M9.5 15.5l1.8 1.8 3.3-3.6'], open: [LOCK, 'M8.5 11V7.5a3.5 3.5 0 0 1 6.8-1.2'], copy: ['M10 8h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z', 'M5 16a1 1 0 0 1-1-1V6a2 2 0 0 1 2-2h9a1 1 0 0 1 1 1'], done: ['M5 12.5l4.5 4.5L19 7.5'] };
 function outline(name) {
   const svg = document.createElementNS(SVG, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
@@ -75,6 +76,17 @@ export function copyValue(value) {
     timer = setTimeout(() => { icon.replaceChildren(outline('copy')); b.classList.remove('is-copied'); failed.hidden = true; said.textContent = ''; }, 2000);
   });
   return h('span', { class: 'wc-copyable' }, b, failed, said);
+}
+
+/** The padlock of a kind of models: closed, or open where the provider itself reads the text. */
+export const lockIcon = (section) => h('span', { class: 'wc-lock' }, outline(section));
+
+/** The heading of a part of a model list (model-info.js SECTIONS): the sentence under it is always there, a tap or the mouse says the rest. */
+export function partHead(section, heading = {}) {
+  const s = SECTIONS[section];
+  return h('div', { class: `wc-part is-${section}`, dataset: { tip: s.tip } },
+    h('div', { class: 'wc-part-title' }, lockIcon(section), h('strong', { text: s.title, ...heading }), h('span', { class: 'wc-part-tag', text: s.tag })),
+    h('p', { text: s.note }));
 }
 
 /** The brain and an offering's intelligence score, explained on hover and to screen readers; null without a score. */
@@ -115,14 +127,19 @@ export function installTips() {
   };
   const point = (target) => { const el = target?.closest?.('[data-tip]'); if (el) show(el); else hide(); };
   let mouse = null;
-  const over = (ev) => { mouse = ev.pointerType === 'mouse' ? ev : null; point(ev.target); };
+  const over = (ev) => {
+    mouse = ev.pointerType === 'mouse' ? ev : null;
+    if (!mouse && ev.target.closest?.('option')) hide(); // a finger on a row picks it, and the list goes: no hint stays behind
+    else point(ev.target);
+  };
   document.addEventListener('pointerover', over);
   document.addEventListener('pointermove', (ev) => { if (ev.pointerType === 'mouse') mouse = ev; }, { passive: true });
   document.addEventListener('pointerdown', over);
-  document.documentElement.addEventListener('pointerleave', () => { mouse = null; hide(); });
+  document.documentElement.addEventListener('pointerleave', (ev) => { if (ev.pointerType !== 'mouse') return; mouse = null; hide(); }); // a finger leaves with every tap: its hint stays until the next one
   // Rows move under a mouse that stands still: look again at what is under it.
   document.addEventListener('scroll', () => { hide(); if (mouse) point(document.elementFromPoint(mouse.clientX, mouse.clientY)); }, true);
   document.addEventListener('keydown', hide, true);
+  document.addEventListener('change', hide, true); // a list closes under the mouse
 }
 
 /**

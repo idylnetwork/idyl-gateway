@@ -28,7 +28,9 @@
 import { T, check } from './schema.js';
 import { ERROR_CODES, ProtocolError } from './errors.js';
 
-export const PROOF = Object.freeze(['valid', 'invalid', 'missing', 'none_partial', 'channel_only']);
+export const PROOF = Object.freeze(['valid', 'invalid', 'missing', 'none_partial', 'channel_only', 'none']);
+/** v0.23 (R-O7): the proof values of an answer of grade `open`, whole or cut. `none`: this provider proves nothing; never said of any other. */
+export const OPEN_PROOF = Object.freeze(['none', 'none_partial']);
 export const USAGE_SOURCE = Object.freeze(['provider', 'estimated', 'reservation', 'provider_record', 'journal_bound']);
 
 const SETTLEMENT_FIELDS = {
@@ -89,7 +91,7 @@ export const CUT_CODES = Object.freeze(['total_timeout', 'provider_error', 'inte
  * Refusals before admission: nothing reserved, no settlement. 'internal' is in neither list: as a FINAL frame it is a
  * pre-admission fault; after admission the gateway must send it non-final and settle (R-B7).
  */
-export const PRE_ADMISSION_CODES = Object.freeze(['auth_failed', 'suspended', 'envelope_expired', 'wrong_release', 'in_progress', 'bad_request', 'unknown_op', 'unknown_request', 'anchor_unavailable', 'unknown_task', 'task_closed', 'price_changed']);
+export const PRE_ADMISSION_CODES = Object.freeze(['auth_failed', 'suspended', 'envelope_expired', 'wrong_release', 'in_progress', 'bad_request', 'unknown_op', 'unknown_request', 'anchor_unavailable', 'unknown_task', 'task_closed', 'price_changed', 'consent_required']);
 
 /**
  * request_id: the request the frames name (for op 'result': payload.request_id). task_id: the task the request

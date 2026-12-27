@@ -56,10 +56,80 @@ export const GROUPS = Object.freeze([
   Object.freeze({ key: 'standard', title: 'Standard', note: 'The models as their makers released them. A fast one is the same model on a faster route, at a higher price.' }),
 ]);
 
-/** [{ key, title, note, items }]: the groups that have models, each with the highest score first, models without a score last; a fast one right after its model's standard one. */
+/**
+ * Models whose provider reads the text itself (grade `open`, R-O1): outside providers without a Trusted Execution
+ * Environment. main's cleaned catalog says `minGrade`, the gateway's own `min_grade`.
+ */
+export const isOpen = (o) => o?.minGrade === 'open' || o?.min_grade === 'open';
+
+// The words for them, approved on 2026-12-26 (change none alone): in the list, on hover, before the first use, and once chosen.
+/** The list's two parts: the heading, the word at its right, the sentence under it, and the hint of its models. */
+export const SECTIONS = Object.freeze({
+  private: Object.freeze({
+    title: 'Private',
+    tag: 'Trusted Execution Environment',
+    note: 'Nobody can read your messages: not IDYL, and not the company that runs the model.',
+    tip: 'Private. This model runs in a Trusted Execution Environment that is checked before anything is sent. Neither IDYL nor the company that runs the model can read your messages.',
+  }),
+  open: Object.freeze({
+    title: 'Not private',
+    tag: 'Lower price',
+    note: 'You pay less, but these models run at an outside provider. IDYL can’t read your messages, the provider could.',
+    tip: 'Cheaper. IDYL can’t read your messages, but this model runs at an outside provider, and we can’t guarantee that they can’t. Want full privacy? Choose a model under Private.',
+  }),
+});
+/**
+ * Before the first use, once per account (R-O4). The version goes to the gateway with the yes and says which words it was given to: a
+ * change of the words gets a new one, here and in the gateway's config (`open_provider.consent_version`). No other version is ever sent.
+ */
+export const OPEN_WARNING_VERSION = '2026-12-26';
+export const OPEN_WARNING = Object.freeze({
+  title: 'Cheaper, but not private',
+  body: Object.freeze([
+    'IDYL can’t read your messages, same as always. But this model runs at an outside provider without a Trusted Execution Environment, so we can’t guarantee that they can’t.',
+    'They get the whole conversation and any files the agent opens, but not your name or account.',
+    'In return you pay less. If this doesn’t suit you, choose a model under Private. We ask only once.',
+  ]),
+  ok: 'Use this model',
+  cancel: 'Choose a private model',
+});
+/** Beside the chosen model, and under the message box. */
+export const OPEN_TAG = 'Not private';
+export const OPEN_LINE = 'Lower price · not private: runs at an outside provider';
+
+/** On such an answer, where another one says "Verified" (R-O7), and what a click or the mouse says about it. */
+export const OPEN_LABEL = Object.freeze({
+  text: 'No provider proof',
+  tip: 'This model runs at an outside provider that gives no proof about its machine, so there is nothing to check. IDYL’s own gateway was checked as always.',
+});
+/** After Stop, where the catalog says `charged_after_stop` (R-O9): a piece of the answer had arrived, or none had and the app cannot know. */
+export const OPEN_STOPPED = Object.freeze({
+  begun: 'Stopped. The whole answer is charged, also the part you did not see.',
+  unsure: 'Stopped. If the model had already begun, the whole answer is charged.',
+});
+/** The gateway refused such a model because the yes is missing (R-O4). */
+export const OPEN_ASK_FIRST = 'This model is not private, so IDYL asks you first. Nothing was sent.';
+/** In Settings, only while there is a yes: when it was given, and how to take it back (R-O4). */
+export const OPEN_YES = Object.freeze({
+  title: 'Models that are not private',
+  given: (day) => `You agreed on ${day}. IDYL can’t read what you send to them, but the provider that runs them could.`,
+  takeBack: 'Stop using them',
+});
+
+/**
+ * [{ key, section, title, note, items }]: the groups that have models, those of the private part first (R-O2: the others
+ * stand last, under a heading of their own that says enough: no note). In a group the highest score comes first, models
+ * without a score last; a fast one right after its model's standard one.
+ */
 export function groupModels(list) {
-  const of = (o) => (o?.tier === 'unrestricted' ? 'unrestricted' : 'standard');
   const all = list || [];
+  return [
+    ...groupsOf(all.filter((o) => !isOpen(o))).map((g) => ({ ...g, section: 'private' })),
+    ...groupsOf(all.filter(isOpen)).map((g) => ({ ...g, key: `open-${g.key}`, section: 'open', note: '' })),
+  ];
+}
+function groupsOf(all) {
+  const of = (o) => (o?.tier === 'unrestricted' ? 'unrestricted' : 'standard');
   const first = (o) => all.findIndex((x) => x.model === o.model && of(x) === of(o)); // models with the same score, or none, stay together
   const order = (a, b) => (raw(b) ?? -1) - (raw(a) ?? -1) || first(a) - first(b) || (a.tier === 'fast') - (b.tier === 'fast');
   return GROUPS.map((g) => ({ ...g, items: all.filter((o) => of(o) === g.key).sort(order) })).filter((g) => g.items.length);

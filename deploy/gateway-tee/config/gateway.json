@@ -306,6 +306,118 @@
       "routes": [
         "phala:phala/gemma-4-26b-a4b-uncensored"
       ]
+    },
+    {
+      "id": "glm-5.4-unrestricted-open",
+      "model": "glm-5.4",
+      "tier": "unrestricted",
+      "price_in": 1550000,
+      "price_cached": 210000,
+      "price_out": 2850000,
+      "default_max_tokens": 16384,
+      "max_tokens": 21000,
+      "min_grade": "open",
+      "routes": [
+        "outside:glm-5.4-abliterated"
+      ]
+    },
+    {
+      "id": "kimi-k3.1-pro-unrestricted-open",
+      "model": "kimi-k3.1-pro",
+      "tier": "unrestricted",
+      "price_in": 1800000,
+      "price_cached": 180000,
+      "price_out": 3650000,
+      "default_max_tokens": 16384,
+      "max_tokens": 21000,
+      "min_grade": "open",
+      "routes": [
+        "outside:kimi-k3.1-pro-abliterated"
+      ]
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-unrestricted-open",
+      "model": "deepseek-v4.1-flash-1214",
+      "tier": "unrestricted",
+      "price_in": 130000,
+      "price_cached": 17000,
+      "price_out": 500000,
+      "default_max_tokens": 16384,
+      "max_tokens": 21000,
+      "min_grade": "open",
+      "routes": [
+        "outside:deepseek-v4.1-flash-abliterated"
+      ]
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-fast-unrestricted-open",
+      "model": "deepseek-v4.1-flash-1214-fast",
+      "tier": "unrestricted",
+      "price_in": 160000,
+      "price_cached": 33000,
+      "price_out": 600000,
+      "default_max_tokens": 16384,
+      "max_tokens": 21000,
+      "min_grade": "open",
+      "routes": [
+        "outside:deepseek-v4.1-flash-abliterated-fast"
+      ]
+    },
+    {
+      "id": "qwen4-35b-unrestricted-open",
+      "model": "qwen4-35b",
+      "tier": "unrestricted",
+      "price_in": 65000,
+      "price_cached": 10000,
+      "price_out": 210000,
+      "default_max_tokens": 16384,
+      "max_tokens": 21000,
+      "min_grade": "open",
+      "routes": [
+        "outside:qwen4-35b-abliterated"
+      ]
+    },
+    {
+      "id": "kimi-k3.1-pro-open",
+      "model": "kimi-k3.1-pro",
+      "tier": "standard",
+      "price_in": 330000,
+      "price_cached": 200000,
+      "price_out": 3250000,
+      "default_max_tokens": 16384,
+      "max_tokens": 21000,
+      "min_grade": "open",
+      "routes": [
+        "outside:kimi-k3.1-pro"
+      ]
+    },
+    {
+      "id": "kimi-k3.1-pro-fast-open",
+      "model": "kimi-k3.1-pro-fast",
+      "tier": "standard",
+      "price_in": 1300000,
+      "price_cached": 200000,
+      "price_out": 5850000,
+      "default_max_tokens": 16384,
+      "max_tokens": 21000,
+      "min_grade": "open",
+      "routes": [
+        "outside:kimi-3.1-pro-fast"
+      ]
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-open",
+      "model": "deepseek-v4.1-flash-1214",
+      "tier": "standard",
+      "price_in": 26000,
+      "price_cached": 3500,
+      "price_out": 120000,
+      "default_max_tokens": 16384,
+      "max_tokens": 21000,
+      "min_grade": "open",
+      "routes": [
+        "outside:deepseek-v4.1-flash-1214"
+      ]
     }
   ],
   "_comment_routes": "The provider module's route ids (the AcceptedList v1 routes), exact model ids only, never a provider's alias. No cost price here: a route carrying provider_price refuses boot (route_price_in_config). A route here that no offering names is never served. Whenever a route is added, add its cost price to IDYL_PROVIDER_PRICES and the private prices file (R-C1). context_window: the provider's figure, the smaller one where it contradicts itself. reasoning_effort true and tools: only as a live test of that route showed (services/provider-tee/bin/live-routes.mjs).",
@@ -508,8 +620,120 @@
         "high"
       ],
       "context_window": 262144
+    },
+    {
+      "id": "outside:glm-5.4-abliterated",
+      "provider": "outside",
+      "upstream_model": "glm-5.4-abliterated",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "outside:kimi-k3.1-pro-abliterated",
+      "provider": "outside",
+      "upstream_model": "kimi-k3.1-pro-abliterated",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576
+    },
+    {
+      "id": "outside:deepseek-v4.1-flash-abliterated",
+      "provider": "outside",
+      "upstream_model": "deepseek-v4.1-flash-abliterated",
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "context_window": 1048576,
+      "abort_bills_all": true
+    },
+    {
+      "id": "outside:deepseek-v4.1-flash-abliterated-fast",
+      "provider": "outside",
+      "upstream_model": "deepseek-v4.1-flash-abliterated-fast",
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "context_window": 1048576,
+      "abort_bills_all": true
+    },
+    {
+      "id": "outside:qwen4-35b-abliterated",
+      "provider": "outside",
+      "upstream_model": "qwen4-35b-abliterated",
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "context_window": 1048576,
+      "abort_bills_all": true
+    },
+    {
+      "id": "outside:kimi-k3.1-pro",
+      "provider": "outside",
+      "upstream_model": "kimi-k3.1-pro",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "context_window": 1048576,
+      "abort_bills_all": true
+    },
+    {
+      "id": "outside:kimi-3.1-pro-fast",
+      "provider": "outside",
+      "upstream_model": "kimi-3.1-pro-fast",
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "context_window": 1048576,
+      "abort_bills_all": true
+    },
+    {
+      "id": "outside:deepseek-v4.1-flash-1214",
+      "provider": "outside",
+      "upstream_model": "deepseek-v4.1-flash-1214",
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "context_window": 1048576,
+      "abort_bills_all": true
     }
   ],
+  "_comment_open_provider": "Models that are not private (grade open): they run at an outside provider without an enclave, which can read the text; IDYL's gateway still cannot. host: the only name such a request goes to, over ordinary TLS. consent_version: the day of the warning a person agrees to once per account before the first use; without that yes every request to these models is refused before anything is sent. Their offerings stand last in the catalog, hold only routes of this provider and share none with the others. abort_bills_all: on such a route the provider goes on writing after a stop and bills it (measured 2026-12-26), so the answer is read to its end and charged whole; on the others a stop ends the answer and only what was written is billed.",
+  "open_provider": {
+    "host": "api.refuseless.com",
+    "consent_version": "2026-12-26"
+  },
   "_comment_pictures": "Pictures in our own apps (services/gateway-tee/src/pictures.js), apart from the routes and the catalog. Off until the operator switches them on. price_image: micro-USD for one picture. tiers: the chat models that may get the tool; the operator can say fewer, never more. no_tool: chat models of those tiers left out of the tool (they do not use it well).",
   "pictures": {
     "offering": "pictures",
@@ -610,11 +834,11 @@
       "account_day_usd_micro": 1900000000,
       "total_day_usd_micro": "none",
       "take_back_day_usd_micro": 180000000000,
-      "new_addresses_day": 5000,
-      "reserved_addresses_day": 1000,
-      "account_addresses_day": 6,
-      "peer_addresses_day": 200,
-      "wide_addresses_day": 600,
+      "new_addresses_day": 1000000,
+      "reserved_addresses_day": 0,
+      "account_addresses_day": 1000000,
+      "peer_addresses_day": 1000000,
+      "wide_addresses_day": 1000000,
       "min_usd_micro": 10000000,
       "dust_usd_micro": 100000,
       "account_small_credits_day": 20,
@@ -847,7 +1071,7 @@
       }
     ]
   },
-  "terms_version": "2026-12-25",
+  "terms_version": "2026-12-27",
   "plain_api": {
     "name": "api.idylnetwork.com",
     "tls_groups": [

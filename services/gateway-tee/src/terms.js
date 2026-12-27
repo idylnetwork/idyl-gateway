@@ -5,13 +5,19 @@
 
 const DAY = 24 * 3600 * 1000;
 
+/** Whether `v` is a day that has come: null when it is, else what is wrong with it. */
+export function dayOf(v, now = Date.now()) {
+  const day = typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? Date.parse(`${v}T00:00:00Z`) : NaN;
+  if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== v) return 'a date, "YYYY-MM-DD"';
+  return day > now + DAY ? 'a day that has not come yet' : null;
+}
+
 /** The version, or null for none. Throws for anything that is no date, and for a day that has not come (the ledger takes none). */
 export function termsVersionOf(config, now = Date.now()) {
   const v = config?.terms_version;
   if (v === undefined) return null;
-  const day = typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? Date.parse(`${v}T00:00:00Z`) : NaN;
-  if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== v) throw new Error('terms_version: the effective date of the Terms, "YYYY-MM-DD"; leave it out for none');
-  if (day > now + DAY) throw new Error('terms_version: a day that has not come yet');
+  const wrong = dayOf(v, now);
+  if (wrong) throw new Error(`terms_version: ${wrong.startsWith('a date') ? 'the effective date of the Terms, "YYYY-MM-DD"; leave it out for none' : wrong}`);
   return v;
 }
 

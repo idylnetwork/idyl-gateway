@@ -46,7 +46,7 @@
 // G5: only fixed alert names leave this file through logs and counters: no account, amount, address or event id.
 
 import { ADDRESS_RE, NO_CAP, contractKey, limitsOf } from './config.js';
-import { addressProven } from './proof.js';
+import { addressProven, leftInList } from './proof.js';
 import { TopupError } from './client.js';
 import { DAY, creditsNow, creditTimes } from './limits.js';
 import { addressKey as groupOf } from '../address.js';
@@ -1011,6 +1011,10 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     if (!by || !Array.isArray(old) || old.length > t.REPLACED_MAX || !old.every(proves)) throw refused();
     if (old.length && by !== 'active') throw refused();
     if (pin && !same(pin.address, a.address) && !old.some((x) => same(x.address, pin.address))) throw refused();
+    if (first && by === 'active') {
+      const { left, all } = leftInList(a.proof);
+      if (left < all / 5) once('topup_addresses_low', DAY / 4); // while there is time to make the next list, away from any network
+    }
     // oldest first, the one to show last: cut short by a crash, the rest follows at the next question
     for (const { address, assigned_at } of [...old].reverse().concat(a)) {
       if (owners.has(ownerKey(family, address))) continue;

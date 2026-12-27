@@ -115,19 +115,19 @@ export const HEALTH_RULES = Object.freeze({ LIST_EXPIRY_WARN_MS: 48 * 3_600_000,
 // warns each time;
 // three in a row page as usage_record_fetch_failing (usage-streak.js).
 export const WARN_ALERTS = new Set([
-  'anchor_back', 'snapshot_store_back', 'tcb_grace', 'offering_price_below_cost', 'cached_price_below_cost', 'anchor_release_list_offer_failed', 'release_list_checker_refused', 'mail_send_failed', 'mail_day_cap', 'new_accounts_full', 'probe_key_missing', 'alert_sink_failed',
+  'anchor_back', 'snapshot_store_back', 'tcb_grace', 'closed_maybe_billed', 'offering_price_below_cost', 'cached_price_below_cost', 'anchor_release_list_offer_failed', 'release_list_checker_refused', 'mail_send_failed', 'mail_day_cap', 'new_accounts_full', 'probe_key_missing', 'alert_sink_failed',
   'provider_balance_empty', // said by the provider's own sentence below, for as long as it lasts
   'provider_rate_limited', 'provider_quota_low', 'recheck_kept_cached', 'tcb_grace_in_use',
   'usage_record_ambiguous', 'usage_record_fetch_failed', 'usage_record_too_many_rows',
   // crypto top-ups: the service down or its stream read again changes no balance; a long outage pages below
   'topup_service_down', 'topup_events_gap', 'topup_key_missing', 'topup_duplicate', 'topup_correction_unmatched', 'topup_paused', 'topup_resumed', 'topup_token_live', 'topup_token_off', 'topup_bonus_corrected',
-  'topup_small_credits_full', 'topup_early_full', 'topup_address_half', 'topup_sum_unanswered',
+  'topup_small_credits_full', 'topup_early_full', 'topup_address_half', 'topup_addresses_low', 'topup_sum_unanswered',
   'measurement_admitted_by_rule', // R-P3: a provider release nobody at IDYL signed for is in use; said in full below
   'picture_route', 'picture_proof', 'pictures_off', // pictures inform, they never page; the models go on
   'dictation_route', 'dictation_off', // the same for dictation
 ]);
 /** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
-export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_small_credits_full', 'topup_early_full']);
+export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
 /** Told to a person at every rise, once each: something to look at now, which may well be fine (alert-causes.mjs: CHECK NOW). */
 export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_token_day_high']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */

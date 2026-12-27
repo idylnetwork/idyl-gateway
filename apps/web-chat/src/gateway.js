@@ -132,6 +132,7 @@ export function createWebGateway({ config, origin = globalThis.location?.origin,
     quoteVerifier,
     now,
     tlsUnobservable: true,
+    openOfferings: true, // the page shows apart which models are not private, and asks before the first use (R-O2, R-O4)
   });
   let record = null;
   async function verify({ signal } = {}) {

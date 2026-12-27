@@ -1,20 +1,25 @@
 // Words the web chat shows. Gateway-check and refusal texts follow Desktop's (apps/desktop/src/main/pilot/text.js) so
 // both say the same thing for the same code. Public text: names no provider, host or person (R13, R16).
+import { isOpen, SECTIONS, OPEN_WARNING, OPEN_LABEL, OPEN_STOPPED, OPEN_ASK_FIRST } from './model-info.js';
 
 // R-K2: the browser checks the gateway's signed evidence for each answer but does not re-check the provider's
 // hardware chain itself (Desktop does), so the web chat's label says who verified it.
-export const LABEL_TEXT = Object.freeze({ verified: 'Verified by the gateway', unverified: 'Unverified', cut: 'Cut off' });
+export const LABEL_TEXT = Object.freeze({ verified: 'Verified by the gateway', unverified: 'Unverified', cut: 'Cut off', open: OPEN_LABEL.text });
 export const LABEL_TITLE = Object.freeze({
   verified: 'IDYL’s verified gateway checked the provider’s proof for this answer and signed the evidence; this page checked that signature. This browser does not re-check the provider’s hardware chain itself (IDYL Desktop does).',
+  open: OPEN_LABEL.tip,
 });
 /** The empty chat's line: no more than WEB_LABEL allows (R12). */
 export const EMPTY_TEXT = 'Your message is encrypted in this browser and sealed to IDYL’s verified gateway, so only that enclave can open it. This page’s code is served by IDYL: see “What this page checks”.';
+/** The same while a model that is not private is picked: the message goes on from there. */
+export const OPEN_EMPTY = Object.freeze({ title: OPEN_WARNING.title, text: `${SECTIONS.open.note} This page’s code is served by IDYL: see “What this page checks”.` });
 
 export const GRADE_LABEL = 'Privacy grade';
 /** R-C2: the grade of the route that served an answer, from its signed evidence. An answer without one says nothing. */
 export const GRADE_TEXT = Object.freeze({
   e2e: 'End-to-end: on the provider’s side, your request was decrypted inside the model’s own enclave.',
   relay: 'Relay: the provider’s gateway enclave, which was verified, decrypted your request and passed it on to the model. The model server behind it is not checked for each request.',
+  open: 'Not private: an outside provider read your request. Nothing about its machine is proven.',
 });
 export const PROOF_TEXT = Object.freeze({
   valid: 'The provider’s end-of-answer proof matched the answer as received.',
@@ -60,6 +65,8 @@ export const REFUSAL_TEXT = Object.freeze({
   provider_refused: 'The model’s provider refused this request.',
   request_not_sent: 'IDYL can’t pass this conversation on to this model, so nothing was sent. You were not charged. Pick another model to go on, or start a new conversation.',
   too_long: 'This conversation is too long for this model, so it was not answered. You were not charged. Pick a model with a larger context window, or start a new conversation.',
+  consent_required: OPEN_ASK_FIRST,
+  consent_not_current: 'The question about models that are not private has changed. Reload the page to see it.',
   rate_limited: 'Too many requests right now, so this message was not answered. You were not charged. Send it again in a moment.',
   first_token_timeout: 'The model did not start answering in time.',
   anchor_unavailable: 'IDYL cannot take new requests right now. Try again shortly.',
@@ -95,9 +102,10 @@ const UNAVAILABLE_TEXT = Object.freeze({
   verification: 'We can’t verify this model’s privacy right now, so you can’t select it.',
   temporary: 'Temporarily unavailable.',
 });
-export const unavailableText = (o) => UNAVAILABLE_TEXT[o.unavailable_reason] ?? 'Unavailable.';
+const reasonOf = (o) => (isOpen(o) && o.unavailable_reason === 'verification' ? 'temporary' : o.unavailable_reason); // such a model has no privacy to verify
+export const unavailableText = (o) => UNAVAILABLE_TEXT[reasonOf(o)] ?? 'Unavailable.';
 /** The same in a list, a few words long. */
-export const unavailableShort = (o) => (o.unavailable_reason === 'verification' ? 'Privacy can’t be verified right now' : o.unavailable_reason === 'temporary' ? 'Temporarily unavailable' : 'Unavailable');
+export const unavailableShort = (o) => (reasonOf(o) === 'verification' ? 'Privacy can’t be verified right now' : reasonOf(o) === 'temporary' ? 'Temporarily unavailable' : 'Unavailable');
 export const PICK_ANOTHER = 'Pick another model.';
 
 /** One line beside the message box when a conversation's model costs more than it did there before. */
@@ -134,12 +142,16 @@ export const PICTURE_NOT_KEPT = 'This browser could not keep the picture. Downlo
 export const PICTURE_GONE = 'This picture is not kept in this browser any more.';
 /** m: an answer that ended with an error. "You were not charged" is said of a whole answer only when it is true of all of it. */
 export const answerErrorText = (m) => {
-  const text = refusalText(m.error);
+  const text = replyRefusal(m);
   const unsure = m.pictures?.some((p) => p.unsure);
   if (!text.includes('You were not charged') || !(m.charge > 0 || unsure)) return text;
   return m.charge > 0 ? 'The answer could not be finished. What was made before is charged.' : 'The answer could not be finished. What was made before may be charged.';
 };
 export const refusalText = (code) => REFUSAL_TEXT[code] || GATEWAY_CHECK_TEXT[code] || 'The request was refused.';
+/** The same for an answer: an outside provider has no enclave that could fail its check. */
+export const replyRefusal = (m) => (m.open && m.error === 'provider_check_failed' ? 'This model’s provider could not be reached safely, so nothing was forwarded. You were not charged.' : refusalText(m.error));
+/** After Stop; a model that is billed to its end says so (R-O9). */
+export const stoppedText = (m) => OPEN_STOPPED[m.chargedWhole] ?? 'Stopped.';
 
 /** On the sign-in card, where nothing was asked of a model. */
 export const signInText = (code) => (code === 'rate_limited' ? 'Too many sign-ins right now. Try again later.' : refusalText(code));
@@ -193,6 +205,7 @@ export const SEND_SOON = 'Your message goes out as soon as the gateway is checke
 export const DELETED_ELSEWHERE = 'This conversation was deleted from this browser. What you still see here is not kept.';
 export const NOT_SAVED = 'This browser could not save the change.';
 export const OTHER_TAB = 'Being answered in another tab.';
+export const NOT_PICKED_HERE = 'Nothing was sent: this conversation is with a model of another kind. Pick the model again if you want to use it here.';
 export const STILL_ANSWERING = 'An answer is still coming in. Stop it first.';
 export const SW_WARNING = 'This browser had a background script (service worker) installed for this address. This page never installs one, so other code served here did. It has been removed. If this keeps happening, stop using the web chat and tell IDYL.';
 export const RECOVERY_NOTICE = 'Your sign-in methods are the only way into this account. If you lose all of them, the account and its balance cannot be recovered, not even by IDYL support.';
@@ -216,6 +229,9 @@ export const VERIFY_TEXT = Object.freeze({
     'On some routes the provider’s gateway enclave decrypts your message and passes it on to the model. IDYL’s gateway verifies that enclave, but the model server behind it is not checked for each request.',
     'Provider evidence is kept with each answer; this browser does not re-check the provider’s hardware chain itself (Desktop does).',
   ],
+  /** Only while there are models that are not private; `cannot` of them replaces the last one above. */
+  open: 'A model under Not private runs at an outside provider. The gateway sends your conversation on to it, and that provider could read it. The gateway signs such an answer too, but there is no proof from the provider, so it is never marked Verified.',
+  openCannot: 'Provider evidence is kept with each answer of a private model; this browser does not re-check the provider’s hardware chain itself (Desktop does). A model under Not private has none.',
   howTitle: 'Check it from outside',
   how: [
     'The gateway’s source, including every file of this page, is public and builds reproducibly; the release named below covers all of it.',
@@ -223,6 +239,11 @@ export const VERIFY_TEXT = Object.freeze({
     'Every certificate ever issued for this address is in the public Certificate Transparency logs; each one should carry the TLS key named below.',
   ],
 });
+
+/** The two lists of the panel, true for the models there are. */
+export const verifyLists = (open) => (open ? { checked: [...VERIFY_TEXT.checked, VERIFY_TEXT.open], cannot: [...VERIFY_TEXT.cannot.slice(0, -1), VERIFY_TEXT.openCannot] } : VERIFY_TEXT);
+/** On the API keys page, while there are models that are not private: the yes counts for the keys too (R-O4). */
+export const OPEN_KEYS = 'Models under Not private run at an outside provider, which could read your requests. Your keys can use them after you have chosen one in Chat and agreed there once.';
 
 export const SIMULATED_BADGE = 'Local test gateway: simulated hardware check, test money only';
 export const EXAMPLE_PROMPTS = Object.freeze([

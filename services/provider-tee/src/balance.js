@@ -9,6 +9,10 @@
 //             402 insufficient_credits: the most this one request could cost is more than what is left, so a small one
 //             may still pass. 402 provider_error: somebody else's bill, passed on; not ours.
 //   Phala     402 insufficient_quota: the account's balance or a budget set on the key; the answer does not say which.
+//   The one without a TEE (documentation, 2026-12-26)
+//             402 insufficient_credits: nothing left (outside.js says so, as the word means less at NEAR AI).
+//             402 insufficient_credits_for_hold: less left than this one request could cost.
+//             402 key_budget_exceeded, key_daily_budget_exceeded: a limit set on this key.
 // Any other 402 counts as an empty account.
 //
 //   'empty'  the provider is out at once.
@@ -30,13 +34,14 @@ export const TRY_MAX_MS = 10 * 60_000; // a try that says nothing for this long 
 const RELAPSE_MS = 15 * 60_000; // empty again this soon after it came back: the wait goes on doubled
 export const LOW_WINDOW_MS = 5 * 60_000;
 const NOT_OURS = new Set(['provider_error']);
-const KEY_ONLY = new Set(['api_key_limit_exceeded']);
+const KEY_ONLY = new Set(['api_key_limit_exceeded', 'key_budget_exceeded', 'key_daily_budget_exceeded']);
+const LOW = new Set(['insufficient_credits', 'insufficient_credits_for_hold']);
 
 /** What an HTTP refusal says about our balance: 'empty' | 'low' | 'key' | null. `code`: refusalCode of its body. */
 export function balanceRefusal(status, code) {
   if (status === 429) return code === 'insufficient_quota' ? 'key' : null;
   if (status !== 402 || NOT_OURS.has(code)) return null;
-  return KEY_ONLY.has(code) ? 'key' : code === 'insufficient_credits' ? 'low' : 'empty';
+  return KEY_ONLY.has(code) ? 'key' : LOW.has(code) ? 'low' : 'empty';
 }
 
 /** The error's machine-readable word from a refusal's body, or null. Never its text (R-G10). */

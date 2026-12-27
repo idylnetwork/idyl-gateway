@@ -30,6 +30,7 @@ import { googleConfigProblem } from '../../services/gateway-tee/src/google.js';
 import { mainName, extraNames } from '../../services/gateway-tee/src/extra-names.js';
 import { plainApiOf } from '../../services/gateway-tee/src/plain-api.js';
 import { termsVersionOf } from '../../services/gateway-tee/src/terms.js';
+import { openProviderOf } from '../../services/gateway-tee/src/open.js';
 
 /** tls.domain as main.js resolves it at boot (a stand-in app id for the host's own address), or null when refused. */
 const domainOf = (tls) => {
@@ -123,7 +124,7 @@ async function catalogCostProblems(config, prices) {
   const list = [...(dRoutes instanceof Map ? dRoutes.values() : dRoutes)];
   let catalog;
   try {
-    catalog = loadCatalog(config.catalog, { routeCosts: prices, knownRoutes: new Set(list.map((r) => r.id)) });
+    catalog = loadCatalog(config.catalog, { routeCosts: prices, knownRoutes: new Map(list.map((r) => [r.id, r])) }); // R-O2, R-B0
   } catch (e) {
     return [`catalog_bad: ${String(e.message).slice(0, 160)}`];
   }
@@ -220,6 +221,11 @@ export async function checkGatewayConfig(config, { rehearsal = false, prices = n
     termsVersionOf(config);
   } catch (e) {
     problems.push(`terms_version_bad: ${e.message}`);
+  }
+  try {
+    openProviderOf(config);
+  } catch (e) {
+    problems.push(`open_provider_bad: ${e.message}`);
   }
   if (!domainOf(config.tls)) problems.push('tls_domain_bad: tls.domain is not a lower-case DNS name, or "<app_id>-8443s.<base domain>", as main.js accepts it (extra-names.js mainName)');
   if (Object.hasOwn(config, 'route_costs')) problems.push('route_costs_present: main.js refuses route_costs (R-C1 prices come from the IDYL_PROVIDER_PRICES secret)');

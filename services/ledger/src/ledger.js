@@ -55,7 +55,11 @@ function rollbackSummary(dir, marker, head) {
 
 const REQUEST_ID = /^[0-9a-f]{32}$/; // idyl-protocol v0 (aab7962): request_id = hex of 16 random bytes
 const EVENT_ID = /^[\x21-\x7e]{1,200}$/;
-const PROOFS = new Set(['valid', 'invalid', 'missing', 'none_partial', 'channel_only']);
+const PROOFS = new Set(['valid', 'invalid', 'missing', 'none_partial', 'channel_only', 'none']); // none: grade open (R-O7)
+
+/** R-O4: an account's consent that stands, or undefined. It is the last one; every earlier one has its end. */
+const standing = (acct) => (acct?.open_consent ?? []).findLast((x) => x.ended_at === undefined);
+const consentAnswer = (x) => (x ? { version: x.version, since: x.at } : null);
 
 const HEX32 = /^[0-9a-f]{32}$/;
 /** Ids the ledger makes (account, task, API key, request) are hex of 16 bytes: anything else never reaches state. */
@@ -781,7 +785,7 @@ export class Ledger {
     } else fail();
     for (const view of [this.working, this.committed]) if (view.accounts[account_id]?.status !== 'active') fail('suspended');
     const acct = this.committed.accounts[account_id];
-    return { account_id, api_key_id, via: kind, blocked_providers: [...new Set([...acct.blocked_providers, ...this.working.accounts[account_id].blocked_providers])], allow_relay: acct.prefs.allow_relay !== false };
+    return { account_id, api_key_id, via: kind, blocked_providers: [...new Set([...acct.blocked_providers, ...this.working.accounts[account_id].blocked_providers])], allow_relay: acct.prefs.allow_relay !== false, open_consent: this.openConsentOf(account_id) };
   }
 
   account(account_id) {
@@ -799,7 +803,17 @@ export class Ledger {
       api_keys: a.api_keys.map(({ id, label, created_at, revoked }) => ({ id, label, created_at, revoked })),
       prefs: { ...a.prefs },
       terms: (a.terms ?? []).map((x) => ({ ...x })), // the Terms it accepted: { version, where, at }
+      open_consent: consentAnswer(standing(a)),
     };
+  }
+
+  /**
+   * R-O4: the version of the warning this account has said yes to, or null. Both states must say so: a yes counts once it is
+   * anchored, a no as soon as it was asked for.
+   */
+  openConsentOf(account_id) {
+    const [w, c] = [this.working, this.committed].map((s) => standing(s.accounts[account_id])?.version ?? null);
+    return w === c ? w : null;
   }
 
   // ---------------------------------------------------------------- reserve (R-B1, G2, G6, R-G8, I14, I5)
@@ -1643,14 +1657,19 @@ export class Ledger {
     await this.#anchored(seq);
   }
 
+  /** A version of a text is its date, and not one still to come. */
+  #pastDay(version) {
+    const day = typeof version === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(version) ? Date.parse(`${version}T00:00:00Z`) : NaN;
+    return Number.isFinite(day) && new Date(day).toISOString().slice(0, 10) === version && day <= this.now() + 24 * 3600 * 1000;
+  }
+
   /**
    * The person accepted the Terms of this version (their effective date), at `where`. The first time per version and place is
    * kept with the account, for ever; said again, that one is the answer.
    */
   async acceptTerms({ account_id, version, where } = {}) {
     id32(account_id, 'account_id');
-    const day = typeof version === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(version) ? Date.parse(`${version}T00:00:00Z`) : NaN;
-    if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== version || day > this.now() + 24 * 3600 * 1000) throw new LedgerError('bad_request', 'version');
+    if (!this.#pastDay(version)) throw new LedgerError('bad_request', 'version');
     if (where !== 'sign_in' && where !== 'top_up') throw new LedgerError('bad_request', 'where');
     const of = (s) => (s.accounts[account_id]?.terms ?? []).find((x) => x.version === version && x.where === where);
     if (!of(this.committed)) this.#admitting(); // as a new key: never one that waits on an anchor that is away
@@ -1664,6 +1683,30 @@ export class Ledger {
       await this.#anchored(seq);
     } else if (!of(this.committed)) await this.#anchored(this.seq); // said by another call, not durable yet
     return { version, where, accepted_at: of(this.committed).at };
+  }
+
+  /**
+   * R-O4: the person says yes to the warning before models whose provider reads the text (`version`: its date), or takes it
+   * back (null). For the account and its API keys. Each yes is kept with its time and its end. → { version, since }
+   */
+  async openConsent({ account_id, version } = {}) {
+    id32(account_id, 'account_id');
+    if (version !== null && !this.#pastDay(version)) throw new LedgerError('bad_request', 'version');
+    const of = (s) => standing(s.accounts[account_id]);
+    const said = (s) => (of(s)?.version ?? null) === version;
+    if (!this.working.accounts[account_id]) throw new LedgerError('unknown_account');
+    if (version !== null && !(said(this.working) && said(this.committed))) this.#admitting(); // a no is always taken
+    if (!said(this.working)) {
+      const { seq } = this.#mutate((s) => {
+        const acct = s.accounts[account_id];
+        const at = this.now();
+        const list = (acct.open_consent ?? []).map((x) => (x.ended_at === undefined ? { ...x, ended_at: at } : x));
+        if (version !== null) list.push({ version, at });
+        acct.open_consent = list.slice(-C.OPEN_CONSENTS_KEPT_MAX);
+      });
+      await this.#anchored(seq);
+    } else if (!said(this.committed)) await this.#anchored(this.seq);
+    return consentAnswer(of(this.committed)) ?? { version: null, since: null };
   }
 
   /** R-B6: raise a route's R-B4 (c) tail after a reconciliation alert (factor in permille, capped). */
@@ -2526,7 +2569,7 @@ export class Ledger {
     const all = this.#eventsOf(this.committed, account_id).sort(([, a], [, b]) => b.applied_at - a.applied_at);
     const kind = (id) => (/^(cps|paid):/.test(id) ? 'paid' : id.startsWith('gift:') ? 'gift' : id.startsWith(B.BONUS) ? 'bonus' : 'unmarked');
     return {
-      account_id, status: acct.status, balance_usd_micro: acct.balance_usd_micro, terms: (acct.terms ?? []).map((x) => ({ ...x })),
+      account_id, status: acct.status, balance_usd_micro: acct.balance_usd_micro, terms: (acct.terms ?? []).map((x) => ({ ...x })), open_consent: (acct.open_consent ?? []).map((x) => ({ ...x })),
       credits: all.slice(0, limit).map(([event_id, e]) => ({ event_id, kind: kind(event_id), amount: e.amount, at: e.applied_at, taken_back: (e.taken_back ?? []).reduce((n, x) => n + x.amount, 0) })), more: all.length > limit,
     };
   }
