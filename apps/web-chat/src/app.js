@@ -888,13 +888,18 @@ async function deleteConv(conv) {
   $('#prompt').focus();
 }
 
+let opening = 0; // the click (its number in `acts`) whose conversation is still being read: until it is there, nothing is sent, since the one before it is still in place (R-O3)
 async function openConv(id) {
   if (state.abort) return notice(T.STILL_ANSWERING);
   const { session } = state;
   const at = act();
   // Before the conversation is read: an answer that ends in between is then in it. A new chat waits for nothing: what is sent at once goes into it.
-  const held = id ? await answersHeld() : null;
-  const conv = id ? await state.history.get(id) : null;
+  let held = null;
+  let conv = null;
+  opening = id ? at : 0;
+  try {
+    if (id) [held, conv] = [await answersHeld(), await state.history.get(id)];
+  } finally { if (opening === at) opening = 0; }
   if (state.session !== session || state.abort || at !== acts) return; // signed out, something was sent, or another one opened meanwhile
   act();
   if (state.conv?.id !== id) state.seen.clear();
@@ -1191,7 +1196,7 @@ function composer() {
   return h('form', { id: 'composer', class: 'wc-composer', onsubmit: (ev) => { ev.preventDefault(); send(); } },
     h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
     h('div', { class: 'wc-controls' },
-      h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onpointerdown: act, onkeydown: (ev) => { if (ev.key !== 'Tab') act(); }, onchange: async (ev) => { if (!await choose(ev.target.value)) return; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } }),
+      h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onpointerdown: touched, onkeydown: (ev) => { if (ev.key !== 'Tab') touched(); }, onchange: async (ev) => { if (!await choose(ev.target.value)) return; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } }),
         h('span', { id: 'open-tag', class: 'wc-open-tag', hidden: true, dataset: { tip: PARTS.open.tip }, onclick: (ev) => ev.preventDefault(), text: OPEN_TAG })),
       h('label', { class: 'wc-sel mo-yield', id: 'effort-wrap' }, h('span', { class: 'sr', id: 'effort-name', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { if (direct()) state.pref.size = ev.target.value; else state.pref.effort = ev.target.value || null; focusAfterMouse($('#prompt')); } })),
       h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Spending cap for this conversation' }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value).then(() => focusAfterMouse($('#prompt'))) })),
@@ -1323,8 +1328,11 @@ async function mayPick(id) {
   renderComposer(); // what was picked stays
   return askOpen();
 }
-/** Picked in the list, for the conversation that is open. */
+/** The list is touched. A conversation that is just being opened still opens: the click on it has ended everything older already. */
+const touched = () => { if (!opening) act(); };
+/** Picked in the list, for the conversation that is open: while another one is being opened, for none. */
 async function choose(id) {
+  if (opening) { renderComposer(); return false; }
   if (!await mayPick(id)) return false;
   setPick(id);
   return true;
@@ -1434,6 +1442,7 @@ async function sendNow(again, wrote) {
     return notice(T.SEND_SOON);
   }
   if (state.gw.state !== 'verified') return notice(T.gatewayCheckText(state.gw.code));
+  if (opening) return; // another conversation was clicked: the text stays in the box, for that one
   const off = picked();
   if (!off) return notice('Pick a model first.');
   if (!off.available) return; // the line beside the box says why; the text stays

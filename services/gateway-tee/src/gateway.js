@@ -712,7 +712,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       const route = pick({ params });
       // a field no route takes at this price (provider-tee: refused_params): said before anything is reserved
       if (!route && params.length > 0 && pick({})) {
-        if (pick({ params, blocked: null })) return refuseEarly(ctx, ERR.RATE_LIMITED); // the route that takes it waits out a provider's limit (R-P7)
+        if (pick({ params, blocked: null })) return refuseUnreserved(ctx, account, ERR.RATE_LIMITED); // the route that takes it waits out a provider's limit (R-P7)
         if (ctx.info) ctx.info.param = params.find((p) => !pick({ params: [p] })) ?? params[0];
         return refuseEarly(ctx, ERR.BAD_REQUEST);
       }

@@ -5,12 +5,14 @@
 /**
  * Artificial Analysis Intelligence Index, highest reasoning setting, rounded. One version for every model, since scores
  * of different versions do not compare: v5.0.2 is the newest one that covers most of the catalog (v5.1 has no score for
- * glm-5.3, gpt-oss-120b and gemma-4-31b). Checked 2026-12-22 on llmleaderboard.com/benchmarks/artificial-analysis-intelligence-index
- * and llmlearner.com/rankings/aa-intelligence-index-v5-0-2. A model without a score there has none here: never a guess.
+ * glm-5.3, gpt-oss-120b and gemma-4-31b). Checked 2026-12-27 on llmleaderboard.com/benchmarks/artificial-analysis-intelligence-index
+ * and llmlearner.com/rankings/aa-intelligence-index-v5-0-2. A model without a score there has none here: never a guess, and
+ * it stands in NO_SCORE with the reason. A test holds every model of the catalog to one of the two.
  */
 export const INDEX_NAME = 'Artificial Analysis Intelligence Index v5.0.2';
 const SCORES = Object.freeze({
   'kimi-k3.1-pro': 47,
+  'glm-5.4': 41.7,
   'deepseek-v4.1-flash-1214': 41,
   'deepseek-v4.1-flash-1017': 32.4,
   'glm-5.3': 31.6,
@@ -19,7 +21,15 @@ const SCORES = Object.freeze({
   'gemma-4-31b': 4.4,
   'gpt-oss-120b': 3.8,
 });
-const raw = (o) => (Object.hasOwn(SCORES, o?.model ?? '') ? SCORES[o.model] : null);
+/** Models of the catalog that the index does not have, and when that was looked up. */
+export const NO_SCORE = Object.freeze({
+  'gemma-4-26b': 'not in the index, 2026-12-27',
+  'qwen2.5-7b': 'not in the index, 2026-12-27',
+});
+/** A fast version is the same model: some catalogs say so with the tier, some in the model's name. */
+const plain = (o) => String(o?.model ?? '').replace(/-fast$/, '');
+const isFast = (o) => o?.tier === 'fast' || /-fast$/.test(o?.model ?? '');
+const raw = (o) => (Object.hasOwn(SCORES, plain(o)) ? SCORES[plain(o)] : null);
 
 /** The score as shown, or null. */
 export const scoreOf = (o) => { const n = raw(o); return n === null ? null : Math.round(n); };
@@ -130,8 +140,8 @@ export function groupModels(list) {
 }
 function groupsOf(all) {
   const of = (o) => (o?.tier === 'unrestricted' ? 'unrestricted' : 'standard');
-  const first = (o) => all.findIndex((x) => x.model === o.model && of(x) === of(o)); // models with the same score, or none, stay together
-  const order = (a, b) => (raw(b) ?? -1) - (raw(a) ?? -1) || first(a) - first(b) || (a.tier === 'fast') - (b.tier === 'fast');
+  const first = (o) => all.findIndex((x) => plain(x) === plain(o) && of(x) === of(o)); // models with the same score, or none, stay together
+  const order = (a, b) => (raw(b) ?? -1) - (raw(a) ?? -1) || first(a) - first(b) || isFast(a) - isFast(b);
   return GROUPS.map((g) => ({ ...g, items: all.filter((o) => of(o) === g.key).sort(order) })).filter((g) => g.items.length);
 }
 
