@@ -3,7 +3,7 @@
 // a string can never become HTML). Answers render with Desktop's Markdown renderer (markdown.js, a byte-identical
 // copy). The sign-in stays in this browser until the gateway ends it, or in this tab only (session.js); never a cookie.
 import { createWebGateway } from './gateway.js';
-import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan, nothingCame, kindAgreed, canContinue } from './chat.js';
+import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan, nothingCame, kindAgreed, canContinue, turns } from './chat.js';
 import { mergeMessages, openHistory, memoryHistory, titleOf } from './history.js';
 import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
@@ -19,7 +19,14 @@ import { recordSignIn, signedInUnderTerms, signInTerms } from './legal.js';
 import { saveSession, loadSession, dropSession, bindToTab, stillKept, canKeep, keepSignIn, setKeepSignIn, followTabs } from './session.js';
 import { createDictation, dictationState } from './dictation.js';
 import { LIMITS, going, kept as keptPicture, onlyPicture, pictureCost, seesNow, shownIn } from './sight.js';
-import { attachButton, createDraft, pastedFiles, shownEl, sightMark, upTo } from './sight-view.js';
+import { attachButton, createDraft, isPictureFile, pastedFiles, shownEl, sightMark, upTo } from './sight-view.js';
+import { createFiles, filesIn } from './files.js';
+import { memoryFiles, openFiles } from './file-store.js';
+import { createFileDraft, filesEl, looksEl } from './file-view.js';
+import { typedRoom } from '../../../packages/idyl-files/src/bytes.js';
+import { folded } from '../../../packages/idyl-files/src/fold.js';
+import { answeredSince } from '../../../packages/idyl-files/src/talk.js';
+import { aboveLine, firstNotes, NOT, readingEnd, WORTH_SAYING } from '../../../packages/idyl-files/src/say.js';
 import { dictationView, micButton } from './dictation-view.js';
 import * as T from './text.js';
 
@@ -45,7 +52,7 @@ const state = {
   stay: false, // signed out in this tab: another tab's sign-in is offered, never taken unasked
   balanceAt: null, balanceOld: false, balanceAsked: 0, // when the balance was read last; the last try failed; when that was
   unsaid: null, // why it did not say: the code of the last read of login.methods that failed
-  history: null, pictures: null /* where they are kept */, seen: new Map() /* picture id → { bytes, type, src } of the open conversation */,
+  history: null, files: null /* createFiles() */, storedFiles: null, fileDraft: null /* the files of the message being written */, gone: new Set() /* ids of files of the open conversation that are not kept any more */, pictures: null /* where they are kept */, seen: new Map() /* picture id → { bytes, type, src } of the open conversation */,
   shown: new Map() /* the pictures a person sent in it: id → sight.js kept(), null = gone */, draft: null /* those of the message being written */, saw: new Set() /* the models that took pictures at some time since this page is open */, sawLast: null /* the last of them that was picked */, kept: new Set(), wrote: new Set() /* ids of the messages written in this tab */, dropped: new Set() /* and taken back */, elsewhere: new Set() /* answers another tab is writing */, convs: [], conv: null, pref: noPick(), abort: null,
 };
 /** What is picked: a model (open: it is not private, R-O1), its settings; pickedIn: the id of the conversation a person picked it in; own: the pick of a new chat while the open conversation has a model of the other kind. */
@@ -86,7 +93,9 @@ export async function start({ config, root = document.body }) {
   state.history = keepHistory() ? state.stored : memoryHistory();
   state.storedPictures = await openPictures();
   state.pictures = keepHistory() ? state.storedPictures : memoryPictures();
-  if (state.stored.persistent) state.storedPictures.sweep(async (id) => (await state.stored.get(id)) !== null).catch(() => { /* the next start */ });
+  state.storedFiles = await openFiles();
+  state.files = createFiles({ store: keepHistory() ? state.storedFiles : memoryFiles(), accountId: () => state.session?.account_id ?? null });
+  if (state.stored.persistent) for (const s of [state.storedPictures, state.storedFiles]) s.sweep(async (id) => (await state.stored.get(id)) !== null).catch(() => { /* the next start */ });
   state.session = loadSession();
   if (!state.session && wasUnsure()) state.leftText = T.SIGN_OUT_UNSURE; // reloaded before the gateway answered
   tellTabs = followTabs({
@@ -111,12 +120,12 @@ export async function start({ config, root = document.body }) {
     gatewayState: () => state.gw,
   });
   globalThis.addEventListener('hashchange', () => { act(); clearStrangeHash(); if (!$('#app')?.hidden) showSection(); });
-  state.chat = createChat({ gateway: state.gateway, credential });
+  state.chat = createChat({ gateway: state.gateway, credential, files: state.files });
   // The page's own first screen gives way to the same one; the animation goes on where it was.
   const began = orbit(root)?.startTime ?? null;
   root.replaceChildren(shell(config));
   watchThread();
-  startSight();
+  startAttaching();
   startDictation();
   const now = orbit(root);
   if (now && began !== null) now.startTime = began;
@@ -134,7 +143,7 @@ export async function start({ config, root = document.body }) {
   await verifyGateway();
 }
 
-// This page never registers a service worker (its CSP allows no worker). One found here was registered by other code
+// This page never registers a service worker (its CSP allows one address for workers, the reader of attached files). One found here was registered by other code
 // served on this address (a swapped page could install one to outlive the swap): remove it, say so, and reload when
 // it served this very load.
 async function removeServiceWorkers() {
@@ -169,6 +178,12 @@ const KEEP_KEY = 'idyl.web.keep-history';
 function keepHistory() {
   try { return globalThis.localStorage.getItem(KEEP_KEY) !== 'off'; } catch { return true; }
 }
+/** Files are kept in another place from now on. One that is being read just now is given up, and says so. */
+async function moveFiles(to, convs) {
+  const given = state.fileDraft.giveUp();
+  if (given.length) sayAttach(T.FILES_GIVEN_UP(given));
+  await state.files.use(to, convs.map((c) => c.id));
+}
 async function setKeepHistory(on, box) {
   if (on === keepHistory()) return;
   const id = state.session?.account_id;
@@ -180,8 +195,10 @@ async function setKeepHistory(on, box) {
       await mem.put(c);
       for (const p of await state.storedPictures.of(c.id)) await memPictures.put(p);
     }
+    await moveFiles(memoryFiles(), id ? await mem.list(id) : []);
     await state.stored.clear();
     await state.storedPictures.clear();
+    await state.storedFiles.clear();
     state.history = mem;
     state.pictures = memPictures;
     try { globalThis.localStorage.setItem(KEEP_KEY, 'off'); } catch { /* this tab only */ }
@@ -190,6 +207,7 @@ async function setKeepHistory(on, box) {
       await state.stored.put(c);
       for (const p of await state.pictures.of(c.id)) await state.storedPictures.put(p).catch(() => { /* no room: the conversation without it */ });
     }
+    await moveFiles(state.storedFiles, id ? await state.history.list(id) : []);
     state.history = state.stored;
     state.pictures = state.storedPictures;
     try { globalThis.localStorage.removeItem(KEEP_KEY); } catch { /* this tab only */ }
@@ -635,6 +653,9 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   state.seen.clear();
   state.shown = new Map();
   state.draft?.clear();
+  state.fileDraft?.clear();
+  state.files?.signedOut().catch(() => { /* swept later */ });
+  state.gone.clear();
   sayAttach(null);
   state.convs = [];
   state.view.forget();
@@ -884,6 +905,7 @@ async function deleteConv(conv) {
   try {
     await state.history.remove(conv.id);
     await state.pictures.removeOf(conv.id);
+    await state.files.removeOf(conv.id);
     convs = await state.history.list(session.account_id);
   } catch { return notice(T.NOT_SAVED); }
   if (state.session !== session) return; // signed out meanwhile
@@ -902,16 +924,18 @@ async function openConv(id) {
   let held = null;
   let conv = null;
   let shown = new Map();
+  let gone = new Set();
   opening = id ? at : 0;
   try {
     if (id) [held, conv] = [await answersHeld(), await state.history.get(id)];
-    if (conv) shown = await readShown(conv.messages, shown);
+    if (conv) [shown, gone] = [await readShown(conv.messages, shown), await goneOf(conv.messages)];
   } finally { if (opening === at) opening = 0; }
   if (state.session !== session || state.abort || at !== acts) return; // signed out, something was sent, or another one opened meanwhile
   act();
   if (state.conv?.id !== id) state.seen.clear();
   state.conv = conv;
   state.shown = shown;
+  state.gone = gone;
   if (conv) state.kept.add(conv.id);
   if (conv) othersAnswers(conv, conv.messages, held);
   if (state.conv) {
@@ -946,6 +970,14 @@ async function readShown(messages, have) {
     have.set(p.id, r ? keptPicture(r.type, r.bytes) : null);
   }
   return have;
+}
+
+/** The files of these messages that are not kept here any more. */
+const goneOf = async (messages) => new Set((await state.files.missing(filesIn(messages))).map((f) => f.id));
+/** For the open conversation; another may be opened meanwhile. */
+async function readGone(conv) {
+  const gone = await goneOf(conv.messages);
+  if (state.conv === conv) state.gone = gone;
 }
 
 function newConv(text) {
@@ -999,7 +1031,7 @@ async function readOthers(conv) {
     notice(T.DELETED_ELSEWHERE);
   }
   othersAnswers(conv, conv.messages, isHeld);
-  if (kept) await readShown(conv.messages, state.shown); // what the other tab sent
+  if (kept) { await readShown(conv.messages, state.shown); await readGone(conv); } // what the other tab sent
   if (state.conv === conv && state.elsewhere.size !== before) renderThread();
 }
 /** The conversation as this tab has it, with what another tab wrote. */
@@ -1036,6 +1068,7 @@ async function save(conv, { quiet = false } = {}) {
     if (!await keep(conv)) {
       notice(T.DELETED_ELSEWHERE);
       if (shownIn(conv.messages).length) await state.pictures.removeOf(conv.id).catch(() => { /* the next start */ });
+      if (filesIn(conv.messages).length) await state.files.removeOf(conv.id).catch(() => { /* the next start */ });
     }
     convs = await state.history.list(session.account_id);
   } catch { if (!quiet && state.session === session) notice(T.NOT_SAVED); }
@@ -1047,7 +1080,7 @@ async function save(conv, { quiet = false } = {}) {
 async function deleteAll() {
   if (state.abort) return notice(T.STILL_ANSWERING); // it would be saved again when it ends
   if (!globalThis.confirm('Delete every conversation kept in this browser? This cannot be undone.')) return;
-  try { await state.history.clear(); await state.pictures.clear(); } catch { return notice(T.NOT_SAVED); }
+  try { await state.history.clear(); await state.pictures.clear(); await state.files.clear(); } catch { return notice(T.NOT_SAVED); }
   state.convs = [];
   await openConv(null);
   if (!$('#view-chat').hidden) $('#prompt').focus();
@@ -1091,8 +1124,8 @@ function watchThread() {
 const seconds = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
 /** What a pending answer is doing now, with the time it has taken. */
 const making = (m) => m.pictures?.find((p) => p.state === 'making');
-const pendingWord = (m) => (m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
-const pendingTime = (m) => (m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
+const pendingWord = (m) => (m.looking ? m.looking : m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
+const pendingTime = (m) => (m.looking ? ` ${seconds(Date.now() - m.lookingFrom)}` : m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
 const pendingEl = (m) => h('span', { class: 'wc-pending', 'aria-live': 'off' }, h('span', {}, h('span', { class: 'wc-doing', text: pendingWord(m) }), h('span', { class: 'wc-dots', text: '...' }), h('span', { class: 'wc-time tnum', text: pendingTime(m) })));
 const thoughtText = (m) => (m.pending && !m.content.trim() ? 'Thinking' : m.thinkingMs >= 1000 ? `Thought for ${seconds(m.thinkingMs)}` : 'Thinking');
 
@@ -1102,21 +1135,22 @@ function thinkingEl(m, open) {
 }
 
 function messageEl(m, open = false) {
-  if (m.role === 'user') return h('div', { class: 'chat-msg is-user', dataset: { id: m.id } }, m.shown?.length ? shownEl(m, state.shown, goingOn()) : null, onlyPicture(m) ? null : h('div', { class: 'chat-text', text: m.content }));
+  if (m.role === 'user') return h('div', { class: 'chat-msg is-user', dataset: { id: m.id } }, m.shown?.length ? shownEl(m, state.shown, goingOn()) : null, m.files?.length ? filesEl(m, state.gone) : null, onlyPicture(m) || !m.content ? null : h('div', { class: 'chat-text', text: m.content }));
   const cls = ['chat-msg', 'is-assistant', m.pending ? 'is-pending' : '', m.label ? `is-${m.label}` : '', m.error ? 'is-error' : ''].join(' ');
   // The last piece is always there: the answer goes on in it.
-  const body = pieces(m).map(({ text, picture }) => [text.trim() ? markdownEl(document, text) : picture ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : null]);
+  const { view } = folded(m); // what it wrote between its looks into files stands folded with them
+  const body = pieces(view).map(({ text, picture }) => [text.trim() ? markdownEl(document, text) : picture ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : null]);
   const foot = [];
   if (m.pending && state.elsewhere.has(m.id)) foot.push(h('span', { class: 'muted', text: T.OTHER_TAB }));
-  else if (m.pending && !making(m)) foot.push(pendingEl(m)); // a picture's own row says it
+  else if (m.pending && !making(m)) foot.push(pendingEl(view)); // a picture's own row says it
   if (m.label === 'open' && !m.pending) foot.push(h('span', { class: 'wc-badge is-open', dataset: { tip: T.LABEL_TITLE.open }, text: T.LABEL_TEXT.open }));
   else if (m.label && !m.pending) foot.push(h('span', { class: `wc-badge is-${m.label}`, title: [T.LABEL_TITLE[m.label], T.PROOF_TEXT[m.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[m.label] }));
   if (Number.isSafeInteger(m.charge) && !m.pending && !m.direct) foot.push(h('span', { class: 'wc-charge tnum', text: `Charged ${fmtMicro(m.charge)}` }));
   if (m.evidence && !m.pending) foot.push(evidenceEl(m)); // of an answer that takes several requests: when all are there
   const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing && !m.why ? `${T.refusalText(m.error)} Nothing was sent.` : T.answerErrorText(m), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: T.stoppedText(m) }) : null;
   const silent = !m.pending && !m.error && m.thinking && !m.content.trim() && !m.pictures?.length ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
-  const early = m.atLength && !m.pending && !m.error ? h('p', { class: 'muted wc-early', role: 'note' }, T.AT_LENGTH_TEXT, canContinue(state.conv, m) ? [' ', h('button', { type: 'button', class: 'wc-link', onclick: goOn, text: T.CONTINUE })] : null) : null;
-  return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, body, silent, early, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
+  const early = earlyEl(m);
+  return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, looksEl(m, (t) => markdownEl(document, t)), body, silent, early, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
 }
 
 /** A picture in an answer: while it is made, when it is there, or why it is not. The one being made keeps its element (picture-motion.js). */
@@ -1163,11 +1197,19 @@ function picturePlace(w, high, ...inside) {
   return el;
 }
 
-/** On from where the answer reached its length: a message like any other; what is in the box stays there. */
-function goOn() {
+/** Under an answer that reached its length or its limit for reading: why it ended there, and under the last one the way on. */
+function earlyEl(m) {
+  const reading = readingEnd(m); // it goes on for both, where both were reached
+  if (!reading && !(m.atLength && !m.pending && !m.error)) return null;
+  const act = reading ? m === state.conv?.messages.at(-1) && [reading.button, reading.text] : canContinue(state.conv, m) && [T.CONTINUE, T.CONTINUE_TEXT];
+  return h('p', { class: 'muted wc-early', role: 'note' }, reading?.why ?? T.AT_LENGTH_TEXT, act ? [' ', h('button', { type: 'button', class: 'wc-link', onclick: () => goOn(act[1]), text: act[0] })] : null);
+}
+
+/** On from there: a message like any other; what is in the box stays there. */
+function goOn(text) {
   if (state.abort) return notice(T.STILL_ANSWERING);
-  if (direct()) return notice('Pick a chat model to go on.');
-  send({ text: T.CONTINUE_TEXT });
+  if (direct()) return notice(T.CHAT_MODEL_FIRST);
+  send({ text });
 }
 
 /** The same description once more: a new picture, at the price of one. */
@@ -1231,7 +1273,7 @@ function notice(text) {
 // ---- composer ---------------------------------------------------------------------------------------------------
 function composer() {
   return h('form', { id: 'composer', class: 'wc-composer', onsubmit: (ev) => { ev.preventDefault(); send(); } },
-    h('div', { id: 'attached', class: 'wc-attached', role: 'list', 'aria-label': T.ATTACHED, hidden: true }),
+    h('div', { id: 'attached', class: 'wc-attached', role: 'list', 'aria-label': T.ATTACHED, hidden: true }, h('span', { id: 'attached-pictures', role: 'none' }), h('span', { id: 'attached-files', role: 'none' })),
     h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onpaste: (ev) => { if (attachFiles(pastedFiles(ev.clipboardData))) ev.preventDefault(); }, oninput: () => renderSight(picked()) /* a long text takes the room of older pictures */, onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
     h('div', { class: 'wc-controls' },
       h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onpointerdown: touched, onkeydown: (ev) => { if (ev.key !== 'Tab') touched(); }, onchange: async (ev) => { if (!await choose(ev.target.value)) return; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } }),
@@ -1241,70 +1283,136 @@ function composer() {
       h('span', { id: 'spent', class: 'wc-spent tnum mo-yield' }),
       attachButton({ files: attachFiles }),
       h('button', { id: 'send', type: 'submit', class: 'btn-gold btn-sm', text: 'Send' })),
-    h('p', { id: 'attach-note', class: 'wc-err', role: 'alert', hidden: true }),
+    h('div', { id: 'attach-note', class: 'wc-err', role: 'alert', hidden: true }),
     h('p', { id: 'sight', class: 'wc-dearer', role: 'status', hidden: true }),
+    h('p', { id: 'files-line', class: 'wc-dearer is-quiet', role: 'status', hidden: true }),
     h('p', { id: 'no-funds', class: 'wc-dearer', role: 'status', hidden: true }),
     h('p', { id: 'unavailable', class: 'wc-dearer', role: 'status', hidden: true }),
     h('p', { id: 'dearer', class: 'wc-dearer', role: 'status', hidden: true }));
 }
 
-// ---- pictures a person sends (sight.js, sight-view.js) --------------------------------------------------------------
-/** There is a model that can be used now and sees: only then this page takes a picture; else a pasted or dropped file goes the browser's own way. */
+// ---- files and pictures a person sends (files.js, file-view.js; sight.js, sight-view.js) ------------------------------
+/** There is a model that can be used now and sees: only then this page takes a picture. */
 const someoneSees = () => state.offerings.some((o) => o.available && seesNow(o));
 const sightLimits = () => { const off = picked(); return seesNow(off) ? off.sees : LIMITS; };
 /** The ids of the pictures of the open conversation that a model that sees gets with it. */
 const goingOn = () => (state.conv ? going(state.conv.messages, state.shown, sightLimits()) : new Set());
+let attachSaid = { why: [], all: false }; // why some were not attached; all: every note is open
 function sayAttach(text) {
-  const p = $('#attach-note');
-  if (!p) return;
-  if (text === null) p.replaceChildren();
-  else if (![...p.children].some((el) => el.textContent === text)) p.append(h('span', { text }));
-  p.hidden = !p.childElementCount;
+  if (text === null) attachSaid = { why: [], all: false };
+  else if (!attachSaid.why.includes(text)) attachSaid.why.push(text);
+  renderNotes();
 }
-/** → whether the files are taken. Also while a model that does not see is picked: then the line below the box asks (R-V11). */
-function attachFiles(files) {
-  if (!files.length || !state.session || !someoneSees()) return false;
-  agree(null); // it was about the pictures before this one
-  state.draft.add(files);
+/** Under the box: why some were not attached, then what is missing of those that are. Two at once, the rest behind a word. */
+function renderNotes() {
+  const box = $('#attach-note');
+  if (!box) return;
+  const { shown, more } = firstNotes([...attachSaid.why.map((text) => ({ text })), ...(state.fileDraft?.notes ?? []).map((text) => ({ text, class: 'is-quiet' }))], attachSaid.all);
+  const key = JSON.stringify([shown, more]);
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  const list = h('div', { class: 'wc-notes', tabindex: '-1' }, shown.map((x) => h('span', x)));
+  box.replaceChildren(list, ...(more ? [h('button', { type: 'button', class: 'wc-link', onclick: () => { attachSaid.all = true; renderNotes(); $('#attach-note .wc-notes').focus(); }, text: more })] : []));
+  box.hidden = !shown.length;
+}
+/** → whether they are taken. Pictures also while a model that does not see is picked: then the line below the box asks (R-V11). folders: the names of those that were dropped. */
+function attachFiles(files, folders = []) {
+  if ((!files.length && !folders.length) || !state.session) return false;
+  sayAttach(null);
+  const pictures = someoneSees() ? files.filter(isPictureFile) : [];
+  if (pictures.length) agree(null); // it was about the pictures before these
+  state.draft.add(pictures);
+  state.fileDraft.add(files.filter((f) => !pictures.includes(f)));
+  for (const name of folders) sayAttach(NOT.folder(name));
   $('#prompt').focus();
   return true;
 }
-function startSight() {
-  state.draft = createDraft({ row: $('#attached'), changed: renderComposer, say: sayAttach, limits: sightLimits });
+function startAttaching() {
+  const changed = () => { $('#attached').hidden = !state.draft.list.length && !state.fileDraft.any; renderNotes(); renderComposer(); };
+  state.fileDraft = createFileDraft({ cells: $('#attached-files'), files: state.files, changed, say: sayAttach });
+  state.draft = createDraft({ row: $('#attached-pictures'), changed, say: sayAttach, limits: sightLimits });
   const box = $('#view-chat');
   const over = (on) => $('#composer').classList.toggle('is-drop', on);
-  const files = (ev) => ev.dataTransfer?.types.includes('Files') && state.session && someoneSees();
+  const files = (ev) => ev.dataTransfer?.types.includes('Files') && state.session;
   box.addEventListener('dragover', (ev) => { if (!files(ev)) return; ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; over(true); });
   box.addEventListener('dragleave', (ev) => { if (!box.contains(ev.relatedTarget)) over(false); });
-  box.addEventListener('drop', (ev) => { over(false); if (files(ev) && attachFiles([...ev.dataTransfer.files])) ev.preventDefault(); });
+  box.addEventListener('drop', (ev) => {
+    over(false);
+    if (!files(ev)) return;
+    const all = [...ev.dataTransfer.items].filter((i) => i.kind === 'file').map((i) => ({ file: i.getAsFile(), folder: i.webkitGetAsEntry?.()?.isDirectory === true })).filter((x) => x.file);
+    if (attachFiles(all.filter((x) => !x.folder).map((x) => x.file), all.filter((x) => x.folder).map((x) => x.file.name))) ev.preventDefault();
+  });
+}
+let filesSaid = { key: null, at: null, word: null };
+/** What the files cost with the next message (R-F10, R-F8). Reckoned beside the page: the old words stay until the new ones are there. */
+function renderFilesLine(off) {
+  const { conv } = state;
+  const list = state.fileDraft.list;
+  const p = $('#files-line');
+  const show = (text, details = null) => {
+    if (p.textContent !== (text ?? '')) p.textContent = text ?? '';
+    p.hidden = !text;
+    const cap = $('#cap'); // the details stand beside the limit, also once the line is gone
+    if (details) { cap.parentNode.dataset.tip = details; cap.setAttribute('aria-description', details); } else { delete cap.parentNode.dataset.tip; cap.removeAttribute('aria-description'); }
+  };
+  if (!off?.available || state.abort || (!state.fileDraft.any && !conv?.messages.some((m) => m.files?.length))) { filesSaid = { key: null, at: null, word: null }; return show(null); }
+  if (off.kind === 'picture') return show(state.fileDraft.any ? T.FILES_STAY : null);
+  const line = (word) => { const goes = word?.above ? picturesGo(off) : null; return aboveLine(word, goes?.n ? goes : null); };
+  const at = `${conv?.id} ${off.id} ${off.price_in}`;
+  const typed = typedRoom($('#prompt').value);
+  const key = JSON.stringify([at, conv?.messages.length, list.map((f) => f.id), typed]);
+  if (filesSaid.key !== key) {
+    filesSaid = { key, at, word: filesSaid.at === at ? filesSaid.word : null };
+    const messages = [...(conv?.messages ?? []), { role: 'user', content: '', files: list }];
+    const used = answeredSince(conv?.messages ?? [], (m) => m.files?.length).map(({ id, goes }) => ({ model: state.offerings.find((o) => o.id === id), goes })).filter((x) => x.model);
+    state.files.line((say, o) => turns(messages, pictureMode(state.api.images(), o.off, wantPictures()), null, { say, read: o.read }), messages, off, { attached: list.length > 0, used, typed }).catch(() => null).then((word) => {
+      if (filesSaid.key !== key) return;
+      filesSaid.word = word;
+      renderSight(off); // the pictures' part of it
+      show(line(word), word?.details);
+    });
+  }
+  show(line(filesSaid.word), filesSaid.word?.details);
 }
 /** The person's word that this model gets the text alone: for this conversation, until pictures go along again. */
 const agreed = () => (state.conv ?? state.pref).textOnly ?? null;
 function agree(id) { const at = state.conv ?? state.pref; if (id) at.textOnly = id; else delete at.textOnly; }
+/** The pictures that go along with the next message: how many, what they cost at most, how many of the oldest no longer go; null: none. */
+function picturesGo(off) {
+  if (!off?.available || !seesNow(off)) return null;
+  const waiting = state.draft.list.filter((x) => x.kept);
+  const have = new Map([...state.shown, ...waiting.map((x) => [x.id, x.kept])]);
+  const next = going([...(state.conv?.messages ?? []), { shown: waiting, content: $('#prompt').value }], have, off.sees);
+  const out = [...goingOn()].filter((id) => !next.has(id)).length;
+  if (!next.size) return out ? { n: 0, micro: 0, out } : null;
+  return { n: next.size, micro: pictureCost(off, [...next].map((id) => have.get(id))), out, again: pictureMode(state.api.images(), off, wantPictures()) === 'tool' };
+}
 /** What there is to say of the pictures before the next message is sent. ask: nothing goes until the person has chosen (R-V11). null: there are none. */
 function sightWord(off) {
   const waiting = state.draft.list.filter((x) => x.kept);
   if (!off?.available || (!state.draft.list.length && !state.conv)) return null;
   const now = goingOn();
   if (seesNow(off)) {
-    const have = new Map([...state.shown, ...waiting.map((x) => [x.id, x.kept])]);
-    const next = going([...(state.conv?.messages ?? []), { shown: waiting, content: $('#prompt').value }], have, off.sees);
-    const out = [...now].filter((id) => !next.has(id)).length;
-    if (!next.size && !out) return null;
-    const cost = next.size && T.SIGHT_COST(next.size, upTo(pictureCost(off, [...next].map((id) => have.get(id)))), pictureMode(state.api.images(), off, wantPictures()) === 'tool');
-    return { key: 'goes', text: [cost, out && T.SIGHT_OUT(out)].filter(Boolean).join(' ') };
+    const goes = picturesGo(off);
+    // One line of cost: with files it is theirs. Less than a tenth of a cent is not said.
+    const cost = goes?.n && goes.micro >= WORTH_SAYING && !filesSaid.word?.parts?.cost && T.SIGHT_COST(goes.n, upTo(goes.micro), goes.again);
+    const text = [cost, goes?.out && T.SIGHT_OUT(goes.out)].filter(Boolean).join(' ');
+    return text ? { key: 'goes', text } : null;
   }
   const makes = off.kind === 'picture'; // it gets the text of one message, never the conversation
   if (!waiting.length && (makes || !now.size)) return null;
   const name = modelName(off);
   if (agreed() === off.id) return { key: `alone ${off.id}`, text: T.TEXT_ALONE(name) };
-  const why = makes ? 'makes' : isOpen(off) ? 'open' : state.saw.has(off.id) || state.conv?.sight === off.id ? 'now' : 'never';
+  const why = makes ? 'makes' : state.saw.has(off.id) || state.conv?.sight === off.id ? 'now' : 'never';
   const back = [state.conv?.sight, state.sawLast].map((id) => state.offerings.find((o) => o.id === id)).find((o) => o?.available && seesNow(o)) ?? null;
   const other = back ? 'back' : someoneSees() ? 'other' : '';
   return { key: `${why} ${off.id} ${other} ${back?.id}`, ask: true, text: T.NO_SIGHT[why](name), back, other };
 }
 function renderSight(off) {
-  $('#attach').hidden = !someoneSees();
+  const name = someoneSees() ? T.ATTACH_BOTH : T.ATTACH;
+  const attach = $('#attach button');
+  if (attach.title !== name) { attach.title = name; attach.setAttribute('aria-label', name); }
+  $('#attach').hidden = !state.session || off?.kind === 'picture';
   if (seesNow(off)) state.sawLast = off.id;
   const p = $('#sight');
   const word = sightWord(off);
@@ -1424,8 +1532,9 @@ function renderComposer() {
   btn.textContent = busy ? 'Stop' : 'Send';
   btn.type = busy ? 'button' : 'submit';
   btn.onclick = busy ? () => state.abort?.abort() : null;
+  renderFilesLine(off); // first: it says the cost of both
   const ask = renderSight(off);
-  btn.disabled = !busy && (out || ask || state.draft.reading);
+  btn.disabled = !busy && (out || ask || state.draft.reading || state.fileDraft.reading);
   btn.classList.toggle('mo-wait', !busy); // while a person dictates Send waits, Stop does not
 }
 
@@ -1559,14 +1668,16 @@ async function sendNow(again, wrote) {
   const ta = $('#prompt');
   const text = again?.text ?? ta.value.trim();
   const waiting = again ? [] : state.draft.list;
-  if (!text && !waiting.length) return;
+  const off = picked();
+  const drawing = off?.kind === 'picture';
+  const attached = again || drawing ? [] : state.fileDraft.list; // the picture model gets words alone: they stay in the box
+  if (!text && !waiting.length && !attached.length) return;
   if (state.gw.state === 'checking' || !state.catalogRead) { // just opened: goes out by itself in a moment
     state.sendLater = { conv: state.conv?.id, open: state.pref.open };
     return notice(T.SEND_SOON);
   }
   if (state.gw.state !== 'verified') return notice(T.gatewayCheckText(state.gw.code));
   if (opening) return; // another conversation was clicked: the text stays in the box, for that one
-  const off = picked();
   if (!off) return notice('Pick a model first.');
   if (!off.available) return; // the line beside the box says why; the text stays
   if (!kindAgreed(state.conv, off, state.pref.pickedIn === state.conv?.id)) { // the last look, whatever led here: the text stays
@@ -1574,12 +1685,20 @@ async function sendNow(again, wrote) {
     renderComposer();
     return notice(T.NOT_PICKED_HERE);
   }
-  if (waiting.some((x) => x.reading) || (!again && sightWord(off)?.ask)) return; // the line beside the box asks; what is written stays
-  if (!text && !seesNow(off)) return sayAttach(T.WRITE_FIRST); // only pictures, for a model that gets the text alone
+  if (waiting.some((x) => x.reading) || (!again && !drawing && state.fileDraft.reading) || (!again && sightWord(off)?.ask)) return; // the line beside the box asks; what is written stays
+  if (!text && !attached.length && !seesNow(off)) return sayAttach(T.WRITE_FIRST); // only pictures, for a model that gets the text alone
   if (isOpen(off) && !saidYes()) return 'send';
-  const drawing = off.kind === 'picture';
+  if (attached.length) {
+    const { conv: was, session: who } = state;
+    const lost = await state.files.missing(attached); // deleted in another tab, or the browser made room: nothing goes without it
+    if (state.abort || opening || state.conv !== was || state.session !== who || state.fileDraft.list.length !== attached.length || ta.value.trim() !== text || picked() !== off) return; // something else was done meanwhile
+    if (lost.length) {
+      state.fileDraft.without(lost.map((f) => f.id));
+      return sayAttach(T.FILES_LOST(lost.map((f) => f.name)));
+    }
+  }
   if (drawing && text.length > PROMPT_MAX) return notice(T.PROMPT_TOO_LONG(PROMPT_MAX));
-  const conv = state.conv ?? newConv(text || T.A_PICTURE);
+  const conv = state.conv ?? newConv(text || (attached[0]?.name ?? T.A_PICTURE));
   delete state.pref.textOnly;
   if (seesNow(off)) delete conv.textOnly;
   state.conv = conv;
@@ -1591,6 +1710,7 @@ async function sendNow(again, wrote) {
   for (const x of waiting) have.set(x.id, x.kept);
   state.abort = new AbortController();
   if (waiting.length) state.draft.take();
+  if (attached.length) { state.fileDraft.take(); state.files.taken(attached); }
   sayAttach(null);
   const sent = act();
   renderComposer();
@@ -1599,8 +1719,9 @@ async function sendNow(again, wrote) {
   const status = () => { // the dots' own element is left alone, so their animation runs on
     const el = shown()?.querySelector('.wc-pending');
     if (!el) return;
-    el.querySelector('.wc-doing').textContent = pendingWord(live);
-    el.querySelector('.wc-time').textContent = pendingTime(live);
+    const { view } = folded(live);
+    el.querySelector('.wc-doing').textContent = pendingWord(view);
+    el.querySelector('.wc-time').textContent = pendingTime(view);
   };
   const follow = (fn) => { fn(); if (following) toEnd(); };
   // Thinking comes in thousands of small pieces: written at most ten times a second, always onto the one text node.
@@ -1616,15 +1737,23 @@ async function sendNow(again, wrote) {
   };
   let started = false;
   const had = new Set(conv.messages.map((m) => m.id));
-  /** The pictures of this message are kept before it is sent: the conversation first, so that none lies there without one. */
+  let given = !attached.length;
+  const giveFiles = async () => {
+    if (given) return;
+    given = true;
+    await state.files.sent(attached, conv.id).catch(() => { notice(T.FILES_NOT_KEPT); });
+  };
+  /** The pictures and files of this message are kept with it before it is sent: the conversation first, so that none lies there without one. */
   const keepShown = async (reply) => {
     await holdAnswer(reply.id);
     if (!await keep(conv).catch(() => true)) return; // deleted in another tab meanwhile: said when the answer ends
     try { for (const x of waiting) await state.pictures.put({ id: x.id, convId: conv.id, accountId: session.account_id, at: Date.now(), type: x.type, bytes: x.bytes }); } catch { notice(T.SIGHT_NOT_KEPT); }
+    await giveFiles();
   };
   const pending = state.chat[drawing ? 'sendPicture' : 'send']({
     conv, offering: off, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(),
     shown: waiting.map(({ id, type, w, h: high, name }) => ({ id, type, w, h: high, name })),
+    attached,
     refusedOnce: waiting.some((x) => x.refusedIn === conv.id),
     sightOf: (messages) => readShown(messages, have),
     beforeSight: keepShown,
@@ -1654,7 +1783,7 @@ async function sendNow(again, wrote) {
         status();
       }
       const target = [...(el?.querySelectorAll('.chat-text') ?? [])].at(-1);
-      if (target) { if (!target.classList.contains('is-md')) target.classList.add('is-md'); streamInto(target, tailOf(reply)); }
+      if (target) { if (!target.classList.contains('is-md')) target.classList.add('is-md'); streamInto(target, tailOf(folded(reply).view)); }
       if (following) toEnd();
     },
   });
@@ -1675,6 +1804,7 @@ async function sendNow(again, wrote) {
   clearTimeout(thinkTimer);
   for (const m of conv.messages) if (m.refused) state.wrote.add(m.id); // so that the mark is kept on a message from before too
   await keep(conv).catch(() => { /* said below */ });
+  await giveFiles(); // whatever came of it: the message stands in the conversation with them, or takes them back below
   state.abort = null;
   if (state.session !== session) { // signed out meanwhile: keep the text in its own history, touch nothing on screen
     await keep(conv).catch(() => { /* there is nobody to tell */ });
@@ -1696,11 +1826,15 @@ async function sendNow(again, wrote) {
   let undone = []; // the pictures of the message that is taken back: what was kept of them goes, after the conversation is kept without it
   const undo = async () => { if (undone.length) await state.pictures.remove(undone).catch(() => { /* with the conversation */ }); };
   // The model went away before it answered, takes no pictures now, or waits for the person's yes: the text and its pictures go back to the box
-  if (nothingCame(reply, waiting.length > 0) && !ta.value && !state.draft.list.length && here()) {
+  if (nothingCame(reply, waiting.length > 0) && !ta.value && !state.draft.list.length && !state.fileDraft.any && here()) {
     takenBack = true;
     ta.value = text;
     undone = waiting.map((x) => x.id);
     if (waiting.length) state.draft.back(waiting, { refusedIn: reply.error === 'picture_refused' && !reply.why ? conv.id : null });
+    if (attached.length) {
+      await state.files.back(attached).catch(() => { /* found before the next sending */ });
+      state.fileDraft.back(attached);
+    }
     for (const id of wrote) state.dropped.add(id);
     conv.messages = conv.messages.filter((m) => !state.dropped.has(m.id));
     notice(T.replyRefusal(reply));
@@ -1731,6 +1865,7 @@ async function sendNow(again, wrote) {
   await save(conv, { quiet: takenBack });
   await undo();
   await readShown(conv.messages, have); // another tab may have sent some meanwhile
+  await readGone(conv);
   renderThread();
   renderComposer();
   renderTop();

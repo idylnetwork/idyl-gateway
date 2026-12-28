@@ -426,7 +426,7 @@
       ]
     }
   ],
-  "_comment_sees": "R-V1, R-V5: the routes whose model takes pictures people send, with the most tokens a picture can count (sightTokens). Set after the paid live test of each route on 2026-12-27: never counted above this, the picture truly seen, two in the right order, the proof as with text. Such a route is still closed until the operator opens it. sees_max_side: Tinfoil refuses 4096 x 4096 for Inkling and takes 3500 x 3500, so a longer side is refused before anything is held. Without sees: glm-5.3, gpt-oss-120b and qwen2.5-7b do not see; a model that is not private never gets a picture.",
+  "_comment_sees": "R-V1, R-V5: the routes whose model takes pictures people send, with the most tokens a picture can count (sightTokens). Set after the paid live test of each route on 2026-12-27: never counted above this, the picture truly seen, two in the right order, the proof as with text. Such a route is still closed until the operator opens it. sees_max_side: Tinfoil refuses 4096 x 4096 for Inkling and takes 3500 x 3500, so a longer side is refused before anything is held. The models that are not private take pictures too (R-O6, 2026-12-28), measured the same way that day: every one of them sees, sixteen pictures of one request arrive in their order, and the one yes to such models covers pictures. Without sees: glm-5.3, gpt-oss-120b and qwen2.5-7b do not see.",
   "_comment_routes": "The provider module's route ids (the AcceptedList v1 routes), exact model ids only, never a provider's alias. No cost price here: a route carrying provider_price refuses boot (route_price_in_config). A route here that no offering names is never served. Whenever a route is added, add its cost price to IDYL_PROVIDER_PRICES and the private prices file (R-C1). context_window: the provider's figure, the smaller one where it contradicts itself. reasoning_effort true and tools: only as a live test of that route showed (services/provider-tee/bin/live-routes.mjs).",
   "routes": [
     {
@@ -716,7 +716,13 @@
         "high",
         "max"
       ],
-      "context_window": 1048576
+      "context_window": 1048576,
+      "sees": {
+        "cell": 28,
+        "least": 16,
+        "most": 8192,
+        "extra": 8
+      }
     },
     {
       "id": "outside:kimi-k3.1-pro-abliterated",
@@ -727,7 +733,13 @@
         "high",
         "max"
       ],
-      "context_window": 1048576
+      "context_window": 1048576,
+      "sees": {
+        "cell": 28,
+        "least": 1,
+        "most": 16731,
+        "extra": 40
+      }
     },
     {
       "id": "outside:deepseek-v4.1-flash-abliterated",
@@ -742,7 +754,13 @@
         "max"
       ],
       "context_window": 1048576,
-      "abort_bills_all": true
+      "abort_bills_all": true,
+      "sees": {
+        "cell": 4096,
+        "least": 1024,
+        "most": 1024,
+        "extra": 0
+      }
     },
     {
       "id": "outside:deepseek-v4.1-flash-abliterated-fast",
@@ -757,7 +775,13 @@
         "max"
       ],
       "context_window": 1048576,
-      "abort_bills_all": true
+      "abort_bills_all": true,
+      "sees": {
+        "cell": 4096,
+        "least": 1024,
+        "most": 1024,
+        "extra": 0
+      }
     },
     {
       "id": "outside:qwen4-35b-abliterated",
@@ -771,7 +795,13 @@
         "max"
       ],
       "context_window": 1048576,
-      "abort_bills_all": true
+      "abort_bills_all": true,
+      "sees": {
+        "cell": 32,
+        "least": 256,
+        "most": 16384,
+        "extra": 8
+      }
     },
     {
       "id": "outside:kimi-k3.1-pro",
@@ -785,7 +815,13 @@
         "max"
       ],
       "context_window": 1048576,
-      "abort_bills_all": true
+      "abort_bills_all": true,
+      "sees": {
+        "cell": 28,
+        "least": 1,
+        "most": 16731,
+        "extra": 40
+      }
     },
     {
       "id": "outside:kimi-3.1-pro-fast",
@@ -797,7 +833,13 @@
         "max"
       ],
       "context_window": 1048576,
-      "abort_bills_all": true
+      "abort_bills_all": true,
+      "sees": {
+        "cell": 28,
+        "least": 1,
+        "most": 16731,
+        "extra": 40
+      }
     },
     {
       "id": "outside:deepseek-v4.1-flash-1214",
@@ -812,10 +854,16 @@
         "max"
       ],
       "context_window": 1048576,
-      "abort_bills_all": true
+      "abort_bills_all": true,
+      "sees": {
+        "cell": 4096,
+        "least": 1024,
+        "most": 1024,
+        "extra": 0
+      }
     }
   ],
-  "_comment_open_provider": "Models that are not private (grade open): they run at an outside provider without an enclave, which can read the text; IDYL's gateway still cannot. host: the only name such a request goes to, over ordinary TLS. consent_version: the day of the warning a person agrees to once per account before the first use; without that yes every request to these models is refused before anything is sent. Their offerings stand last in the catalog, hold only routes of this provider and share none with the others. abort_bills_all: on such a route the provider goes on writing after a stop and bills it (measured 2026-12-26), so the answer is read to its end and charged whole; on the others a stop ends the answer and only what was written is billed.",
+  "_comment_open_provider": "Models that are not private (grade open): they run at an outside provider without an enclave, which can read the text and see the pictures; IDYL's gateway still cannot. host: the only name such a request goes to, over ordinary TLS. consent_version: the day of the warning a person agrees to once per account before the first use; without that yes every request to these models is refused before anything is sent. Their offerings stand last in the catalog, hold only routes of this provider and share none with the others. abort_bills_all: on such a route the provider goes on writing after a stop and bills it (measured 2026-12-26), so the answer is read to its end and charged whole; on the others a stop ends the answer and only what was written is billed.",
   "open_provider": {
     "host": "api.refuseless.com",
     "consent_version": "2026-12-26"

@@ -1,0 +1,13 @@
+{
+  "name": "idyl-files-vendor",
+  "private": true,
+  "type": "module",
+  "description": "Pins of the libraries bundled into parts.js, pdf.js and cmaps.js (build.mjs). Not shipped.",
+  "dependencies": {
+    "@zip.js/zip.js": "2.29.0",
+    "papaparse": "5.7.2",
+    "pdfjs-dist": "6.5.438",
+    "saxes": "6.0.0"
+  },
+  "devDependencies": { "core-js": "3.51.0", "esbuild": "0.28.2", "sax": "1.2.4" }
+}

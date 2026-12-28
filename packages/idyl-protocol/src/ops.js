@@ -165,6 +165,8 @@ export const PROOF_GRADES = Object.freeze(['e2e', 'relay']);
 export const GRADES = Object.freeze([...PROOF_GRADES, 'open']);
 /** The first version that knows the grade `open`: an older client is never shown an offering of it, nor served a record of one (R-O12). */
 export const OPEN_SINCE = 23;
+/** The version since which such an offering may say `sees` (R-O6, 2026-12-28): a client of v0.25 refuses a whole catalog that has it there. */
+export const OPEN_SEES_SINCE = 26;
 /** The routes of a catalog offering (v0.4); [] from an older gateway (unknown, not "none"). */
 export const routesOf = (offering) => (Array.isArray(offering?.routes) ? offering.routes : []);
 // Opaque route id: lower-case ASCII letters, digits and '-', 1-64, naming no provider or provider product. False
@@ -214,6 +216,7 @@ const OfferingShape = T.obj({
   charged_after_stop: T.opt(T.lit(true)),
   // v0.25: the model takes pictures now (sight.js), on a route that would serve this account at no more than the price shown.
   // cell, least, most, extra: the bound of sightTokens; the rest: the limits of one request. Absent = no pictures.
+  // Since v0.26 with min_grade open too (OPEN_SEES_SINCE).
   sees: T.opt(T.obj({ cell: T.int(1, 4096), least: T.int(1, 1_000_000), most: T.int(1, 1_000_000), extra: T.int(0, 1_000_000), max_side: T.int(1), max_pictures: T.int(1), max_bytes: T.int(1) })),
   // v0.14: which request fields that depend on the route (ROUTE_PARAMS) a request may use now; another is bad_request.
   route_params: T.opt(T.arr(T.oneOf(...ROUTE_PARAMS), 8)),
@@ -232,7 +235,7 @@ const Offering = (v, p) => {
   OfferingShape(v, p);
   if (v.price_cached !== undefined && v.price_cached > v.price_in) throw new ProtocolError('bad_request', `${p}.price_cached: above price_in`);
   if (v.unavailable_reason !== undefined && v.available) throw new ProtocolError('bad_request', `${p}.unavailable_reason: the offering is available`);
-  if (v.sees && (v.sees.least > v.sees.most || v.min_grade === 'open')) throw new ProtocolError('bad_request', `${p}.sees: least above most, or an open offering (R-V1)`);
+  if (v.sees && v.sees.least > v.sees.most) throw new ProtocolError('bad_request', `${p}.sees: least above most`);
   if (v.charged_after_stop && v.min_grade !== 'open') throw new ProtocolError('bad_request', `${p}.charged_after_stop: only in an open offering`);
   if (v.tools_mode !== undefined && v.tools !== (v.tools_mode === 'native')) throw new ProtocolError('bad_request', `${p}.tools: must equal tools_mode === 'native'`);
   if (v.reasoning_efforts) {
@@ -459,6 +462,7 @@ export function resultFor(op, d, proto) {
   // A client that cannot say that IDYL's own token has no room left today is not offered it then: it would show an address for it.
   if (op === 'topup.networks' && proto < 20) for (const n of out?.networks ?? []) n.assets = n.assets.filter((a) => !['account', 'all'].includes(a.own?.day.used));
   if (op === 'catalog' && proto < OPEN_SINCE && Array.isArray(out?.offerings)) out.offerings = out.offerings.filter((o) => o.min_grade !== 'open'); // R-O12
+  if (op === 'catalog' && proto < OPEN_SEES_SINCE) for (const o of out?.offerings ?? []) if (o.min_grade === 'open') delete o.sees;
   for (const f of fieldsAbove(op, proto)) walk(out, f.path, (o, k) => { if (!Array.isArray(o)) delete o[k]; });
   return out;
 }
@@ -469,6 +473,7 @@ export function checkResult(op, d, { proto = PROTOCOL_MINOR } = {}) {
     walk(d, f.path, (o, k) => { if (!Array.isArray(o) && Object.hasOwn(o, k)) throw new ProtocolError('bad_request', `result(${op}): ${f.path.join('.')} is v0.${f.since}, the client is v0.${proto}`); });
   }
   if (op === 'catalog' && proto < OPEN_SINCE && Array.isArray(d?.offerings) && d.offerings.some((o) => o?.min_grade === 'open')) throw new ProtocolError('bad_request', `result(catalog): grade open is v0.${OPEN_SINCE}, the client is v0.${proto}`);
+  if (op === 'catalog' && proto < OPEN_SEES_SINCE && Array.isArray(d?.offerings) && d.offerings.some((o) => o?.min_grade === 'open' && o.sees !== undefined)) throw new ProtocolError('bad_request', `result(catalog): sees on grade open is v0.${OPEN_SEES_SINCE}, the client is v0.${proto}`);
   const shape = Object.hasOwn(RESULTS, String(resultOf(op))) ? RESULTS[resultOf(op)] : null;
   if (!shape) throw new ProtocolError('unknown_op', `result of unknown op ${String(op).slice(0, 64)}`);
   return check(shape, d, `result(${op})`);

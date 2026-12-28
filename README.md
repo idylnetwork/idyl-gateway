@@ -16,6 +16,7 @@ How to check it: [VERIFY.md](VERIFY.md). Labels used in code comments (R-G8, G4,
 | `packages/idyl-verify` | The client library: it checks the gateway's attestation before sending anything and seals every request to the attested key. |
 | `packages/idyl-broker` | The encrypted API for your own programs: a small local server that looks like OpenAI's, checks the gateway and seals every request to it. |
 | `packages/idyl-openai` | The translation between OpenAI's format and IDYL's protocol, used by the gateway and the broker. |
+| `packages/idyl-files` | Attached files: what reads them in the web chat, on your own device, before anything is sent. `vendor/` holds the libraries it uses; `vendor/build.mjs` rebuilds them from pinned sources. |
 | `deploy/gateway-tee`, `deploy/anchor-tee` | Everything needed to rebuild the container images byte for byte (`build-image.mjs`) and to recompute the hash the confidential VM measures (`release-entry.mjs`). |
 | `tools/verify` | `idyl-verify-cli`: fetches a gateway's attestation, rebuilds the image, and compares. |
 

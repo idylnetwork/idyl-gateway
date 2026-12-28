@@ -28,9 +28,6 @@ export function openProviderOf(config, now = Date.now()) {
   return { host: v.host, consentVersion: v.consent_version, oldestConsent: oldest ?? null };
 }
 
-const isText = (c) => c === null || c === undefined || typeof c === 'string' || (Array.isArray(c) && c.every((p) => p?.type === 'text' && typeof p.text === 'string'));
-/** R-O6: an open offering takes nothing but text, also as a tool's result. */
-export const onlyText = (messages) => messages.every((m) => isText(m.content));
 /** The place of the first picture in the messages, not looked at, or null. */
 export function pictureIn(messages) {
   for (const [i, m] of messages.entries()) {

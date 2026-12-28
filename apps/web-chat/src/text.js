@@ -74,6 +74,7 @@ export const REFUSAL_TEXT = Object.freeze({
   busy: 'IDYL could not take in a message this large right now. You were not charged. Send it again in a moment.', // v0.25: no room for it, or it came in too slowly; not yet approved
   // pictures as input (v0.25, R-V7); not yet approved
   no_sight: 'This model can’t read pictures at the moment, so your message was not passed on to it. You were not charged.',
+  files_unread: 'An attached file could not be read in this browser, so your message was not sent. You were not charged.',
   picture_refused: 'IDYL’s gateway could not use a picture that went along, so your message was not passed on to the model. You were not charged.',
   in_progress: 'This request is still being answered.',
   envelope_expired: 'The request took too long to reach IDYL, or this device’s clock is wrong. Check its date and time, then try again.',
@@ -148,8 +149,19 @@ export const PICTURE_NOT_KEPT = 'This browser could not keep the picture. Downlo
 export const PICTURE_GONE = 'This picture is not kept in this browser any more.';
 /** Pictures a person sends (sight.js). None of these texts is approved yet. */
 export const SEES = 'Sees pictures';
-export const ATTACH = 'Attach pictures';
-export const ATTACHED = 'Attached pictures';
+export const ATTACH = 'Attach files';
+export const ATTACH_BOTH = 'Attach files and pictures';
+export const ATTACHED = 'Attached';
+export const ATTACHED_FILES = 'Attached files';
+export const READING = (share) => `Reading ${Math.floor(100 * share)}%`;
+export const FILE_AGAIN = (name) => `“${name}” is attached already.`;
+export const FILE_NOTE = (name, note) => `“${name}”: ${note}`;
+export const FILES_NOT_KEPT = 'This browser could not keep your files with this conversation. Attach them again if you need them later.';
+export const FILE_GONE = 'Not kept in this browser any more';
+export const FILES_LOST = (names) => `${names.map((n) => `“${n}”`).join(', ')} ${names.length === 1 ? 'is' : 'are'} not kept in this browser any more. Attach ${names.length === 1 ? 'it' : 'them'} again.`;
+export const FILES_STAY = 'This model makes a picture from your words alone. The attached files stay here for your next message to another model.';
+export const FILES_GIVEN_UP = (names) => `${names.map((n) => `“${n}”`).join(', ')} ${names.length === 1 ? 'was' : 'were'} not read to the end. Attach ${names.length === 1 ? 'it' : 'them'} again.`;
+export const CHAT_MODEL_FIRST = 'Pick a chat model first. This one only makes pictures.';
 export const A_PICTURE = 'Picture';
 export const PREPARING = (name) => `Preparing ${name}`;
 export const REMOVE = 'Remove';
@@ -167,7 +179,6 @@ export const SIGHT_NOT_KEPT = 'This browser could not keep your picture. It is g
 export const NO_SIGHT = Object.freeze({
   never: (name) => `${name} can’t see pictures.`,
   now: (name) => `${name} can’t read pictures at the moment.`,
-  open: (name) => `${name} is not private, so it gets no pictures.`,
   makes: (name) => `${name} only makes pictures. It can’t see yours.`,
 });
 export const WITHOUT_PICTURES = 'Send without pictures';

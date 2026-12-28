@@ -6,7 +6,7 @@
 // facts and no evidence, and api.js never puts this provider through G4 or any other one through here.
 // chat(): one POST on a connection of its own; no redirect is followed; streaming; the count is the provider's own.
 //
-// What is sent (R-O5): the messages (roles, texts, thinking, tool calls and their results), the tools' definitions, the settings and IDYL's key. No account, no salt of the account (cache-salt.js),
+// What is sent (R-O5): the messages (roles, texts, pictures where the route sees, thinking, tool calls and their results), the tools' definitions, the settings and IDYL's key. No account, no salt of the account (cache-salt.js),
 // no `user`, no header of the client. Known limit (decided 2026-12-26): so the provider's prompt cache is one for all of our users
 // on a key, and a cached count can tell one that another sent the same beginning. A salt per account would let the provider put
 // one account's messages together, which is worse here.
@@ -15,6 +15,7 @@ import { pqRequest, readBody, spkiSha256, BEFORE_WRITE_CODES } from '../pq-trans
 import { CheckFailed, ProviderError, TransportError } from '../errors.js';
 import { upstreamBody, readChatStream, httpError, unreachableError, reportResponse } from '../openai-stream.js';
 import { refusalCode } from '../balance.js';
+import { sightMessages } from '../sight.js';
 import { EFFORTS, PROOF, TRANSPORT } from '../constants.js';
 
 const NOTHING_BILLED = { input_tokens: 0, output_tokens: 0 };
@@ -70,8 +71,8 @@ export function connectPublic(u, { signal, timeoutMs = TRANSPORT.CONNECT_TIMEOUT
 /** The named fields of an object, those it has. */
 const pick = (o, names) => Object.fromEntries(names.filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
 
-/** Only what R-O5 names. api.js has refused anything but text before. */
-function bodyOf(req, upstream) {
+/** Only what R-O5 names. A picture only on a route that sees, checked once more, and never in a tool's result (sightMessages). */
+function bodyOf(req, upstream, route) {
   const no = (why) => new ProviderError('rejected', NOTHING_BILLED, why);
   const withFunction = (x, names, own, why) => {
     if (x === null || typeof x !== 'object' || x.function === null || typeof x.function !== 'object') throw no(why);
@@ -81,11 +82,9 @@ function bodyOf(req, upstream) {
     const thought = m.reasoning_content ?? m.reasoning;
     const calls = m.tool_calls ?? undefined;
     if (calls !== undefined && !Array.isArray(calls)) throw no('tool_call');
-    const texts = Array.isArray(m.content) && m.content.every((p) => p?.type === 'text' && typeof p.text === 'string');
-    if (m.content != null && typeof m.content !== 'string' && !texts) throw no('not_text'); // R-V1: never a picture to a provider that reads it
     return {
       role: m.role,
-      content: Array.isArray(m.content) ? m.content.map((p) => ({ type: 'text', text: p.text })) : m.content,
+      content: m.content,
       ...(typeof thought === 'string' ? { reasoning_content: thought } : {}),
       ...(calls ? { tool_calls: calls.map((c) => withFunction(c, ['id', 'type'], ['name', 'arguments'], 'tool_call')) } : {}),
       ...pick(m, ['tool_call_id']),
@@ -95,7 +94,7 @@ function bodyOf(req, upstream) {
   const effort = req.reasoning_effort;
   if (effort !== undefined && !EFFORTS.includes(effort)) throw no('effort');
   const only = {
-    messages: req.messages.map(messageOf),
+    messages: sightMessages(req, route).map(messageOf),
     ...(req.tools ? { tools: req.tools.map((t) => withFunction(t, ['type'], ['name', 'description', 'parameters', 'strict'], 'tools')) } : {}),
     ...pick(req, SETTINGS),
   };
@@ -126,9 +125,9 @@ export function createModule({ host, connect = connectPublic } = {}) {
       return { handle: { upstream: route.upstream_model } };
     },
 
-    chat(handle, req, signal, { key, onResponse, onSend }) {
+    chat(handle, req, signal, { key, onResponse, onSend, route }) {
       return (async function* () {
-        const body = bodyOf(req, handle.upstream);
+        const body = bodyOf(req, handle.upstream, route);
         let res;
         const writeMs = () => {
           try {

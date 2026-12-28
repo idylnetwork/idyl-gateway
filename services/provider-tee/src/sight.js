@@ -5,14 +5,17 @@
 import { SIGHT, checkSight, sightPart, sightTokens } from '../../../packages/idyl-protocol/src/sight.js';
 import { ProviderError } from './errors.js';
 
-/** The encryption to these covers a picture (R-V1): Phala's seals the whole content of a message, Tinfoil's TLS ends at the attested key. */
-const COVERED = ['phala', 'tinfoil'];
+/**
+ * The providers that may get a picture. To the first two the encryption covers it (R-V1): Phala's seals the whole content of a message,
+ * Tinfoil's TLS ends at the attested key. The last one reads everything (grade `open`): the person said yes to that once, for pictures too (R-O6, 2026-12-28).
+ */
+const TAKES = ['phala', 'tinfoil', 'outside'];
 const whole = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max;
 /** Whether the `sees` of a route in the config is one, or absent. `sees_max_side`: the longest side this provider takes, where it is less than R-V4. */
 export function seesOk({ provider, kind, sees, sees_max_side: side }) {
   if (side !== undefined && !(sees !== undefined && whole(side, 1, SIGHT.MAX_SIDE))) return false;
   if (sees === undefined) return true;
-  return COVERED.includes(provider) && kind === undefined && !!sees && typeof sees === 'object' && Object.keys(sees).sort().join() === 'cell,extra,least,most' &&
+  return TAKES.includes(provider) && kind === undefined && !!sees && typeof sees === 'object' && Object.keys(sees).sort().join() === 'cell,extra,least,most' &&
     whole(sees.cell, 1, 4096) && whole(sees.most, 1, 1_000_000) && whole(sees.least, 1, sees.most) && whole(sees.extra, 0, 1_000_000);
 }
 

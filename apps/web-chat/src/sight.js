@@ -4,6 +4,7 @@
 //   along with every following message (R-V10). In place of one that does not go stands GONE_LINE: its bytes are not here any more,
 //   the oldest were taken out before a limit is passed, or the model does not see (R-V11). A file's name never leaves this browser.
 import { SIGHT, readPicture, sightTokens } from '../../../packages/idyl-protocol/src/sight.js';
+import { filesBytes } from '../../../packages/idyl-files/src/bytes.js';
 
 /** A message with only a picture has this text (R-V9): stored and sent, not shown. An older page can go on with it. */
 export const SEE_TEXT = 'See the picture.';
@@ -27,8 +28,8 @@ function textBytes(m) {
   return texts.get(m)[1];
 }
 
-/** Whether this model takes pictures now. Never one that is not private (R-O6), whatever a catalog says. */
-export const seesNow = (o) => Boolean(o?.sees) && o.min_grade !== 'open';
+/** Whether this model takes pictures now, as the catalog says; one that is not private too (R-O6, 2026-12-28). */
+export const seesNow = (o) => Boolean(o?.sees);
 export const shownIn = (messages) => messages.flatMap((m) => m.shown ?? []);
 export const onlyPicture = (m) => Boolean(m.shown?.length) && m.content === SEE_TEXT;
 
@@ -49,9 +50,10 @@ export function kept(type, bytes) {
 export function going(messages, have, { max_side, max_pictures, max_bytes } = LIMITS) {
   let on = [];
   let room = MAX_REQUEST_BYTES - BESIDE_ALL;
+  const files = { used: 0, seen: new Set() };
   if (!shownIn(messages).length) return new Set();
   for (const m of messages) {
-    room -= textBytes(m);
+    room -= textBytes(m) + filesBytes(m.files, files);
     const mine = m.refused ? [] : (m.shown ?? []).map((p) => p.id).filter((id) => have.get(id) && Math.max(have.get(id).width, have.get(id).height) <= max_side);
     on.push(...mine);
     const sum = (of) => on.reduce((n, id) => n + of(have.get(id).size), 0);

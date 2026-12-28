@@ -13,9 +13,14 @@
 //     per_answer pictures and that many steps and two more, whatever the model asks for.
 //   - Pictures the person sends (sight.js): only to a model that sees, checked before anything is sent (checkSight, R-V7), and counted
 //     with the catalog's bound. What does not go along is a line of text in its place (R-V10, R-V11).
+//   - Files (files.js): read in this browser. A model gets them whole, or a description and the tools to read parts; each look is a step
+//     of the answer, within what reading may cost. At the limit the answer ends, and what was read goes along with the next message.
 // One turn at a time per conversation.
 import { createPictureAssembler } from '../../../packages/idyl-protocol/src/pictures.js';
 import { checkSight } from '../../../packages/idyl-protocol/src/sight.js';
+import { bytesOf } from '../../../packages/idyl-files/src/bytes.js';
+import { LOOKS_IN_ANSWER } from '../../../packages/idyl-files/src/limits.js';
+import { definitions, isFileTool, lookLine } from '../../../packages/idyl-files/src/tools.js';
 import { isOpen } from './model-info.js';
 import { TOOL_NAME, SYSTEM_TEXT, TOOL_RESULT, pictureMode, pictureTool, pictureArgs, resultFor, addToolCalls, cleanCalls, stepMessages, earlierAnswer, earlierPictures, madeIn } from './pictures.js';
 import { SEE_TEXT, contentOf, fits, going, seesNow } from './sight.js';
@@ -39,11 +44,17 @@ export function dearerThan(conv, off) {
 /** The levels a model takes (catalog v0.8), [] when none. */
 export const effortsOf = (o) => (o?.reasoning_effort === false ? [] : Array.isArray(o?.reasoning_efforts) ? o.reasoning_efforts : o?.reasoning_effort === true ? ['low', 'medium', 'high'] : []);
 
-/** Earlier turns as the model gets them: user turns and whole assistant answers (no failed or empty ones, unless a picture came of it). mode: pictureMode(). sight: { have: Map id → sight.js kept(), limits }, null: this model sees no pictures. */
-export function turns(messages, mode = null, sight = null) {
+/** An answer that reached the limit for reading before it said anything. */
+const READ_ONLY_SO_FAR = 'I have read this much so far.';
+/**
+ * Earlier turns as the model gets them: user turns and whole assistant answers (no failed or empty ones, unless a picture came of it). mode: pictureMode(). sight: { have: Map id → sight.js kept(), limits }, null: this model sees no pictures.
+ * say(text, files): a message's text with its files. read: of an answer that reached the limit for reading, the looks that stand before the rest of its text (idyl-files readBefore).
+ */
+export function turns(messages, mode = null, sight = null, { say = (text) => text, read = null } = {}) {
   const on = sight ? going(messages, sight.have, sight.limits) : new Set();
-  const kept = messages.filter((m) => typeof m.content === 'string' && (m.role === 'user' || (m.role === 'assistant' && ((!m.error && m.content) || madeIn(m).length))));
-  const out = kept.flatMap((m) => (m.role === 'assistant' && madeIn(m).length ? (mode === 'tool' ? earlierAnswer(m) : [{ role: 'assistant', content: m.content.trim() ? m.content : 'Here it is.' }]) : [{ role: m.role, content: contentOf(m, sight?.have, on) }]));
+  const kept = messages.filter((m) => typeof m.content === 'string' && (m.role === 'user' || (m.role === 'assistant' && ((!m.error && m.content) || madeIn(m).length || read?.get(m)))));
+  const looked = ({ steps, rest }) => [...steps.flatMap((s) => stepMessages(s.text, s.calls, s.results)), { role: 'assistant', content: rest || READ_ONLY_SO_FAR }];
+  const out = kept.flatMap((m) => (m.role === 'assistant' && read?.get(m) && !madeIn(m).length ? looked(read.get(m)) : m.role === 'assistant' && madeIn(m).length ? (mode === 'tool' ? earlierAnswer(m) : [{ role: 'assistant', content: m.content.trim() ? m.content : 'Here it is.' }]) : [{ role: m.role, content: contentOf(m.role === 'user' ? { ...m, content: say(m.content, m.files) } : m, sight?.have, on) }]));
   const system = mode === 'tool' ? '' : [SYSTEM_TEXT[mode], earlierPictures(kept)].filter(Boolean).join(' ');
   return system ? [{ role: 'system', content: system }, ...out] : out;
 }
@@ -77,7 +88,7 @@ export const kindAgreed = (conv, offering, pickedHere) => !conv?.messages.length
  * The model went away before it gave anything, or takes no pictures now, or the person has yet to say yes to it (R-O4), and nothing was charged:
  * the message is taken back, its text and its pictures return to the box. pictures: it has some; then also when there was no room for it.
  */
-export const nothingCame = (reply, pictures = false) => (['no_route', 'provider_check_failed', 'consent_required', 'no_sight', 'picture_refused'].includes(reply?.error) || (pictures && reply?.error === 'busy')) && !reply.content && !reply.pictures && !(reply.charge > 0);
+export const nothingCame = (reply, pictures = false) => (['no_route', 'provider_check_failed', 'consent_required', 'no_sight', 'picture_refused', 'files_unread'].includes(reply?.error) || (pictures && reply?.error === 'busy')) && !reply.content && !reply.pictures && !(reply.charge > 0);
 
 /** The conversation's last answer reached its length and has text to go on from. */
 export const canContinue = (conv, m) => m.atLength === true && !m.pending && !m.error && Boolean(m.content.trim()) && conv?.messages.at(-1) === m;
@@ -88,11 +99,12 @@ const TASK_GONE = new Set(['unknown_task', 'task_closed']);
 const capOf = (v) => (v === NO_LIMIT ? null : v);
 
 /**
- * createChat({ gateway, credential: () => cred|null, now })
- *   .send({ conv, offering, text, effort, images, shown, refusedOnce, sightOf, beforeSight, onDelta, onThinking, onPicture, beforePicture, keepPicture }) → the reply message (also appended to conv.messages)
+ * createChat({ gateway, credential: () => cred|null, files, now })
+ * files: createFiles() (files.js), for the files of the messages
+ *   .send({ conv, offering, text, effort, images, shown, attached, refusedOnce, sightOf, beforeSight, onDelta, onThinking, onPicture, beforePicture, keepPicture }) → the reply message (also appended to conv.messages)
  *   conv: { id, messages: [], capMicro (number|'none'), taskId?, gwCap?, spentMicro? } (mutated; the caller saves it)
  */
-export function createChat({ gateway, credential, now = Date.now, newId = () => globalThis.crypto.randomUUID() }) {
+export function createChat({ gateway, credential, files = null, now = Date.now, newId = () => globalThis.crypto.randomUUID() }) {
   const busy = new Set();
 
   async function openTask(conv, cred) {
@@ -217,29 +229,52 @@ export function createChat({ gateway, credential, now = Date.now, newId = () => 
     }
   }
 
+  /** One look into the attached files → { text, room }; null: stopped. */
+  async function lookInto({ reply, look, signal, onPicture }, c, at) {
+    if (isFileTool(c.name)) Object.assign(reply, { looking: lookLine(c.name, c.arguments, look.files), lookingFrom: now() });
+    onPicture(reply);
+    const got = await look.look(c.name, c.arguments, { signal, at }).catch(() => null);
+    delete reply.looking;
+    delete reply.lookingFrom;
+    if (look.seen.looks.length) Object.assign(reply, look.seen);
+    onPicture(reply);
+    return got;
+  }
+
   /** What came of a step's calls, in their order; one after the other. */
-  async function runCalls(calls, ctx) {
+  async function runCalls(calls, ctx, own) {
     const said = [];
+    const looked = []; // for each call: what a look gave, null: it was for a picture
+    const at = ctx.reply.content.length;
     for (const c of calls) {
-      const args = c.name === TOOL_NAME ? pictureArgs(c.arguments, ctx.images) : null;
-      if (c.name !== TOOL_NAME) said.push(TOOL_RESULT.no_tool);
+      if (ctx.look && !(c.name === TOOL_NAME && ctx.draws)) { // a tool that is not there too: its answer is a request like any other
+        const got = await lookInto(ctx, c, at) ?? { text: TOOL_RESULT.lost, room: 0 };
+        said.push(got.text);
+        looked.push(got);
+        continue;
+      }
+      looked.push(null);
+      const args = c.name === TOOL_NAME && ctx.draws ? pictureArgs(c.arguments, ctx.images) : null;
+      if (c.name !== TOOL_NAME || !ctx.draws) said.push(TOOL_RESULT.no_tool);
       else if (!args) said.push(TOOL_RESULT.bad_call);
       else if ((ctx.reply.pictures?.length ?? 0) >= ctx.images.per_answer) said.push(TOOL_RESULT.limit);
       else if (ctx.signal?.aborted) said.push(TOOL_RESULT.lost);
       else said.push(await draw({ ...ctx, args }));
     }
+    ctx.look?.step(own.trim(), calls, looked, at, { pictures: ctx.reply.pictures?.length });
     return said;
   }
 
   /** images, wantPictures: the catalog's `images`, and this person's own switch. onPicture(reply): one began, came or failed. beforePicture(reply): keeps the conversation before a picture is paid for. keepPicture(picture, bytes).
    *  shown: the pictures of this message, as they are kept with it. sightOf(messages) → Map id → sight.js kept(), asked only when the model sees. beforeSight(reply): keeps them, before the message is sent.
+   *  attached: the records of the files of this message (files.js add).
    *  refusedOnce: it was refused before with some of them; if it is again, the pictures before it are taken for the cause (R-V7). */
-  async function send({ conv, offering, text, effort = null, images = null, wantPictures = true, shown = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
+  async function send({ conv, offering, text, effort = null, images = null, wantPictures = true, shown = [], attached = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
     busy.add(conv.id);
-    const user = { id: newId(), role: 'user', content: text || (shown.length ? SEE_TEXT : text), at: now(), ...(shown.length ? { shown } : {}) };
+    const user = { id: newId(), role: 'user', content: text || (shown.length ? SEE_TEXT : text), at: now(), ...(shown.length ? { shown } : {}), ...(attached.length ? { files: attached } : {}) };
     conv.messages.push(user);
     const open = isOpen(offering);
     const reply = { id: newId(), role: 'assistant', content: '', offering: offering.id, ...(open ? { open } : {}), pending: true, at: now() };
@@ -248,14 +283,22 @@ export function createChat({ gateway, credential, now = Date.now, newId = () => 
       const mode = pictureMode(images, offering, wantPictures);
       const talk = conv.messages.slice(0, -1);
       const have = seesNow(offering) && talk.some((m) => m.shown?.length) ? await sightOf(talk) : null;
-      const messages = turns(talk, mode, have && { have, limits: offering.sees });
+      const sight = have && { have, limits: offering.sees };
+      let messages;
+      let look = null;
+      let goes = 0;
+      if (files && talk.some((m) => m.files?.length)) {
+        try { ({ turns: messages, look, goes } = await files.answer((say, o) => turns(talk, mode, sight, { say, ...o }), talk, offering, { signal })); } catch { if (!signal?.aborted) return fail(reply, 'files_unread', true); }
+        if (signal?.aborted) { await beforeSight(reply); return Object.assign(fail(reply, 'stopped', true), { label: 'cut' }); } // the message stays, with its files
+        if (goes) reply.goes = goes; // what the line above the box said of it
+      } else messages = turns(talk, mode, sight);
       let pictures;
       try { pictures = checkSight(messages); } catch (e) { return Object.assign(fail(reply, 'picture_refused', true), { why: e?.why }); }
       if (pictures.length && !fits(messages)) return Object.assign(fail(reply, 'picture_refused', true), { why: 'room' }); // this message's own: older ones have made room
-      if (shown.length) await beforeSight(reply);
+      if (shown.length || attached.length) await beforeSight(reply);
       if (pictures.length) conv.sight = offering.id;
       const params = {};
-      if (mode === 'tool') params.tools = [pictureTool(images)];
+      if (mode === 'tool' || look) params.tools = [...(mode === 'tool' ? [pictureTool(images)] : []), ...(look ? definitions() : [])];
       const payload = { offering: offering.id, messages, max_price: priceNow(offering) };
       conv.price = { offering: offering.id, ...payload.max_price };
       const levels = effortsOf(offering);
@@ -266,11 +309,12 @@ export function createChat({ gateway, credential, now = Date.now, newId = () => 
         if (level) params.reasoning_effort = level;
       }
       if (Object.keys(params).length) payload.params = params;
-      const lastStep = mode === 'tool' ? images.per_answer + 1 : 0;
+      const lastStep = (mode === 'tool' ? images.per_answer + 1 : 0) + (look ? LOOKS_IN_ANSWER + 1 : 0);
       for (let step = 0; ; step++) {
         const thoughtBefore = reply.thinkingMs ?? 0;
         let started = false; // the answer itself, not blank lines before the thinking
         let thinkingFrom = null;
+        let from = reply.content.length; // this step's own text
         const thought = (ms) => { reply.thinkingMs = thoughtBefore + ms; };
         const r = await request(conv, cred, signal, (task_id) => {
           payload.task_id = task_id;
@@ -280,6 +324,7 @@ export function createChat({ gateway, credential, now = Date.now, newId = () => 
         }, async (it, end) => {
           // The model's thinking is shown and kept beside the answer; it is never sent back as part of the conversation.
           await readFrames(it, end, (d) => {
+            if (step && from === reply.content.length && from && !/\s$/.test(reply.content) && !/^\s/.test(d) && reply.pictures?.at(-1)?.at !== from) { d = `\n\n${d}`; from += 2; } // after a look: a paragraph of its own
             if (!started && d.trim()) {
               started = true;
               if (thinkingFrom) thought(now() - thinkingFrom);
@@ -318,19 +363,24 @@ export function createChat({ gateway, credential, now = Date.now, newId = () => 
         }
         const atLength = whole && end.finish === 'length'; // its last call may be half: none is run
         if (atLength) reply.atLength = true;
-        const calls = whole && !atLength && step < lastStep ? cleanCalls(end.calls, newId) : [];
-        if (!calls.length) return reply;
-        const from = reply.stepFrom ?? 0;
-        const said = await runCalls(calls, { conv, cred, reply, images, signal, onPicture, beforePicture, keepPicture });
+        const { usage, charge } = end.settlement ?? {};
+        look?.counted({ charge: end.settlement ? Number(charge) || 0 : null, tokensIn: usage?.tokens_in || null, tokensOut: usage?.tokens_out ?? null, bytes: look ? bytesOf(JSON.stringify(messages)) : 0 });
+        let calls = whole && !atLength && step < lastStep ? cleanCalls(end.calls, newId) : [];
+        if (look) calls = look.follow(calls); // at the limit for reading the answer ends here
+        if (!calls.length) {
+          if (look?.short) reply.limit = true;
+          if (look && (look.short || atLength)) reply.read = look.steps; // goes along with the next message
+          return reply;
+        }
+        const own = reply.content.slice(from);
+        const said = await runCalls(calls, { conv, cred, reply, images, draws: mode === 'tool', look, signal, onPicture, beforePicture, keepPicture }, own);
         const lost = reply.pictures?.find((p) => p.error === 'auth_failed');
         if (lost) return fail(reply, 'auth_failed', false);
         if (signal?.aborted) return Object.assign(reply, { error: 'stopped', label: 'cut' });
-        messages.push(...stepMessages(reply.content.slice(from), calls, said));
-        reply.stepFrom = reply.content.length;
+        messages.push(...stepMessages(own, calls, said));
       }
     } finally {
       reply.pending = false;
-      delete reply.stepFrom;
       busy.delete(conv.id);
     }
   }

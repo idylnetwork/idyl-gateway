@@ -3,13 +3,14 @@
 import { h, fmtMicro } from './dom.js';
 import { prepareSight, SightError } from './sight-prepare.js';
 import { readPicture } from '../../../packages/idyl-protocol/src/sight.js';
+import { kindByName } from '../../../packages/idyl-files/src/kinds.js';
 import { kept, seesNow } from './sight.js';
 import * as T from './text.js';
 
 const NS = 'http://www.w3.org/2000/svg';
-/** Outline icons on a 24 x 24 grid: a picture, an eye, a cross. */
+/** Outline icons on a 24 x 24 grid: a paperclip, an eye, a cross. */
 const ICONS = {
-  picture: ['M6 4.5h12a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5H6A2.5 2.5 0 0 1 3.5 17V7A2.5 2.5 0 0 1 6 4.5z', 'M4 17l4.6-4.8 3.4 3.4 3.2-3.2 5 5', 'M9 8.2a.9.9 0 1 0 0 1.8.9.9 0 0 0 0-1.8z'],
+  clip: ['M18.8 11.5l-7.9 7.9a5.2 5.2 0 0 1-7.3-7.3l8.7-8.7a3.6 3.6 0 0 1 5.1 5.1l-8.7 8.6a1.9 1.9 0 0 1-2.6-2.6l7.8-7.8'],
   eye: ['M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z', 'M12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z'],
   cross: ['M7 7l10 10M17 7L7 17'],
 };
@@ -27,21 +28,23 @@ export const sightMark = (o) => (seesNow(o) ? h('span', { class: 'wc-sees', role
 /** The most something costs, for the eye: two digits that count, rounded up. */
 export const upTo = (micro) => { const step = 10 ** Math.max(0, String(Math.ceil(micro)).length - 2); return fmtMicro(Math.ceil(micro / step) * step); };
 
-/** The button in the message box. files: takes what was chosen. */
+/** The one button in the message box, for files and pictures. files: takes what was chosen. */
 export function attachButton({ files }) {
-  const input = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp', multiple: true, hidden: true, onchange: () => { files([...input.files]); input.value = ''; } });
-  return h('span', { id: 'attach', class: 'wc-attach mo-yield', hidden: true }, h('button', { type: 'button', 'aria-label': T.ATTACH, title: T.ATTACH, onclick: () => input.click() }, icon('picture')), input);
+  const input = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { files([...input.files]); input.value = ''; } });
+  return h('span', { id: 'attach', class: 'wc-attach mo-yield', hidden: true }, h('button', { type: 'button', 'aria-label': T.ATTACH, title: T.ATTACH, onclick: () => input.click() }, icon('clip')), input);
 }
 
-/** The files of a paste; none when it is a text: a word processor puts a picture of it beside the text. A copied file brings its name as text. */
+/** A file that is for the pictures' list. An SVG is a text. */
+export const isPictureFile = (f) => String(f?.type).startsWith('image/') && !kindByName(f.name);
+/** The files of a paste; no picture when it is a text: a word processor puts a picture of it beside the text. A copied file brings its name as text. */
 export function pastedFiles(data) {
   const files = [...(data?.files ?? [])];
   const text = data?.getData('text/plain').trim();
-  return text && !files.some((f) => text.includes(f.name)) ? [] : files;
+  return text && !files.some((f) => text.includes(f.name)) ? files.filter((f) => !isPictureFile(f)) : files;
 }
 
 /**
- * The pictures of the message being written: [{ id, name, reading } | { id, name, type, w, h, bytes, kept }]. Files are made ready one after the
+ * The pictures of the message being written, in `row`, their part of the row that they share with the files: [{ id, name, reading } | { id, name, type, w, h, bytes, kept }]. Files are made ready one after the
  * other, each in its place. say(sentence): why one was not attached. limits(): of this gateway.
  */
 export function createDraft({ row, changed, say, limits, newId = () => globalThis.crypto.randomUUID() }) {
@@ -52,10 +55,9 @@ export function createDraft({ row, changed, say, limits, newId = () => globalThi
     const at = [...row.children].findIndex((el) => el.dataset.sight === id);
     say(null);
     put(list.filter((x) => x.id !== id));
-    (row.children[Math.min(at, list.length - 1)]?.querySelector('button') ?? row.parentElement.querySelector('textarea')).focus({ preventScroll: true });
+    (row.children[Math.min(at, list.length - 1)]?.querySelector('button') ?? row.closest('form').querySelector('textarea')).focus({ preventScroll: true });
   };
   function draw() {
-    row.hidden = !list.length;
     const had = new Map([...row.children].map((el) => [el.dataset.sight, el]));
     row.replaceChildren(...list.map((x) => {
       const old = had.get(x.id);
@@ -86,7 +88,6 @@ export function createDraft({ row, changed, say, limits, newId = () => globalThi
     get reading() { return list.some((x) => x.reading); },
     add(files) {
       if (!files.length) return;
-      say(null);
       const room = Math.max(0, limits().max_pictures - list.length);
       const news = files.slice(0, room).map((file) => ({ id: newId(), name: file.name || T.A_PICTURE, reading: true, file }));
       if (files.length > room) say(T.SIGHT_WHY.count);

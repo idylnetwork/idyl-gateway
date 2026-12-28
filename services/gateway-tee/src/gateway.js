@@ -62,7 +62,7 @@ import { createRouteSpeed, sampleTokens } from './route-speed.js';
 import { createFastCheck } from './fast.js';
 import { blameOf, recordingOf } from './dictation.js';
 import { acceptedOf } from './terms.js';
-import { onlyText, pictureIn } from './open.js';
+import { pictureIn } from './open.js';
 
 const PROOFS = new Set(['valid', 'invalid', 'missing', 'channel_only']); // values a complete answer may carry (R-K1)
 const sha256hex = (b) => createHash('sha256').update(b).digest('hex');
@@ -575,13 +575,6 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     if (!offering) return refuseEarly(ctx, ERR.BAD_REQUEST);
     if (offering.min_grade === 'open') {
       if (P.requestProto(request) < P.OPEN_SINCE) return refuseEarly(ctx, ERR.BAD_REQUEST); // R-O12: to this client there is no such model
-      if (pictureIn(request.payload.messages)) return cannotSee(ctx); // R-V1, without a look
-      const odd = look(ctx);
-      if (odd) return odd;
-      if (!onlyText(request.payload.messages)) {
-        if (ctx.info) ctx.info.param = 'messages';
-        return refuseEarly(ctx, ERR.BAD_REQUEST);
-      }
       if (!saidYes(auth.open_consent)) return refuseEarly(ctx, ERR.CONSENT_REQUIRED);
     }
 
@@ -718,7 +711,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       let probe;
       let inputTokens = 0;
       const sight = ctx.pictures.length > 0;
-      const mayServe = (r) => r && (!sight || (r.sees && r.grade !== 'open')); // R-V1: with pictures, only routes that see are asked, counted and held for
+      const mayServe = (r) => r && (!sight || r.sees); // R-V1: with pictures, only routes that see are asked, counted and held for
       const length = wantedLength({ named: payload.max_tokens, offering, proto: P.requestProto(request), session: !ctx.plain && request.cred.kind === 'session', whole: ctx.whole });
       try {
         // R-B1 (ledger): our own input count (provider-tee's countInput; the route is picked after the reservation, so

@@ -1,0 +1,12 @@
+{
+  "name": "@idyl/files",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Attached files of IDYL Desktop and the web chat: reading them on the person's computer, and what a model gets of them. Rules: R-F1 to R-F16.",
+  "type": "module",
+  "license": "MIT",
+  "main": "src/index.js",
+  "exports": { ".": "./src/index.js", "./*": "./src/*" },
+  "engines": { "node": "^22.19.0 || >=24.0.0" },
+  "scripts": { "test": "node --test test/*.test.js", "vendor": "node vendor/build.mjs" }
+}

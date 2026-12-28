@@ -362,11 +362,11 @@ export const PROTOCOL_HAS_CONTEXT_WINDOW = (P.RESULT_FIELDS_SINCE?.catalog ?? []
 const supportedRouteParams = (now) => P.ROUTE_PARAMS.filter((p) => now.some((r) => !r.refused_params?.includes(p)));
 
 /**
- * R-V1, R-V12: whether a route takes this account's pictures now. Its model sees and its encryption covers a picture (`sees`, measured
- * config), it is not open, nothing switched pictures off there (`off`: losses or the operator, the ledger's), and they do not
+ * R-V1, R-V12: whether a route takes this account's pictures now. Its model sees and the provider may get a picture (`sees`, measured
+ * config; an open one too, R-O6), nothing switched pictures off there (`off`: losses or the operator, the ledger's), and they do not
  * pause after failures (R-V16). A route that was down is tried out with text first.
  */
-const takesPictures = (r, account, off) => !!r.sees && r.grade !== 'open' && r.sight_paused !== true && r.needs_probe !== true && !off?.(r, account);
+const takesPictures = (r, account, off) => !!r.sees && r.sight_paused !== true && r.needs_probe !== true && !off?.(r, account);
 /** R-V4: the longest side of a picture for this offering: the protocol's, or the least that a route of it takes (measured config). */
 export const largestSide = (o, allRoutes) => Math.min(P.SIGHT.MAX_SIDE, ...o.routes.map((id) => allRoutes.get(id)?.sees_max_side ?? P.SIGHT.MAX_SIDE));
 /** Catalog `sees` (v0.25): the bound of a picture over these routes, and the limits of a request; undefined when there is none. */

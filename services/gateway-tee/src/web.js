@@ -5,11 +5,11 @@
 //   - paths are the files' paths in the public source tree (/apps/web-chat/index.html, /packages/idyl-protocol/src/…):
 //     the bytes served are the released bytes, file for file, no build step;
 //   - GET and HEAD only; strong ETag = the file's sha256 (304 on If-None-Match); every response carries the hardening
-//     headers below, HTML also the CSP, whose only inline code is the import map, by hash;
+//     headers below, HTML also the CSP, whose only inline code is the import map, by hash, and the page's one worker a CSP of its own;
 //   - fail closed: a symlink, special file, unknown inline script, oversized tree or missing allow-listed file throws.
 //     No apps/web-chat/index.html at all → null (web chat off; the gateway serves as before).
 //   GET /v1/web-manifest → [{ path, sha256, bytes }] sorted by path, so anyone can compare with a release checkout.
-//   - Brotli: each compressible file is also compressed once at boot (quality 11, deterministic for a given Node),
+//   - Brotli: each compressible file is also compressed once at boot (quality 11, 9 above 1 MB; deterministic for a given Node),
 //     kept when smaller, and sent with content-encoding br to a browser that accepts it. The browser undoes it before
 //     anything runs, so the bytes it runs are still the manifest's; the br copy has its own ETag (RFC 9110 8.8.3).
 
@@ -22,10 +22,13 @@ export const WEB_INDEX = 'apps/web-chat/index.html';
 export const WEB_HOME = '/apps/web-chat/';
 export const WEB_MANIFEST_PATH = '/v1/web-manifest';
 // Served trees (every regular file under each, recursively) and single files.
-export const WEB_TREES = Object.freeze(['apps/web-chat', 'packages/idyl-protocol/src', 'packages/idyl-protocol/vendor']);
-export const WEB_SINGLE = Object.freeze(
-  ['client.js', 'g0.js', 'protocol.js', 'store.js', 'transport.js', 'quote-verifier.js', 'index.js', 'quote/dcap.js'].map((f) => `packages/idyl-verify/src/${f}`),
-);
+export const WEB_TREES = Object.freeze(['apps/web-chat', 'packages/idyl-protocol/src', 'packages/idyl-protocol/vendor', 'packages/idyl-files/src']);
+export const WEB_SINGLE = Object.freeze([
+  ...['client.js', 'g0.js', 'protocol.js', 'store.js', 'transport.js', 'quote-verifier.js', 'index.js', 'quote/dcap.js'].map((f) => `packages/idyl-verify/src/${f}`),
+  ...['parts.js', 'pdf.js', 'cmaps.js', 'LICENSES.txt'].map((f) => `packages/idyl-files/vendor/${f}`),
+]);
+/** The one worker of the page: it reads the files a person attaches, in the browser, and gets a policy without any connection. */
+export const WEB_WORKER = 'packages/idyl-files/src/web-worker.js';
 export const WEB_LIMITS = Object.freeze({ MAX_BYTES: 16 * 1024 * 1024, MAX_FILES: 1000 });
 // A file with any other extension is not served (and not loaded).
 export const CONTENT_TYPES = Object.freeze({
@@ -68,8 +71,12 @@ export const WEB_HEADERS = Object.freeze({
   'x-frame-options': 'DENY',
 });
 
-/** The HTML CSP: no inline code but the import maps, by hash; nothing from or to another origin. */
-export function cspOf(scriptHashes = []) {
+/**
+ * The HTML CSP: no inline code but the import maps, by hash; nothing from or to another origin; no worker. `reader`: the web chat's page,
+ * which may start one worker, WEB_WORKER: 'idyl-files' is the only maker of script addresses, and it gives that address whatever it is
+ * asked (packages/idyl-files/src/web-address.js, loaded first).
+ */
+export function cspOf(scriptHashes = [], { reader = false } = {}) {
   const scripts = ["'self'", ...scriptHashes.map((h) => `'sha256-${h}'`)].join(' ');
   return [
     "default-src 'none'",
@@ -80,12 +87,14 @@ export function cspOf(scriptHashes = []) {
     "connect-src 'self'",
     "base-uri 'none'",
     "form-action 'none'",
-    "worker-src 'none'",
+    `worker-src ${reader ? "'self'" : "'none'"}`,
     "frame-ancestors 'none'",
     "require-trusted-types-for 'script'",
-    "trusted-types 'none'",
+    `trusted-types ${reader ? 'idyl-files' : "'none'"}`,
   ].join('; ');
 }
+/** Of the worker: it loads its own modules from here and reaches nothing else, whatever a hostile file makes of a library in it. */
+export const WORKER_CSP = "default-src 'none'; script-src 'self'; connect-src 'none'; worker-src 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
 
 /**
  * The base64 sha256 of each inline import map of an HTML text. Any other inline <script> (no src), a script with both
@@ -173,9 +182,11 @@ export function loadWebFiles(root, { maxBytes = WEB_LIMITS.MAX_BYTES, maxFiles =
   }
   for (const e of files.values()) {
     const headers = { 'content-type': e.type, 'content-length': e.bytes.length, etag: `"${e.sha256}"`, vary: 'accept-encoding', ...WEB_HEADERS };
-    if (e.type.startsWith('text/html')) headers['content-security-policy'] = cspOf(importMapHashes(e.bytes.toString('utf8'), e.path));
+    if (e.type.startsWith('text/html')) headers['content-security-policy'] = cspOf(importMapHashes(e.bytes.toString('utf8'), e.path), { reader: e.path === WEB_INDEX });
+    if (e.path === WEB_WORKER) headers['content-security-policy'] = WORKER_CSP;
     e.headers = Object.freeze(headers);
-    const br = e.bytes.length >= BR_MIN && !/^image\/png/.test(e.type) ? brotliCompressSync(e.bytes, { params: { [Z.BROTLI_PARAM_QUALITY]: 11, [Z.BROTLI_PARAM_SIZE_HINT]: e.bytes.length } }) : null;
+    const quality = e.bytes.length > 1024 * 1024 ? 9 : 11; // the last tenth of a large file would add ten seconds to every start
+    const br = e.bytes.length >= BR_MIN && !/^image\/png/.test(e.type) ? brotliCompressSync(e.bytes, { params: { [Z.BROTLI_PARAM_QUALITY]: quality, [Z.BROTLI_PARAM_SIZE_HINT]: e.bytes.length } }) : null;
     if (br && br.length < e.bytes.length) {
       e.br = br;
       e.brHeaders = Object.freeze({ ...headers, 'content-length': br.length, 'content-encoding': 'br', etag: `"${e.sha256}.br"` });
