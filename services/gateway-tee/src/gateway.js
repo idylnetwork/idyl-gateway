@@ -734,15 +734,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       ctx.requestHash ??= P.requestHash(request); // R-K2. The API's: the dearest step for a large request, so not for one refused above
 
       // RouteCheck's G3 + R-C2, decided here so that the reservation holds the price of the route that will serve: one
-      // route (5.4), never dearer than the price the catalog shows this account at this moment, whatever the request asks
+      // route, never dearer than the price the catalog shows this account at this moment, whatever the request asks
       // for. native tool fields go only to a route that passes them natively (provider-tee's tools mode); none → no_route,
       // never a forward that provider-tee would refuse after the reservation.
       // E5: provider-tee shows a slow route down (and a half-open one down while its probe runs), so G3 skips it here.
       // A half-open route (provider-tee: needs_probe) is picked only when no other route passes: provider-tee's chat
-      // refuses a barred account or a second request for the probe slot with rejected {0,0}, and the ledger allows one
-      // forward per request (already_forwarded), so that refusal cannot be re-picked after markForwarded; avoiding it
-      // here serves the request on the other route. The gateway's own probes (probeCandidates) still
-      // bring such a route back.
+      // refuses a barred account or a second request for the probe slot with rejected {0,0}, and a request goes on to
+      // another route only after a provider's own refusal (R-P7, moveOn below); avoiding it here serves the request
+      // on the other route. The gateway's own probes (probeCandidates) still bring such a route back.
       // G3 runs on the real statuses (relay clause intact); the half-open route is dropped only afterwards
       const shown = shownPrice(offering, routes, account, choice);
       const params = P.ROUTE_PARAMS.filter((p) => probe[p] !== undefined);
@@ -766,6 +765,10 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       // v0.13 max_price: the highest price the client accepts, e.g. the one its page still shows. Above it: refused before
       // anything is reserved, at no charge.
       if (payload.max_price && dearer(price, payload.max_price)) return refuseEarly(ctx, ERR.PRICE_CHANGED);
+      // R-P7: where this request goes when `first` refuses it before a word and unbilled: a route that passes all `first` had to pass,
+      // up to `ceiling`. max_price is the yes to its price; it never makes an answer of the first route dearer (`shown` above).
+      const nextRoute = (first, ceiling) => pick({ params, ceiling, blocked: (o, r, a) => (r.id === first.id || tooLongFor(r) ? 'no' : (choice.blocked?.(o, r, a) ?? null)) });
+      const tooLongFor = (r) => Number.isSafeInteger(r.context_window) && inputTokens >= r.context_window && atLeast(probe, r.context_window) >= r.context_window;
 
       // Reserve. The ledger applies R-G8/I14 (known id), G1, G2 and G6 atomically, and resolves only after the anchor
       // recorded the reservation (R-G3.3). The state machine moves only once the answer is known, so a known id
@@ -786,27 +789,33 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       }
       // R-B3: the answer gets shorter where the window ends, then (in the ledger, in the tick that takes the money) where the money does
       const added = isOpen ? OPEN_ADDED_INPUT : 0;
-      const { first: max_tokens, then } = fitWindow(length, { window: route?.context_window ?? largest, bound: inputTokens + added, about: () => countAbout(route ?? offering.routes.map((id) => routes.get(id)).find(mayServe), probe, inputTokens) + added, atLeast: (enough) => atLeast(probe, enough) });
+      const fitted = (r) => fitWindow(length, { window: r?.context_window ?? largest, bound: inputTokens + added, about: () => countAbout(r ?? offering.routes.map((id) => routes.get(id)).find(mayServe), probe, inputTokens) + added, atLeast: (enough) => atLeast(probe, enough) });
+      const { first: max_tokens, then } = fitted(route);
+      const fitOf = (most) => ({ least: length.least, usual: Math.min(length.usual, most), shared: length.shared, places: ACCOUNT_CONCURRENT_REQUESTS });
       const res = await reserve(ctx, account, {
         offering_id: offering.id,
         input_tokens: inputTokens + added, // held only: our own count of an answer has none of it (R-B2)
         max_tokens,
-        fit: { least: length.least, usual: Math.min(length.usual, max_tokens), shared: length.shared, places: ACCOUNT_CONCURRENT_REQUESTS },
+        fit: fitOf(max_tokens),
         ...(sight ? { sight: true } : {}), // R-V6: its own rules for charge and loss
         prices: price, // fixed now and kept with the reservation: a route change or a restart never changes the charge
       });
       if (!res) return;
-      const upstream = buildUpstream(payload, res.max_tokens); // R-B1: max_tokens always sent upstream
+      const upstreamOf = (r, max_tokens) => {
+        const up = buildUpstream(payload, max_tokens); // R-B1: max_tokens always sent upstream
+        // a route that does not take a reasoning effort never receives one (provider-tee's route field; its modules
+        // would forward it to a model that may reject it)
+        if (r.reasoning_effort !== true) delete up.reasoning_effort;
+        // a level this model does not have is read as the nearest it has (an unknown word stays, and provider-tee refuses it)
+        else if (up.reasoning_effort !== undefined && r.reasoning_efforts?.length) up.reasoning_effort = P.nearestEffort(up.reasoning_effort, r.reasoning_efforts) ?? up.reasoning_effort;
+        return up;
+      };
 
       // RouteCheck: the route picked above, then G4 by provider-tee, bounded and raced with a client disconnect.
       fsm.to(S.RouteCheck);
       // R-P7: a route is up, but each waits after a provider's 429
       if (!route) return refuseReserved(ctx, rateLimitedOnly(offering, routes, account, choice) ? ERR.RATE_LIMITED : ERR.NO_ROUTE);
-      // a route that does not take a reasoning effort never receives one (provider-tee's route field; its modules
-      // would forward it to a model that may reject it)
-      if (route.reasoning_effort !== true) delete upstream.reasoning_effort;
-      // a level this model does not have is read as the nearest it has (an unknown word stays, and provider-tee refuses it)
-      else if (upstream.reasoning_effort !== undefined && route.reasoning_efforts?.length) upstream.reasoning_effort = P.nearestEffort(upstream.reasoning_effort, route.reasoning_efforts) ?? upstream.reasoning_effort;
+      const upstream = upstreamOf(route, res.max_tokens);
       let enclaves = null;
       try {
         enclaves = await bounded(() => providers.verify(route, { waitMs: RENEWAL_WAIT_MS }), t.providerCall, ac.signal);
@@ -834,7 +843,36 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       ctx.accountId = account.id; // provider-tee: chat's 5th argument picks the account's provider key (R-P4)
       // R-O4: taken back since the money was held; looked at once more directly before the first byte (forward's onSend)
       if (isOpen && !saidYes(ledger.openConsentOf(account.id))) return refuseReserved(ctx, ERR.NO_ROUTE);
-      return forward(ctx, offering, route, enclave, upstream, ac, abort, () => cutReason, then);
+      return forward(ctx, offering, route, enclave, upstream, ac, abort, () => cutReason, then, payload.max_price ? moveOn : null);
+
+      /**
+       * R-P7: the provider refused this request before a word and bills nothing. → { route, enclave, upstream, input_tokens }, the money
+       * moved to that route's price and its machine checked (G4), or null: it stays refused. Where only the price is in the way, the
+       * refusal names it (ctx.spare). Between the two nothing is with a provider: a crash or a person who leaves costs nothing.
+       */
+      async function moveOn(refused) {
+        routes = await bounded(() => routesMap(), t.providerCall, ac.signal);
+        const next = nextRoute(refused, payload.max_price);
+        if (!next) {
+          const dear = nextRoute(refused, null);
+          if (dear) ctx.spare = priceOf(offering, dear.id);
+          return null;
+        }
+        const { once } = fitted(next);
+        const held = await ledger.moveOn(requestId, { prices: priceOf(offering, next.id), max_tokens: once, fit: fitOf(once) }); // the money that price needs more is taken now
+        if (!held) return null;
+        ctx.forwarded = false;
+        const up = upstreamOf(next, held.max_tokens);
+        const entry = (await bounded(() => providers.verify(next, { waitMs: RENEWAL_WAIT_MS }), t.providerCall, ac.signal).catch(() => null))?.[0];
+        if (ctx.gone || ac.signal.aborted) return null; // gone: they left while the first route could still not be stopped (leave)
+        if (!entry) {
+          counters.inc('alert', 'provider_check_failure');
+          return null;
+        }
+        const counted = await bounded(() => providers.countInput(next, up), t.providerCall, ac.signal).catch(() => ctx.counted.input_tokens);
+        if (ac.signal.aborted) return null;
+        return { route: next, enclave: entry, upstream: up, input_tokens: counted };
+      }
     }
   }
 
@@ -897,18 +935,22 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     alert('tcb_grace');
   }
 
-  async function forward(ctx, offering, route, enclave, upstream, ac, abort, getCut, shorter = []) {
+  async function forward(ctx, offering, route, enclave, upstream, ac, abort, getCut, shorter = [], moveOn = null) {
     const { fsm, out, requestId } = ctx;
-    ctx.route = route;
-    ctx.routeAlias = publicRouteId(offering, route.id);
     ctx.offeringId = offering.id;
-    ctx.enclave = enclave;
-    if (ctx.info) ctx.info.grade = route.grade;
-    // markForwarded first: it makes "forwarded" durable for R-B4 (a) before the upstream POST.
-    // provider_key_id: the key provider-tee's pool assigns to this account (R-B6 reconciliation per key).
-    // provider-tee (R-B6): chat gets this same key id and refuses before the POST if a ban moved the account meanwhile,
-    // so the recorded id is always the key that was used.
-    ctx.providerKeyId = providers.keyIdFor?.(route, ctx.accountId) ?? null;
+    const take = (r, entry) => {
+      route = r;
+      ctx.route = r;
+      ctx.routeAlias = publicRouteId(offering, r.id);
+      ctx.enclave = entry;
+      if (ctx.info) ctx.info.grade = r.grade;
+      // markForwarded first: it makes "forwarded" durable for R-B4 (a) before the upstream POST.
+      // provider_key_id: the key provider-tee's pool assigns to this account (R-B6 reconciliation per key).
+      // provider-tee (R-B6): chat gets this same key id and refuses before the POST if a ban moved the account meanwhile,
+      // so the recorded id is always the key that was used.
+      ctx.providerKeyId = providers.keyIdFor?.(r, ctx.accountId) ?? null;
+    };
+    take(route, enclave);
     // A route that says when it sends (marksSend: it may still wait for a new session) calls it directly before the first byte, so
     // that a crash before then finds a request that was never forwarded (R-B4 a: refunded in full).
     let markError = null;
@@ -992,10 +1034,25 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
           // R-B3: refused as a request, before a word and at no cost, it may be for its length: if the person is still there, once more, with a smaller number, under the
           // same hold (answer-length.js). The money is held for the first number, which is never less.
           const less = [400, 413, 422].includes(e?.http) && !begun && !ctx.gone && !ac.signal.aborted && !(e.usage?.input_tokens > 0 || e.usage?.output_tokens > 0) ? shorter.find((n) => n < upstream.max_tokens) : undefined;
-          if (less === undefined) throw fromProvider(e);
+          // R-P7: a provider's limit, or not reached at all, before a word and with nothing billed (it said so): once more, to the next route
+          const goOn = less === undefined && (e?.code === 'rate_limited' || e?.unreachable === true) && !begun && !ctx.gone && !ac.signal.aborted && e.usage?.input_tokens === 0 && e.usage.output_tokens === 0 ? moveOn : null;
           shorter = [];
-          upstream = { ...upstream, max_tokens: less };
-          send(0); // the account's share of the provider's tokens a minute has this input already
+          moveOn = null; // R-P1: two POSTs at most, whatever the second is for
+          if (less !== undefined) {
+            upstream = { ...upstream, max_tokens: less };
+            send(0); // the account's share of the provider's tokens a minute has this input already
+            continue;
+          }
+          if (goOn) waited = true; // R-B3: one first-token time for the person; no route is slow that had a part of it, or said no at once
+          const next = await goOn?.(route).catch(() => null);
+          if (!next) throw fromProvider(e);
+          counters.inc('chat_refusal', chatRefusal(e));
+          take(next.route, next.enclave);
+          noteGrace(next.enclave);
+          upstream = next.upstream;
+          ctx.counted.input_tokens = next.input_tokens;
+          if (providers.marksSend?.(route) !== true) mark();
+          send(ctx.counted.input_tokens);
           continue;
         }
         if (step.done) {
@@ -1584,7 +1641,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     counters.inc('ended', ctx.fsm.state);
     log('request_end', { state: ctx.fsm.state, reason: code });
     return ctx.out.end([
-      { t: 'error', code, request_id: ctx.requestId },
+      { t: 'error', code, request_id: ctx.requestId, ...(ctx.spare && P.requestProto(ctx.request) >= P.FRAME_FIELDS_SINCE['error.spare'] ? { spare: ctx.spare } : {}) }, // v0.27, R-P7
       { t: 'settlement', final: true, ...settlementOut(ctx, { ...s, proof: null }) },
     ]);
   }

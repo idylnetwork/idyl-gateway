@@ -26,7 +26,7 @@ export function wantedLength({ named, offering, proto, session, whole = false })
 }
 
 /**
- * → { first, then }: the number to send, and what to send when the provider refuses it before a word (gateway.js forward: once, the
+ * → { first, then, once }: the number to send, and what to send when the provider refuses it before a word (gateway.js forward: once, the
  * first of `then` that is smaller). Providers refuse a request whose input and max_tokens together pass the window, and only they know
  * how many tokens the input is. `bound`: its certain upper bound, four times too high for English; `about()`: our estimate, a third too
  * low for some languages and five times too high for others; `atLeast(enough)`: its certain lower bound (all provider-tee count.js).
@@ -34,13 +34,15 @@ export function wantedLength({ named, offering, proto, session, whole = false })
  *          `before`, unless that is certain to be refused.
  *   then:  `before`, so what release 19 served is served whatever we estimate; where `before` itself was too much, what our estimate
  *          leaves, with an eighth or as in `first`. `least` at least.
+ *   once:  the number for a request that cannot be sent again when it is refused (R-P7, the second route): the lower one of the two guesses.
  */
 export function fitWindow({ wanted, before, least }, { window, bound, about, atLeast }) {
-  if (!Number.isSafeInteger(window) || bound + wanted <= window) return { first: wanted, then: [before] };
+  if (!Number.isSafeInteger(window) || bound + wanted <= window) return { first: wanted, then: [before], once: wanted };
   const n = Math.min(bound, about());
   const left = (input) => Math.max(least, window - Math.min(bound, input));
   const near = left(Math.ceil(n * 1.125));
   const careful = left(n + Math.min(n, Math.ceil(window / 4)));
   const never = atLeast(window - before + 1) > window - before;
-  return { first: Math.min(wanted, never ? Math.min(before, near) : Math.max(before, careful)), then: [before, near, careful] };
+  const first = Math.min(wanted, never ? Math.min(before, near) : Math.max(before, careful));
+  return { first, then: [before, near, careful], once: Math.min(first, careful) };
 }

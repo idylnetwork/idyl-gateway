@@ -4,7 +4,9 @@
 //                          image: { image: { i, of, data } }, one part of the picture (pictures.js); all else as for chat
 //                          transcribe: { text }, once: the whole text (dictation.js)
 //   t = 'result'      { d }  op result (catalog, account, task.*, login.*), always final
-//   t = 'error'       { code, request_id? }  a code of errors.js; never an upstream body (R-G10)
+//   t = 'error'       { code, request_id?, spare? }  a code of errors.js; never an upstream body (R-G10). spare (v0.27, R-P7): the provider
+//                          refused before a word, another one of the same model would take it, at this price, which is above the max_price
+//                          of the request: sent again with a max_price that allows it, it goes there. Never with an answer.
 //   t = 'settlement'  R-B7 { request_id, charge, quota_after, balance_after, proof, usage }
 //   t = 'evidence'    R-K2 { bundle: signed evidence (evidence.js), provider_evidence: b64 | null }
 // Sequences (checked by createSequenceChecker below; the client uses it, the gateway's tests should too):
@@ -27,6 +29,7 @@
 // of such a request (live, a replayed chat, and an op 'result' answer; v0.4, 2026-12-15), so the host can tell
 // exactly whether the task total includes a charge. Absent on a request that named none.
 import { T, check } from './schema.js';
+import { Price } from './ops.js';
 import { ERROR_CODES, ProtocolError } from './errors.js';
 
 export const PROOF = Object.freeze(['valid', 'invalid', 'missing', 'none_partial', 'channel_only', 'none']);
@@ -51,7 +54,7 @@ export const Settlement = T.obj(SETTLEMENT_FIELDS);
  * and no `finish_reason` data frame. A v0.14 client gets, after the last text or tool call of a complete answer, one
  * data frame { finish_reason } ('stop' | 'length' | 'tool_calls' | ..., the provider's word), when the provider gave one.
  */
-export const FRAME_FIELDS_SINCE = Object.freeze({ 'settlement.usage.tokens_cached': 14, 'data.finish_reason': 14, 'settlement.usage.images': 21, 'settlement.usage.dictations': 22 });
+export const FRAME_FIELDS_SINCE = Object.freeze({ 'settlement.usage.tokens_cached': 14, 'data.finish_reason': 14, 'settlement.usage.images': 21, 'settlement.usage.dictations': 22, 'error.spare': 27 });
 /** The ops answered with data, settlement and evidence. */
 export const ANSWER_OPS = Object.freeze(['chat', 'image', 'transcribe']);
 export const FINISH_REASONS = Object.freeze(['stop', 'length', 'tool_calls', 'content_filter']);
@@ -66,7 +69,7 @@ const base = { n: T.int(0, 0xffffffff), final: T.bool() };
 const SHAPES = {
   data: T.obj({ ...base, t: T.lit('data'), d: T.obj({}, { open: true }) }),
   result: T.obj({ ...base, t: T.lit('result'), d: T.obj({}, { open: true }) }),
-  error: T.obj({ ...base, t: T.lit('error'), code: T.oneOf(...Object.keys(ERROR_CODES).filter((c) => ERROR_CODES[c].where === 'gateway')), request_id: T.opt(T.hex(16)) }),
+  error: T.obj({ ...base, t: T.lit('error'), code: T.oneOf(...Object.keys(ERROR_CODES).filter((c) => ERROR_CODES[c].where === 'gateway')), request_id: T.opt(T.hex(16)), spare: T.opt(Price) }),
   settlement: T.obj({ ...base, t: T.lit('settlement'), ...SETTLEMENT_FIELDS }),
   evidence: T.obj({ ...base, t: T.lit('evidence'), bundle: T.obj({ body: T.any(), sig: T.any() }), provider_evidence: T.nullable(T.b64()) }),
 };
@@ -120,6 +123,7 @@ export function createSequenceChecker({ op, request_id, task_id }) {
         case 'error':
           if (!['start', 'data'].includes(state)) bad('error out of place');
           if (f.request_id && f.request_id !== request_id) bad('error names another request_id');
+          if (f.spare !== undefined && (f.final || sawData)) bad('spare is of a refusal after admission');
           if (f.final) {
             if (sawData) bad('an answer ends with settlement and evidence (R-B7, R-K2)');
             if (chat && POST_ADMISSION_CODES.includes(f.code)) bad(`${f.code} comes after admission: a settlement must follow (R-B7)`);

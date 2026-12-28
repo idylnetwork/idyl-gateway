@@ -101,7 +101,9 @@ export function createFiles({ store, accountId, reading = webReading(), now = Da
       const { plan: made } = await talk.texts((say) => build(say, { read: null }), model);
       const [line, has] = await Promise.all([talk.line(build, messages, model, (off.price_in || 0) / 1e6, { typed }), made.cut()]);
       const short = made.files.filter((c) => c.as === 'start');
-      return { details: [line?.cut, line?.cost].filter(Boolean).join(' ') || null, partly: new Map(short.map((c, i) => [c.file.id, has[i].has])) };
+      const all = messages.flatMap((m) => m.files ?? []);
+      const same = (id) => { const hash = all.find((f) => f.id === id)?.hash; return hash ? all.filter((f) => f.hash === hash).map((f) => f.id) : [id]; }; // the same text attached twice goes once
+      return { details: [line?.cut, line?.cost].filter(Boolean).join(' ') || null, partly: new Map(short.flatMap((c, i) => same(c.file.id).map((id) => [id, has[i].has]))) };
     },
   };
 }

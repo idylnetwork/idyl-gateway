@@ -210,8 +210,8 @@ export const toolsModeOf = (r) => (r?.tools === 'native' || r?.tools === 'text' 
 /**
  * R-C2: among routes passing G3, grade_first prefers e2e, then a route that takes the effort asked for, then availability,
  * then the lowest cost; price_first the lowest selling price, then the same order. Never outside the offering.
- * Returns the one route to try (5.4: exactly one route per request, no retry) or null → Refused (R-C4: no switch
- * to another tier, charge 0).
+ * Returns the one route to try or null → Refused (R-C4: no switch to another tier, charge 0). A request its provider refused
+ * unbilled is chosen for once more, without that route (R-P7, gateway.js moveOn).
  *
  * G3's relay clause reads "no e2e route of the offering is up". We read "up" as G3's own first term for that
  * route, including the account's blocked providers: an e2e route the account may not use does not hide a relay
@@ -231,7 +231,7 @@ export const toolsModeOf = (r) => (r?.tools === 'native' || r?.tools === 'text' 
  * `effort` (the request sets reasoning_effort): among routes of the same grade, one that takes it (effortOf true) is
  * preferred over availability and cost; a route that does not take it is still picked when no such route passes (the
  * effort is then dropped, never refused for that). The grade order (e2e first) is never traded for it, and the choice
- * is still one route, made once (5.4). Under price_first the price comes before both.
+ * is still one route. Under price_first the price comes before both.
  *
  * `settled` (route-choice.js): (route id) → false while a route that was down is not yet stable again. Such a route
  * serves only when no other passes, so prices do not jump back and forth.

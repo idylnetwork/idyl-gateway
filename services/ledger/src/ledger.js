@@ -139,6 +139,10 @@ function settlementOf(rec) {
 const cachedField = (usage) => { const n = usage ? cachedOf(usage) : 0; return n > 0 ? { tokens_cached: n } : {}; };
 /** A lower price for cached input, kept with the reservation (and its recovery) like the other two; absent = price_in. */
 const cachedPriceField = (p) => { const c = cachedPriceOf(p); return c < p.price_in ? { price_cached: c } : {}; };
+const isPrice = (p) => isCount(p?.price_in) && isCount(p.price_out);
+const isFit = (f) => isAmount(f?.least) && isAmount(f.usual) && isAmount(f.places);
+/** What a request of this account can be held for now: its balance, its task's cap (G6) and its API key's monthly limit, whichever ends first. */
+const roomFor = (acct, task, keyLeft) => Math.max(0, Math.min(acct.balance_usd_micro, task && task.budget_cap !== null ? task.budget_cap - task.spent - task.held : Infinity, keyLeft));
 
 /**
  * API key money (protocol v0.14): { month, spent } on the key, only once it is first used. `spent` counts the calendar
@@ -149,6 +153,9 @@ const monthOf = (ms) => new Date(ms).toISOString().slice(0, 7);
 const apiKeyOf = (s, account_id, id) => (id ? s.accounts[account_id]?.api_keys.find((k) => k.id === id) : undefined);
 const keySpent = (k, now) => (k.month === monthOf(now) ? k.spent : 0);
 const keyHeld = (s, k) => Object.values(s.reservations).reduce((n, r) => (r.api_key_id === k.id ? n + r.max_cost : n), 0);
+const keyRoom = (s, k, at) => (k?.limit != null ? k.limit - keySpent(k, at) - keyHeld(s, k) : Infinity);
+/** How many requests of the account hold money now. */
+const runningOf = (s, account_id) => Object.values(s.reservations).reduce((n, r) => n + (r.account_id === account_id), 0);
 /** A charge on the key, in the month of `now`. */
 function keyCharge(k, charge, now) {
   if (!k) return;
@@ -855,11 +862,11 @@ export class Ledger {
     if (offering && !isAmount(maxTokens)) throw new LedgerError('bad_request', 'max_tokens');
     const margin = offering ? this.#marginOf(this.working, offering) : 0;
     // R-C1: the price of the route the gateway picked at admission; it stays with the reservation, whatever the catalog says later
-    if (admitted !== null && !(isCount(admitted?.price_in) && isCount(admitted.price_out))) throw new LedgerError('bad_request', 'prices');
+    if (admitted !== null && !isPrice(admitted)) throw new LedgerError('bad_request', 'prices');
     const from = admitted ?? offering;
     const prices = offering ? { price_in: from.price_in, price_out: from.price_out, ...cachedPriceField(from) } : null;
     // R-B3: { least, usual, shared, places } (money.js answerLength; places: how many requests of an account can run at once): the answer may be shorter than max_tokens, down to `least`, if the money there is asks for it
-    if (fit !== null && !(isAmount(fit.least) && isAmount(fit.usual) && isAmount(fit.places))) throw new LedgerError('bad_request', 'fit');
+    if (fit !== null && !isFit(fit)) throw new LedgerError('bad_request', 'fit');
     let cost = 0;
     if (offering) {
       try {
@@ -885,11 +892,10 @@ export class Ledger {
       if (task && !task.open) throw new LedgerError('task_closed');
       // After admission (section 4 "Admitted --> Refused: no funds / agent cap reached"): recorded for R-B7.
       const key = apiKeyOf(s, account_id, api_key_id);
-      const keyLeft = key?.limit != null ? key.limit - keySpent(key, this.now()) - keyHeld(s, key) : Infinity;
+      const keyLeft = keyRoom(s, key, this.now());
       if (fit) {
-        const room = Math.max(0, Math.min(acct.balance_usd_micro, task && task.budget_cap !== null ? task.budget_cap - task.spent - task.held : Infinity, keyLeft));
-        const running = Object.values(s.reservations).reduce((n, r) => n + (r.account_id === account_id), 0);
-        maxTokens = answerLength(maxTokens, { room, prices, input_tokens, margin_permille: margin }, { ...fit, others: Math.max(0, fit.places - 1 - running) });
+        const room = roomFor(acct, task, keyLeft);
+        maxTokens = answerLength(maxTokens, { room, prices, input_tokens, margin_permille: margin }, { ...fit, others: Math.max(0, fit.places - 1 - runningOf(s, account_id)) });
         cost = maxCost(prices, input_tokens, maxTokens, margin); // R-B1: held for exactly what goes upstream
       }
       let code = null;
@@ -1013,6 +1019,43 @@ export class Ledger {
 
   // ---------------------------------------------------------------- forwarding and journal (R-B4)
 
+  /**
+   * R-P7: the provider refused this request before it began to answer and billed nothing. It goes once more, to another route, at that
+   * route's `prices`: from here on it counts as never sent, so a crash before the next markForwarded costs nothing (R-B4 a), and one
+   * after it is settled by that route and its price. What that price needs more is taken only now, from what is free now, so the requests
+   * beside it lose nothing to a switch that never comes. `max_tokens`: the most that route may be asked for; less where the money ends,
+   * by the same `fit` as in reserve (R-B3). → { max_tokens }, or null when the money is not enough for a real answer, or the account, its
+   * key or its task has ended: then nothing has changed.
+   */
+  async moveOn(request_id, { prices, max_tokens, fit } = {}) {
+    id32(request_id, 'request_id');
+    if (!isPrice(prices) || !isAmount(max_tokens) || !isFit(fit)) throw new LedgerError('bad_request', 'moveOn');
+    if (this.halted || this.fenced) throw new LedgerError(this.halted ? 'halted' : 'fenced');
+    const res = this.working.reservations[request_id];
+    if (!res || this.committed.reservations[request_id]?.state !== 'held') throw new LedgerError('not_reserved');
+    if (res.moved || pieceOf(res)) throw new LedgerError('already_forwarded'); // R-P1: two routes at most; a recording has its own way (markForwarded)
+    const w = this.working;
+    const [acct, task, key] = [w.accounts[res.account_id], w.tasks[res.agent_task_id] ?? null, apiKeyOf(w, res.account_id, res.api_key_id)];
+    if (acct.status !== 'active' || (task && !task.open) || key?.revoked) return null; // as reserve: no new money is taken (G1)
+    const room = res.max_cost + roomFor(acct, task, keyRoom(w, key, this.now()));
+    const { input_tokens, margin_permille } = res;
+    const tokens = answerLength(Math.min(res.max_tokens, max_tokens), { room, prices, input_tokens, margin_permille }, { ...fit, others: Math.max(0, fit.places - runningOf(w, res.account_id)) }); // itself is one of them
+    const cost = maxCost(prices, input_tokens, tokens, margin_permille);
+    if (cost > room) return null;
+    this.journalFile.settled(request_id); // first, and durable: what was sent before is over and cost nothing
+    const { seq } = this.#mutate((s) => {
+      const r = s.reservations[request_id];
+      delete r.forwarded;
+      delete r.price_cached;
+      const more = Math.max(0, cost - r.max_cost);
+      s.accounts[r.account_id].balance_usd_micro -= more; // G2, G6: `cost` is within what is free, looked at in this same tick
+      if (task) s.tasks[r.agent_task_id].held += more;
+      Object.assign(r, { price_in: prices.price_in, price_out: prices.price_out, ...cachedPriceField(prices), max_tokens: tokens, max_cost: r.max_cost + more, balance_part: r.balance_part + more, moved: true });
+    });
+    await this.#anchored(seq, { failFast: true }); // before the second POST: a crash after it must not settle it at the first route's price
+    return { max_tokens: tokens };
+  }
+
   /** Must resolve before the upstream POST: makes "forwarded" durable, so R-B4 (a) never refunds a forwarded request. */
   markForwarded(request_id, { route_id, provider, provider_key_id = null } = {}) {
     id32(request_id, 'request_id');
@@ -1024,8 +1067,8 @@ export class Ledger {
     const res = this.working.reservations[request_id];
     if (!res || !anchoredRes || anchoredRes.state !== 'held') throw new LedgerError('not_reserved'); // R-G3.3
     if (typeof route_id !== 'string' || typeof provider !== 'string') throw new LedgerError('bad_request', 'route_id, provider');
-    // R-P1: one POST per request. A dictation alone may be sent once more, to another route: the record then
-    // names the route that answered; it stays one reservation with one end, so there is never a second charge.
+    // R-P1: one POST per request, or two with moveOn between them (R-P7). A dictation may be sent once more, to another route, whatever
+    // became of the first: the record then names the route that answered; it stays one reservation with one end, so there is never a second charge.
     const before = this.journalFile.get(request_id);
     if (before && !(res.dictations && !res.moved && before.route_id !== route_id)) throw new LedgerError('already_forwarded');
     const t = this.now();

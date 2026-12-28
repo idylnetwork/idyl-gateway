@@ -182,6 +182,7 @@ export function createDictation({ entry, call, env = browser(), now = () => perf
     const mine = kept.get(sound);
     if (!mine || writing.has(sound)) throw new DictationError('stopped');
     writing.add(sound);
+    const shown = entry()?.price ?? Infinity; // the list may be read again while the end of the recording is waited for
     try {
       let late;
       const audio = await Promise.race([mine.done, new Promise((r) => { late = setTimeout(r, FLUSH_MS, null); })]).finally(() => clearTimeout(late));
@@ -192,7 +193,7 @@ export function createDictation({ entry, call, env = browser(), now = () => perf
       if (!audio?.bytes.length) throw new DictationError('audio_unreadable');
       if (audio.bytes.length > offer.max_bytes) throw new DictationError('too_large');
       if (signal?.aborted) throw new DictationError('stopped');
-      const text = await call({ offering: offer.offering, audio, max_price: offer.price }, { signal });
+      const text = await call({ offering: offer.offering, audio, max_price: Math.min(shown, offer.price) }, { signal });
       kept.delete(sound);
       return text.trim();
     } catch (e) {

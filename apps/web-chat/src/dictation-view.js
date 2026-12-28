@@ -47,9 +47,11 @@ export const DICTATION_TEXT = Object.freeze({
   writeIt: 'Write it down',
   settings: 'Open settings',
   priced: (price) => `The price of dictation is now ${price}. Nothing was charged.`,
+  at: (label, price) => `${label} for ${price}`,
 });
 const LAST = 5; // seconds before the limit from which it is counted down
 const ASLEEP = 5000; // ms without a step of our clock: the computer slept, or the page was frozen
+const BEAT = 700; // ms a button that has just changed what it does takes no key: that press was meant for what it did before
 const SENT_NOTE = 15_000; // ms a sentence about a text already sent stays
 const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const NS = 'http://www.w3.org/2000/svg';
@@ -116,14 +118,23 @@ export function dictationView({ box, button, text, line, dictation, offer, limit
   let brief = false; // it goes by itself after a while
   let went = false; // the text that was put in has been sent
   let inserting = false;
+  let agreed = null; // the price the person was shown before the recording that is there was made or sent
+  let changed = -Infinity; // when the button beside the sentence changed what it does while a keyboard was on it
 
-  /** The one thing to do beside the sentence: { label, go }, or null. */
+  /** The one thing to do beside the sentence: { label, go }, or null. A price that is not the one agreed to is on the button that sends. */
   let act = null;
-  function offerTo(label, go) {
-    act = label ? go : null;
+  let sends = null; // the label of a button that sends the recording
+  function offerTo(name, go) {
+    act = name ? go : null;
+    sends = go === retry ? name : null;
+    const now = sends && agreed ? offer()?.price : null;
+    const label = now && now !== agreed ? T.at(name, now) : name;
     if (!label && document.activeElement === again) button.focus({ preventScroll: true }); // a keyboard keeps its place
     again.hidden = !label;
-    if (label) again.textContent = label;
+    if (label && again.textContent !== label) {
+      if (document.activeElement === again) changed = performance.now();
+      again.textContent = label;
+    }
     again.title = label === T.drop && !touch ? `${label} (Esc)` : '';
   }
   /** seen: what stands at the box, null: nothing */
@@ -202,6 +213,7 @@ export function dictationView({ box, button, text, line, dictation, offer, limit
     finishWords();
     drop();
     kept = null;
+    agreed = o.price ?? null;
     const me = ++run;
     clearTimeout(calm);
     ring ??= newRing();
@@ -250,15 +262,17 @@ export function dictationView({ box, button, text, line, dictation, offer, limit
   function stop() {
     if (phase !== 'listening') return undefined;
     clearInterval(ticker);
+    const now = offer()?.price;
+    if (agreed && now && Number(now.slice(1)) > Number(agreed.slice(1))) return hold(T.priced(now)); // dearer than when it began: the button says it
     sound.stop();
     ring.state('writing');
     return ask();
   }
-  /** The recording ends without the person's word: it is kept, and only their word sends it. */
+  /** The recording ends without the person's word: it is kept, and only their word sends it. empty: said instead when nothing was heard; none: kept all the same, writing it down looks for a voice. */
   function hold(sentence, empty) {
     sound.stop();
     ring.state('idle');
-    if (!any) { drop(); rest(empty, 8000); return; }
+    if (!any && empty !== undefined) { drop(); rest(empty, 8000); return; }
     offerTo(T.writeIt, retry);
     rest(sentence, null);
   }
@@ -270,17 +284,19 @@ export function dictationView({ box, button, text, line, dictation, offer, limit
     offerTo(T.drop, cancel);
     clearTimeout(calm);
     show('writing', T.writing, T.writes);
-    const price = offer()?.price; // what is agreed to
+    if (!going) agreed = offer()?.price ?? null;
     asked = going?.asked ?? new AbortController();
     coming = going ?? { asked, text: dictation.write(sound, { signal: asked.signal }) };
     let written;
     try { written = await coming.text; } catch (e) {
       if (me !== run) return;
       ring.state('idle');
+      const now = offer()?.price;
+      const priced = e?.code === 'price_changed' && now && now !== agreed;
+      if (priced) agreed = now; // the sentence says it
       if (e?.again) offerTo(T.again, retry); // it is kept until this button, a new recording or Esc
       else drop();
-      const now = offer()?.price;
-      rest(e?.code === 'price_changed' && now && now !== price ? T.priced(now) : e?.message || T.error, e?.again ? null : 8000); // a new price is read before the next try
+      rest(priced ? T.priced(now) : e?.message || T.error, e?.again ? null : 8000);
       return;
     }
     if (me !== run) return;
@@ -377,6 +393,7 @@ export function dictationView({ box, button, text, line, dictation, offer, limit
   button.addEventListener('click', press);
   const doIt = (ev) => {
     if (ev.detail > 1) return; // a double click is one press: the button may say something else by now
+    if (ev.detail === 0 && performance.now() - changed < BEAT) return;
     act?.();
   };
   again.addEventListener('click', doIt);
@@ -390,6 +407,7 @@ export function dictationView({ box, button, text, line, dictation, offer, limit
     const o = offer();
     button.hidden = !o && phase === 'idle';
     if (phase === 'idle') named();
+    if (sends) offerTo(sends, retry); // the price may be another one now
   }
   /** The person goes where this box is not seen: no recording runs unseen. */
   function leave() {
@@ -401,6 +419,7 @@ export function dictationView({ box, button, text, line, dictation, offer, limit
   if (carry?.sound) {
     ({ sound } = carry);
     kept = carry.note ?? null;
+    agreed = carry.price ?? null;
     const { coming: going } = carry;
     carry.sound = carry.coming = carry.note = null;
     ring = newRing();
@@ -419,7 +438,7 @@ export function dictationView({ box, button, text, line, dictation, offer, limit
     destroy() {
       leave();
       run++;
-      if (carry && sound) Object.assign(carry, { sound, coming: phase === 'writing' ? coming : null, note: phase === 'writing' ? kept : null });
+      if (carry && sound) Object.assign(carry, { sound, price: agreed, coming: phase === 'writing' ? coming : null, note: phase === 'writing' ? kept : null });
       else { asked?.abort(); drop(); }
       if (carry) carry.went = went;
       finishWords();

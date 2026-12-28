@@ -78,4 +78,3 @@ export const pictureTokens = (off, pictures) => (seesNow(off) ? pictures.reduce(
 /** The most that so many tokens of pictures can cost each time a model reads them, in micro-USD: with the 10% that the gateway may charge
  *  above this count (its ledger's INPUT_MARGIN_PERMILLE), and before anything of it is remembered at the lower price. */
 export const mostFor = (off, tokens) => Math.ceil((Math.ceil((tokens * 1100) / 1000) * (off.price_in || 0)) / 1e6);
-export const pictureCost = (off, pictures) => mostFor(off, pictureTokens(off, pictures));

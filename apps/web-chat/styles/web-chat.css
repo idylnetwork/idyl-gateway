@@ -426,9 +426,9 @@ body { overflow: hidden; }
 .wc-looks ul { margin: 4px 0 0; padding-left: 20px; overflow-wrap: anywhere; }
 .wc-looks .wc-looks-said { list-style: none; margin: 6px 0 2px -20px; }
 .chat-msg.is-assistant.is-assistant .wc-looks .chat-text { padding: 0; border: 0; color: inherit; font-size: inherit; line-height: 1.5; }
-#sight { display: flex; gap: 14px; white-space: nowrap; }
-#sight > span, #sight button:first-of-type { flex: none; }
-#sight button { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#sight, #spare { display: flex; gap: 14px; white-space: nowrap; }
+#sight > span, #spare > span, #sight button:first-of-type, #spare button:first-of-type { flex: none; }
+#sight button, #spare button { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .wc-shown { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .wc-shown + .chat-text { margin-top: 8px; }
 .wc-shown figure { position: relative; margin: 0; }
@@ -453,10 +453,10 @@ body { overflow: hidden; }
   .wc-sel:has(#cap)::before { top: 8px; }
   .wc-composer { gap: 4px; margin-bottom: max(10px, env(safe-area-inset-bottom)); padding: 10px 8px 8px; }
   .wc-attached { max-height: 110px; } /* one row, and a piece of the next */
-  #sight { gap: 12px; }
-  #sight .wc-this { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } /* the rest says enough, in one line */
-  #sight .wc-why { display: inline-block; }
-  #sight .wc-why::first-letter { text-transform: uppercase; }
+  #sight, #spare { gap: 12px; }
+  #sight .wc-this, #spare .wc-this { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } /* the rest says enough, in one line */
+  #sight .wc-why, #spare .wc-why { display: inline-block; }
+  #sight .wc-why::first-letter, #spare .wc-why::first-letter { text-transform: uppercase; }
   .wc-notes { max-height: 73px; } /* three lines, and a piece of the next: the box stays on the screen */
   .wc-empty-title { font-size: clamp(29px, 8cqw, 38px); }
   .wc-empty p { font-size: 13px; }

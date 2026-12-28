@@ -3,7 +3,7 @@
 // a string can never become HTML). Answers render with Desktop's Markdown renderer (markdown.js, a byte-identical
 // copy). The sign-in stays in this browser until the gateway ends it, or in this tab only (session.js); never a cookie.
 import { createWebGateway } from './gateway.js';
-import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan, nothingCame, kindAgreed, canContinue, turns } from './chat.js';
+import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, acceptedPrice, askedAgain, dearerThan, askedPrice, nothingCame, kindAgreed, canContinue, turns } from './chat.js';
 import { mergeMessages, openHistory, memoryHistory, titleOf } from './history.js';
 import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
@@ -22,7 +22,7 @@ import { LIMITS, going, kept as keptPicture, onlyPicture, seesNow, shownIn } fro
 import { attachButton, createDraft, isPictureFile, pastedFiles, shownEl, sightMark } from './sight-view.js';
 import { createFiles, filesIn } from './files.js';
 import { memoryFiles, openFiles } from './file-store.js';
-import { createFileDraft, filesEl, looksEl, setPartly } from './file-view.js';
+import { createFileDraft, filesEl, looksEl, setPartly, signsOf } from './file-view.js';
 import { typedRoom } from '../../../packages/idyl-files/src/bytes.js';
 import { folded } from '../../../packages/idyl-files/src/fold.js';
 import { firstNotes, NOT, readingEnd } from '../../../packages/idyl-files/src/say.js';
@@ -53,6 +53,7 @@ const state = {
   unsaid: null, // why it did not say: the code of the last read of login.methods that failed
   history: null, files: null /* createFiles() */, storedFiles: null, fileDraft: null /* the files of the message being written */, gone: new Set() /* ids of files of the open conversation that are not kept any more */, pictures: null /* where they are kept */, seen: new Map() /* picture id → { bytes, type, src } of the open conversation */,
   shown: new Map() /* the pictures a person sent in it: id → sight.js kept(), null = gone */, draft: null /* those of the message being written */, saw: new Set() /* the models that took pictures at some time since this page is open */, sawLast: null /* the last of them that was picked */, kept: new Set(), wrote: new Set() /* ids of the messages written in this tab */, dropped: new Set() /* and taken back */, elsewhere: new Set() /* answers another tab is writing */, convs: [], conv: null, pref: noPick(), abort: null,
+  asks: null, // { id, price, sent, at, moved }: the message in the box, sent with `sent`, waits for the yes to this price of this model (R-P7, askedAgain)
 };
 /** What is picked: a model (open: it is not private, R-O1), its settings; pickedIn: the id of the conversation a person picked it in; own: the pick of a new chat while the open conversation has a model of the other kind. */
 function noPick() { return { offering: null, open: false, pickedIn: null, own: null, effort: null, cap: DEFAULT_CAP }; }
@@ -111,7 +112,12 @@ export async function start({ config, root = document.body }) {
       signOut, signedOut: (text = T.refusalText('auth_failed'), everywhere = false) => leaveAccount(text, { everywhere }), signInKept: () => !state.session?.tab, openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory, wantPictures, setWantPictures,
       setAccount: (a) => { state.account = a; renderTop(); },
       setTopup: (on) => { state.topup = on; }, // drawn with the account, which comes right after
-      setOfferings: (list) => { takeOfferings(list); renderComposer(); },
+      setOfferings: (list) => {
+        state.catalogText = null; // no longer what this page read last
+        state.asks = askedAgain(state.asks, list.find((o) => o.id === state.asks?.id));
+        takeOfferings(list);
+        renderComposer();
+      },
       offerings: () => state.offerings,
       useModel,
       openTaken: () => { if (state.account) state.account = { ...state.account, open_consent: { ...state.account.open_consent, since: null } }; },
@@ -230,6 +236,23 @@ function setWantPictures(on) {
   renderComposer();
 }
 
+// R-P7: the prices this account agreed to for another provider of a model: once for each model, kept in this browser.
+const AGREED_KEY = 'idyl.web.agreed-prices';
+let agreedHere = {}; // this tab's, when the browser keeps nothing
+const agreedOf = (id) => `${state.session?.account_id} ${id}`;
+/** Read each time: another tab may have asked. */
+function agreedPrices() {
+  try { return { ...JSON.parse(globalThis.localStorage.getItem(AGREED_KEY)), ...agreedHere }; } catch { return agreedHere; }
+}
+function agreedPrice(id) {
+  const p = agreedPrices()[agreedOf(id)];
+  return ['price_in', 'price_out', 'price_cached'].every((k) => Number.isSafeInteger(p?.[k])) ? p : null;
+}
+function agreeToPrice(id, price) {
+  const all = { ...agreedPrices(), [agreedOf(id)]: price };
+  try { globalThis.localStorage.setItem(AGREED_KEY, JSON.stringify(all)); agreedHere = {}; } catch { agreedHere = all; }
+}
+
 /**
  * Every model; one that cannot be used now is shown grey. The page's own pick is always one that can be used. A model a person
  * chose, or an open conversation's, stays picked while it is grey, with the reason beside the message box: nobody's model
@@ -262,7 +285,10 @@ async function refreshCatalog() {
   const read = (state.refreshing = { session, done: null });
   read.done = readCatalog().then(({ offerings }) => {
     const text = JSON.stringify([state.api.images(), state.api.dictation(), ...offerings.map((o) => ({ ...o, routes: undefined }))]); // not the measured speeds
-    if (state.session !== session || text === state.catalogText) return;
+    if (state.session !== session) return;
+    const { asks } = state;
+    state.asks = askedAgain(asks, offerings.find((o) => o.id === asks?.id));
+    if (text === state.catalogText) return state.asks === asks ? undefined : renderComposer();
     state.catalogText = text;
     takeOfferings(offerings);
     state.view.setCatalog(offerings);
@@ -648,6 +674,7 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   state.account = null;
   state.topup = null;
   state.unsaid = null; // the card asks again
+  state.asks = null;
   state.conv = null;
   state.seen.clear();
   state.shown = new Map();
@@ -1284,6 +1311,7 @@ function headsUp(id, key, ...content) {
 function composer() {
   return h('form', { id: 'composer', class: 'wc-composer', onsubmit: (ev) => { ev.preventDefault(); send(); } },
     h('div', { id: 'attached', class: 'wc-attached', role: 'list', 'aria-label': T.ATTACHED, hidden: true }, h('span', { id: 'attached-pictures', role: 'none' }), h('span', { id: 'attached-files', role: 'none' })),
+    h('div', { id: 'files-heard', class: 'sr', role: 'status', 'aria-atomic': 'false' }),
     h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onpaste: (ev) => { if (attachFiles(pastedFiles(ev.clipboardData))) ev.preventDefault(); }, onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
     h('div', { class: 'wc-controls' },
       h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onpointerdown: touched, onkeydown: (ev) => { if (ev.key !== 'Tab') touched(); }, onchange: async (ev) => { if (!await choose(ev.target.value)) return; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } }),
@@ -1294,6 +1322,7 @@ function composer() {
       h('button', { id: 'send', type: 'submit', class: 'btn-gold btn-sm', text: 'Send' })),
     h('div', { id: 'attach-note', class: 'wc-err', role: 'alert', hidden: true }),
     h('p', { id: 'sight', class: 'wc-dearer', role: 'status', hidden: true }),
+    h('p', { id: 'spare', class: 'wc-dearer', role: 'status', hidden: true }),
     h('p', { id: 'no-funds', class: 'wc-dearer', role: 'status', hidden: true }),
     h('p', { id: 'unavailable', class: 'wc-dearer', role: 'status', hidden: true }));
 }
@@ -1369,22 +1398,29 @@ let filesSaid = { key: null };
 function renderFiles(off) {
   const { conv } = state;
   const { list } = state.fileDraft;
-  const show = () => { renderCap(state.abort ? null : filesSaid.details); setPartly(filesSaid.partly); };
-  if (state.abort) return show();
-  if (off?.kind === 'picture') filesSaid = { key: null, partly: new Map(list.map((f) => [f.id, T.FILE_STAYS])) };
+  const show = () => {
+    renderCap(state.abort ? null : filesSaid.details);
+    setPartly(filesSaid.model === off?.id ? filesSaid.partly : undefined); // not what another model would get
+    const words = signsOf(list);
+    const heard = $('#files-heard');
+    for (const el of [...heard.children]) if (!words.includes(el.textContent)) el.remove();
+    for (const text of words) if (![...heard.children].some((el) => el.textContent === text)) heard.append(h('p', { text })); // only what is new is read out
+  };
+  if (state.abort) return show(); // nothing is reckoned while an answer runs
+  if (off?.kind === 'picture') filesSaid = { key: null, model: off.id, partly: new Map(list.map((f) => [f.id, T.FILE_STAYS])) };
   else if (!off?.available || (!list.length && !conv?.messages.some((m) => m.files?.length))) filesSaid = { key: null };
   else {
     const at = `${conv?.id} ${off.id} ${off.price_in}`;
     const typed = typedRoom($('#prompt').value);
     const key = JSON.stringify([at, conv?.messages.length, off.context_window, off.tools_mode, off.tools, list.map((f) => f.id), typed]);
     if (filesSaid.key !== key) {
-      const said = (filesSaid = { ...(filesSaid.at === at ? filesSaid : {}), key, at });
+      const said = (filesSaid = { ...(filesSaid.at === at ? filesSaid : {}), key, at, model: off.id });
       const messages = [...(conv?.messages ?? []), { role: 'user', content: '', files: list }];
       state.files.words((say, o) => turns(messages, pictureMode(state.api.images(), off, wantPictures()), null, { say, read: o.read }), messages, off, { typed }).catch(() => null).then((word) => {
         if (filesSaid !== said) return;
         said.details = word?.details ?? null;
         said.partly = new Map([...(word?.partly ?? [])].map(([id, has]) => [id, T.FILE_PARTLY(has)]));
-        show();
+        renderFiles(picked()); // another one may be picked by now
       });
     }
   }
@@ -1431,6 +1467,29 @@ function renderSight(off) {
       alone(), ...(word.other === 'back' ? [keep()] : word.other ? [way(T.OTHER_MODEL.text, T.OTHER_MODEL.name, openModelList)] : [])]));
   }
   return Boolean(word);
+}
+
+/** R-P7: the provider of this model took nothing and another one would, for more: its price and "Send", once for each model. Only this button says yes; the big Send waits. */
+function renderSpare(off) {
+  const { asks } = state;
+  const p = $('#spare');
+  const key = asks && !state.abort && off?.available && off.id === asks.id ? `${asks.id} ${JSON.stringify(asks.price)}` : '';
+  if ((p.dataset.key ?? '') !== key) { // said once; its button keeps the focus
+    p.dataset.key = key;
+    p.hidden = !key;
+    const tip = key && T.SPARE_TIP(fmtMicro(asks.price.price_cached));
+    const name = `${T.SPARE_SEND}. ${tip}`;
+    const had = p.contains(document.activeElement); // this button goes: a press meant for it is not one for another price
+    p.replaceChildren(...(!key ? [] : [h('span', { title: tip }, h('span', { class: 'wc-this', text: 'This model ' }), h('span', { class: 'wc-why', text: T.SPARE_PRICE(fmtMicro(asks.price.price_in), fmtMicro(asks.price.price_out)) })),
+      h('button', { type: 'button', class: 'wc-link', 'aria-label': name, title: name, onclick: () => {
+        agreeToPrice(asks.id, asks.price);
+        state.asks = null;
+        renderComposer();
+        send();
+      }, text: 'Send' })]));
+    if (had) $('#prompt').focus();
+  }
+  return Boolean(key);
 }
 
 /** The microphone in the message box (dictation-view.js): what is said is written into the box, never sent from there. */
@@ -1500,7 +1559,9 @@ function renderComposer() {
   const reason = out ? T.unavailableLine(off) : '';
   if (why.textContent !== reason) why.textContent = reason; // said once, not at every reading of the catalog
   const levels = effortsOf(off);
-  const was = !out && dearerThan(state.conv, off);
+  const ask = renderSight(off);
+  const asks = renderSpare(ask ? null : off);
+  const was = !out && !asks && dearerThan(state.conv, off, off && agreedPrice(off.id));
   const prices = (p) => [p.price_in, p.price_cached, p.price_out].map(fmtMicro);
   const dearer = was ? T.dearerText(modelName(off), prices(priceNow(off)), prices(was)) : null;
   headsUp('dearer', dearer && `${state.conv.id} ${dearer}`, dearer);
@@ -1520,8 +1581,7 @@ function renderComposer() {
   btn.type = busy ? 'button' : 'submit';
   btn.onclick = busy ? () => state.abort?.abort() : null;
   renderFiles(off);
-  const ask = renderSight(off);
-  btn.disabled = !busy && (out || ask || state.draft.reading || state.fileDraft.reading);
+  btn.disabled = !busy && (out || ask || asks || state.draft.reading || state.fileDraft.reading);
   btn.classList.toggle('mo-wait', !busy); // while a person dictates Send waits, Stop does not
 }
 
@@ -1673,6 +1733,10 @@ async function sendNow(again, wrote) {
     return notice(T.NOT_PICKED_HERE);
   }
   if (waiting.some((x) => x.reading) || (!again && !drawing && state.fileDraft.reading) || (!again && sightWord(off))) return; // the line beside the box asks; what is written stays
+  if (state.asks?.id === off.id) { // R-P7: asked for a price: only the button there says yes, so the keys stay in the box
+    $('#spare').dataset.key = ''; // said once more to a screen reader
+    return renderComposer();
+  }
   if (!text && !attached.length && !seesNow(off)) return sayAttach(T.WRITE_FIRST); // only pictures, for a model that gets the text alone
   if (isOpen(off) && !saidYes()) return 'send';
   if (attached.length) {
@@ -1696,6 +1760,8 @@ async function sendNow(again, wrote) {
   const { session, shown: have } = state;
   for (const x of waiting) have.set(x.id, x.kept);
   state.abort = new AbortController();
+  state.asks = null;
+  const yes = drawing ? null : agreedPrice(off.id);
   if (waiting.length) state.draft.take();
   if (attached.length) { state.fileDraft.take(); state.files.taken(attached); }
   sayAttach(null);
@@ -1738,7 +1804,7 @@ async function sendNow(again, wrote) {
     await giveFiles();
   };
   const pending = state.chat[drawing ? 'sendPicture' : 'send']({
-    conv, offering: off, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(),
+    conv, offering: off, agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(),
     shown: waiting.map(({ id, type, w, h: high, name }) => ({ id, type, w, h: high, name })),
     attached,
     refusedOnce: waiting.some((x) => x.refusedIn === conv.id),
@@ -1802,7 +1868,10 @@ async function sendNow(again, wrote) {
     return leaveAccount(T.refusalText('auth_failed'));
   }
   if (['price_changed', 'rate_limited', 'no_route', 'provider_check_failed', 'no_sight'].includes(reply?.error)) await refreshCatalog(); // the price now (another route may take over), with the line that says so; or the model turns grey
-  else if (reply?.pictures?.some((p) => p.state !== 'done')) await refreshCatalog(); // pictures may not be available any more
+  else if (reply?.paidMore || reply?.pictures?.some((p) => p.state !== 'done')) await refreshCatalog(); // another provider is in use, at its price; pictures may not be available any more
+  const price = drawing ? null : askedPrice(reply, conv, state.offerings.find((o) => o.id === off.id)); // R-P7
+  delete reply?.spare;
+  delete reply?.paidMore;
   const here = () => state.session === session && state.conv === conv; // another conversation may be opened from here on: its box and its place are not ours
   let ask = null;
   if (reply?.error === 'consent_required') {
@@ -1812,8 +1881,8 @@ async function sendNow(again, wrote) {
   let takenBack = false;
   let undone = []; // the pictures of the message that is taken back: what was kept of them goes, after the conversation is kept without it
   const undo = async () => { if (undone.length) await state.pictures.remove(undone).catch(() => { /* with the conversation */ }); };
-  // The model went away before it answered, takes no pictures now, or waits for the person's yes: the text and its pictures go back to the box
-  if (nothingCame(reply, waiting.length > 0) && !ta.value && !state.draft.list.length && !state.fileDraft.any && here()) {
+  // The model went away before it answered, takes no pictures now, or waits for the person's yes or for the yes to a price: the text and its pictures go back to the box
+  if (nothingCame(reply, waiting.length > 0, price) && !ta.value && !state.draft.list.length && !state.fileDraft.any && here()) {
     takenBack = true;
     ta.value = text;
     undone = waiting.map((x) => x.id);
@@ -1824,7 +1893,8 @@ async function sendNow(again, wrote) {
     }
     for (const id of wrote) state.dropped.add(id);
     conv.messages = conv.messages.filter((m) => !state.dropped.has(m.id));
-    notice(T.replyRefusal(reply));
+    if (price) state.asks = askedAgain({ id: off.id, price, sent: acceptedPrice(off, yes), at: Date.now() }, state.offerings.find((o) => o.id === off.id));
+    else notice(T.replyRefusal(reply));
     if (!conv.messages.length) {
       // Kept before the picture was asked for: goes again, unless another tab wrote in it meanwhile.
       const more = state.kept.has(conv.id) && await state.history.update(conv.id, (old) => { const next = merged(old, conv); return next.messages.length ? next : null; }).catch(() => null);

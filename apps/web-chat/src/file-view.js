@@ -30,6 +30,8 @@ function sign(el) {
   old?.remove();
   if (words) { what.append(h('span', { class: 'wc-file-part', role: 'img', 'aria-label': words }, icon('part'))); what.dataset.tip = `${about} · ${words}`; what.removeAttribute('title'); } else { delete what.dataset.tip; what.title = about; }
 }
+/** What the signs on these files say, a sentence for each: for a screen reader, which does not see a sign appear. */
+export const signsOf = (files) => files.map((f) => [f.name, [f.note, partly.get(f.id)].filter(Boolean).join(' ')]).filter(([, words]) => words).map(([name, words]) => `${name}: ${words}`);
 /** map: file id → a sentence on what the model picked now does not get of it. On every file that is on the page. */
 export function setPartly(map = new Map()) {
   partly = map;

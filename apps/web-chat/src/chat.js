@@ -6,6 +6,8 @@
 //   - How long an answer may be is the gateway's: no max_tokens is sent, it fits the answer to the window, the balance and the cap (R-B3).
 //     An answer that reached its length says so, and the person can let it go on.
 //   - The price shown for the model goes with each message (max_price): dearer by now, it is refused at no charge.
+//     When the model's provider takes nothing and another one costs more, the person is asked once for each model (R-P7); the price they
+//     agreed to is then the most a message may cost, and the gateway goes there by itself. A usual answer costs what is shown.
 //   - R-K1 label from the proof at the end; cut answers marked; R-B7 charge and balance from the settlement frame.
 //   - Models that are not private (R-O1): never "Verified" (R-O7); one that is billed to its end says so after Stop (R-O9).
 //   - Pictures (pictures.js): a model with the tool may ask for one; this page gets it from the gateway, shows it and tells the model in
@@ -33,13 +35,38 @@ export const DEFAULT_CAP = 2_000_000;
 
 /** An offering's price now, as a request carries it: the most this page accepts. */
 export const priceNow = (o) => ({ price_in: o.price_in, price_out: o.price_out, price_cached: o.price_cached ?? o.price_in });
-/** The price the conversation last used with this model, when the model costs more now for any kind of token; else null. */
-export function dearerThan(conv, off) {
+const dearer = (a, b) => ['price_in', 'price_out', 'price_cached'].some((k) => a[k] > b[k]);
+/** The price the conversation last used with this model, when the model costs more now for any kind of token, and more than was agreed to for it; else null. */
+export function dearerThan(conv, off, agreed = null) {
   const was = conv?.price;
   if (!off || !was || was.offering !== off.id) return null;
   const is = priceNow(off);
-  return ['price_in', 'price_out', 'price_cached'].some((k) => is[k] > was[k]) ? was : null;
+  return dearer(is, was) && !(agreed && !dearer(is, agreed)) ? was : null;
 }
+/** The most a message may cost (max_price): the price agreed to for this model where it covers the one shown, else the one shown. Never a mix of the two: each was on the screen as it is. */
+export const acceptedPrice = (off, agreed) => (agreed && !dearer(priceNow(off), agreed) ? agreed : priceNow(off));
+/** R-P7: the price to ask the person for after this reply, or null. off: the model as the list has it now, read again after the refusal. */
+export function askedPrice(reply, conv, off) {
+  if (!off?.available || !reply) return null;
+  if (reply.spare) return reply.spare;
+  return reply.error === 'price_changed' && dearerThan(conv, off) ? priceNow(off) : null; // another provider is in use since the page read the prices
+}
+/**
+ * R-P7: asks { price, sent, at }, after the list was read again: with the price of now; or null, there is nothing to ask for any more. off: the model in
+ * the list. A provider that could not be reached changes nothing in the list: after half a minute the price that was sent may be tried again.
+ */
+export function askedAgain(asks, off, now = Date.now()) {
+  if (!asks || !off?.available) return asks;
+  const is = priceNow(off);
+  if (dearer(is, asks.sent)) return asks.moved && !dearer(is, asks.price) && !dearer(asks.price, is) ? asks : { ...asks, price: is, moved: true };
+  return asks.moved || now - asks.at > 30_000 ? null : asks;
+}
+/** More was charged than these tokens cost at the price shown: another provider answered. */
+const paidMore = (off, { charge, usage } = {}) => {
+  const p = priceNow(off);
+  const cached = usage?.tokens_cached ?? 0;
+  return charge > Math.ceil((((usage?.tokens_in ?? NaN) - cached) * p.price_in + cached * p.price_cached + usage?.tokens_out * p.price_out) / 1e6);
+};
 
 /** The levels a model takes (catalog v0.8), [] when none. */
 export const effortsOf = (o) => (o?.reasoning_effort === false ? [] : Array.isArray(o?.reasoning_efforts) ? o.reasoning_efforts : o?.reasoning_effort === true ? ['low', 'medium', 'high'] : []);
@@ -70,8 +97,10 @@ export async function readFrames(frames, end, onDelta, onThinking = () => {}, on
       if (f.d?.tool_calls) addToolCalls(end.calls, f.d.tool_calls);
       if (typeof f.d?.finish_reason === 'string') end.finish = f.d.finish_reason;
       if (f.d?.image) onImage(f.d);
-    } else if (f?.t === 'error') end.error = String(f.code || 'internal');
-    else if (f?.t === 'settlement') {
+    } else if (f?.t === 'error') {
+      end.error = String(f.code || 'internal');
+      if (f.spare) end.spare = priceNow(f.spare);
+    } else if (f?.t === 'settlement') {
       if (f.replayed === true) end.replayed = true;
       end.settlement = { request_id: f.request_id, charge: f.charge, balance_after: f.balance_after, proof: f.proof ?? null, usage: f.usage ?? null, ...(f.task && typeof f.task === 'object' ? { task: { task_id: f.task.task_id, budget_cap: f.task.budget_cap, spent: f.task.spent, held: f.task.held } } : {}) };
     } else if (f?.t === 'evidence') {
@@ -87,13 +116,14 @@ export const kindAgreed = (conv, offering, pickedHere) => !conv?.messages.length
 /**
  * The model went away before it gave anything, or takes no pictures now, or the person has yet to say yes to it (R-O4), and nothing was charged:
  * the message is taken back, its text and its pictures return to the box. pictures: it has some; then also when there was no room for it.
+ * asks: askedPrice(), the person is asked for a price first.
  */
-export const nothingCame = (reply, pictures = false) => (['no_route', 'provider_check_failed', 'consent_required', 'no_sight', 'picture_refused', 'files_unread'].includes(reply?.error) || (pictures && reply?.error === 'busy')) && !reply.content && !reply.pictures && !(reply.charge > 0);
+export const nothingCame = (reply, pictures = false, asks = null) => (Boolean(asks) || ['no_route', 'provider_check_failed', 'consent_required', 'no_sight', 'picture_refused', 'files_unread'].includes(reply?.error) || (pictures && reply?.error === 'busy')) && !reply.content && !reply.pictures && !(reply.charge > 0);
 
 /** The conversation's last answer reached its length and has text to go on from. */
 export const canContinue = (conv, m) => m.atLength === true && !m.pending && !m.error && Boolean(m.content.trim()) && conv?.messages.at(-1) === m;
 
-const newEnd = () => ({ final: false, data: 0, calls: [], settlement: null, evidence: null, providerEvidence: null, error: null, replayed: false, finish: null });
+const newEnd = () => ({ final: false, data: 0, calls: [], settlement: null, evidence: null, providerEvidence: null, error: null, replayed: false, finish: null, spare: null });
 const WORST = ['cut', 'unverified', 'open', 'verified'];
 const TASK_GONE = new Set(['unknown_task', 'task_closed']);
 const capOf = (v) => (v === NO_LIMIT ? null : v);
@@ -101,7 +131,7 @@ const capOf = (v) => (v === NO_LIMIT ? null : v);
 /**
  * createChat({ gateway, credential: () => cred|null, files, now })
  * files: createFiles() (files.js), for the files of the messages
- *   .send({ conv, offering, text, effort, images, shown, attached, refusedOnce, sightOf, beforeSight, onDelta, onThinking, onPicture, beforePicture, keepPicture }) → the reply message (also appended to conv.messages)
+ *   .send({ conv, offering, agreed, text, effort, images, shown, attached, refusedOnce, sightOf, beforeSight, onDelta, onThinking, onPicture, beforePicture, keepPicture }) → the reply message (also appended to conv.messages)
  *   conv: { id, messages: [], capMicro (number|'none'), taskId?, gwCap?, spentMicro? } (mutated; the caller saves it)
  */
 export function createChat({ gateway, credential, files = null, now = Date.now, newId = () => globalThis.crypto.randomUUID() }) {
@@ -267,9 +297,10 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
 
   /** images, wantPictures: the catalog's `images`, and this person's own switch. onPicture(reply): one began, came or failed. beforePicture(reply): keeps the conversation before a picture is paid for. keepPicture(picture, bytes).
    *  shown: the pictures of this message, as they are kept with it. sightOf(messages) → Map id → sight.js kept(), asked only when the model sees. beforeSight(reply): keeps them, before the message is sent.
+   *  agreed: the price the person agreed to for this model (R-P7), or null. On the reply then: spare, the price of another provider, when only that was in the way; paidMore, when one answered.
    *  attached: the records of the files of this message (files.js add).
    *  refusedOnce: it was refused before with some of them; if it is again, the pictures before it are taken for the cause (R-V7). */
-  async function send({ conv, offering, text, effort = null, images = null, wantPictures = true, shown = [], attached = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
+  async function send({ conv, offering, agreed = null, text, effort = null, images = null, wantPictures = true, shown = [], attached = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
@@ -299,7 +330,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       if (pictures.length) conv.sight = offering.id;
       const params = {};
       if (mode === 'tool' || look) params.tools = [...(mode === 'tool' ? [pictureTool(images)] : []), ...(look ? definitions() : [])];
-      const payload = { offering: offering.id, messages, max_price: priceNow(offering) };
+      const payload = { offering: offering.id, messages, max_price: acceptedPrice(offering, agreed) };
       conv.price = { offering: offering.id, ...payload.max_price };
       const levels = effortsOf(offering);
       if (effort && levels.length) {
@@ -345,12 +376,13 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
         const { end, thrown } = r;
         if (thinkingFrom && !started) thought(now() - thinkingFrom);
         settle(conv, reply, end.settlement);
+        if (paidMore(offering, end.settlement ?? {})) reply.paidMore = true;
         // Nothing was sent: G0 failed, or the request never got in.
         if (thrown && String(thrown.code || '').startsWith('g0_')) return fail(reply, thrown.code, step === 0);
         if (thrown && ['draining', 'busy', 'bad_envelope'].includes(thrown.code) && !end.data) return fail(reply, thrown.code, step === 0 && thrown.code !== 'bad_envelope');
         // Refused before any answer.
         if (end.error === 'picture_refused') for (const m of shown.length && !refusedOnce ? [user] : talk) if (m.shown) m.refused = true; // it does not say which one: these are not sent again
-        if (end.error && end.data === 0) return fail(reply, end.error, false);
+        if (end.error && end.data === 0) return fail(end.spare ? Object.assign(reply, { spare: end.spare }) : reply, end.error, false);
         const whole = isWhole(r, signal);
         const label = whole && !end.replayed ? answerLabel(end.settlement.proof, { open, grade: end.evidence?.body?.proof_grade }) : 'cut';
         if (!reply.label || WORST.indexOf(label) < WORST.indexOf(reply.label)) Object.assign(reply, { label, proof: end.settlement?.proof ?? null });

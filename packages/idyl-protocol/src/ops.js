@@ -60,6 +60,9 @@ const Tiers = T.arr(T.obj({ up_to_usd_micro: T.nullable(T.int(1)), expected_seco
 export const TOPUP_WAITS = Object.freeze(['amount', 'busy', 'history']);
 export const TOPUP_NETWORK_STATES = Object.freeze(['ok', 'delayed', 'off']);
 
+/** Prices of a model as `max_price` and an error's `spare` name them: catalog fields and units; price_cached absent = price_in. */
+export const Price = T.obj({ price_in: T.int(0), price_out: T.int(0), price_cached: T.opt(T.int(0)) });
+
 export const OPS = Object.freeze({
   chat: {
     stream: true,
@@ -72,7 +75,7 @@ export const OPS = Object.freeze({
       // v0.13: the highest price the client accepts (catalog fields and units; price_cached absent = price_in). The
       // offering dearer now for any of them: refused with price_changed before admission, at no charge. An older gateway
       // refuses the field (closed shape), so only a client that knows its gateway is v0.13 sends it.
-      max_price: T.opt(T.obj({ price_in: T.int(0), price_out: T.int(0), price_cached: T.opt(T.int(0)) })),
+      max_price: T.opt(Price),
     }),
   },
   // v0.21: one picture from a prompt, for a signed-in person in IDYL's own apps (session only). Answered like a chat: the

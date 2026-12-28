@@ -120,6 +120,11 @@ export const SPENT_TIP = (spent) => `Spent in this conversation: ${spent}.`;
 /** At the message box, when it is the model picked: one short line. */
 export const unavailableLine = (o) => `${reasonOf(o) === 'verification' ? 'Privacy can’t be verified now' : reasonOf(o) === 'temporary' ? 'Temporarily unavailable' : 'Unavailable'}. Pick another model.`;
 
+/** At the message box (R-P7): what this model costs at another provider, with "Send" beside it. Asked once for each model. */
+export const SPARE_PRICE = (input, output) => `now costs ${input} in · ${output} out`;
+export const SPARE_SEND = 'Send at this price';
+export const SPARE_TIP = (cached) => `Prices per 1M tokens. Cached input: ${cached}.`; // the yes covers this one too
+
 /** At the top of the chat, when a conversation's model costs more than it did there before. */
 export const dearerText = (name, is, was) => `${name} costs more now, per 1M tokens: input ${is[0]}, cached ${is[1]}, output ${is[2]} (was ${was[0]}, ${was[1]}, ${was[2]}).`;
 
