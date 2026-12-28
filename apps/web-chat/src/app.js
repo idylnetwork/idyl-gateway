@@ -9,24 +9,23 @@ import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
-import { h, mark, $, fmtMicro, fmtBalance, scoreBadge, lockIcon, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
+import { h, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
 import { createStage, stageOf } from './picture-motion.js';
-import { groupModels, isOpen, modelName, scoreOf, SECTIONS as PARTS, OPEN_WARNING, OPEN_WARNING_VERSION, OPEN_TAG, OPEN_LINE } from './model-info.js';
+import { groupModels, isOpen, modelName, scoreOf, SECTIONS as PARTS, OPEN_WARNING, OPEN_WARNING_VERSION, OPEN_TAG } from './model-info.js';
 import { createAccountApi } from './account-api.js';
-import { createAccountView, SECTIONS, isSection, sectionOf } from './account-view.js';
+import { codeLabel, createAccountView, SECTIONS, isSection, sectionOf } from './account-view.js';
 import { goToGoogle, googleOffered, takeAnswer } from './google.js';
 import { recordSignIn, signedInUnderTerms, signInTerms } from './legal.js';
 import { saveSession, loadSession, dropSession, bindToTab, stillKept, canKeep, keepSignIn, setKeepSignIn, followTabs } from './session.js';
 import { createDictation, dictationState } from './dictation.js';
-import { LIMITS, going, kept as keptPicture, onlyPicture, pictureCost, seesNow, shownIn } from './sight.js';
-import { attachButton, createDraft, isPictureFile, pastedFiles, shownEl, sightMark, upTo } from './sight-view.js';
+import { LIMITS, going, kept as keptPicture, onlyPicture, seesNow, shownIn } from './sight.js';
+import { attachButton, createDraft, isPictureFile, pastedFiles, shownEl, sightMark } from './sight-view.js';
 import { createFiles, filesIn } from './files.js';
 import { memoryFiles, openFiles } from './file-store.js';
-import { createFileDraft, filesEl, looksEl } from './file-view.js';
+import { createFileDraft, filesEl, looksEl, setPartly } from './file-view.js';
 import { typedRoom } from '../../../packages/idyl-files/src/bytes.js';
 import { folded } from '../../../packages/idyl-files/src/fold.js';
-import { answeredSince } from '../../../packages/idyl-files/src/talk.js';
-import { aboveLine, firstNotes, NOT, readingEnd, WORTH_SAYING } from '../../../packages/idyl-files/src/say.js';
+import { firstNotes, NOT, readingEnd } from '../../../packages/idyl-files/src/say.js';
 import { dictationView, micButton } from './dictation-view.js';
 import * as T from './text.js';
 
@@ -563,10 +562,10 @@ function shell(config) {
         h('div', { id: 'notice', class: 'wc-notice', hidden: true, role: 'status' }),
         h('section', { id: 'view-account', class: 'ac-view', hidden: true }),
         h('section', { id: 'view-chat', class: 'wc-chat', hidden: true, 'aria-label': 'Chat' },
+          h('div', { id: 'balance-old', class: 'wc-notice', hidden: true, role: 'status' }),
+          h('div', { id: 'dearer', class: 'wc-notice', hidden: true, role: 'status' }),
           h('div', { id: 'thread', class: 'wc-thread', 'aria-live': 'polite' }),
-          form,
-          h('p', { id: 'open-line', class: 'wc-open-line', hidden: true, dataset: { tip: PARTS.open.tip } }, lockIcon('open'), h('span', {}, OPEN_LINE, h('span', { id: 'open-price', class: 'tnum' })), h('span', { class: 'sr', text: ` ${PARTS.open.tip}` })),
-          h('p', { class: 'wc-label' }, T.WEB_LABEL, ' ', h('a', { href: T.DESKTOP_URL, target: '_blank', rel: 'noopener noreferrer', text: 'Get IDYL Desktop' }))))),
+          form))),
     verifyDialog(), warningDialog());
 }
 
@@ -599,10 +598,10 @@ function renderTop() {
   const side = $('#side-balance');
   side.title = old ?? 'Billing';
   side.replaceChildren(h('span', { text: 'Balance ' }), h('strong', { class: 'tnum', text: amount }), ...(old ? [h('small', { class: 'wc-old', text: 'not updated' })] : []));
+  headsUp('balance-old', old && String(state.balanceAt), old, h('button', { type: 'button', class: 'wc-link', onclick: (ev) => { ev.target.disabled = true; refreshAccount().then(() => { ev.target.disabled = false; renderTop(); }); }, text: 'Try again' }));
   const empty = $('#no-funds'); // said before the first message is written, not after it was refused
-  empty.hidden = !old && a?.balance_usd_micro !== 0;
-  empty.replaceChildren(...(empty.hidden ? [] : old ? [old, ' ', h('button', { type: 'button', class: 'wc-link', onclick: (ev) => { ev.target.disabled = true; refreshAccount().then(renderTop); }, text: 'Try again' })]
-    : state.topup === 'paused' ? [`Your balance is ${amount}. ${T.CREDIT_PAUSED} `, topUpLink('Billing')] : state.topup === false ? [`Your balance is ${amount}. ${T.TOPUP_AWAY.split('. ')[0]}.`] : [`Your balance is ${amount}. `, topUpLink('Top up'), ' to send your message.']));
+  empty.hidden = Boolean(old) || a?.balance_usd_micro !== 0;
+  empty.replaceChildren(...(empty.hidden ? [] : [`Your balance is ${amount}. `, ...(state.topup === 'paused' ? ['Crediting is paused. ', topUpLink('Billing')] : state.topup === false ? ['Top-ups are not available now.'] : [topUpLink('Top up'), ' to send your message.'])]));
 }
 const topUpLink = (text) => h('a', { class: 'wc-link', href: '#billing', text });
 
@@ -1270,25 +1269,33 @@ function notice(text) {
   n.replaceChildren(text ? h('span', { text }) : '', text ? h('button', { type: 'button', class: 'wc-link', onclick: () => notice(null), text: 'Dismiss' }) : '');
 }
 
+const dismissed = new Set();
+/** A word at the top of the chat about something that stops nothing (R-F10), until the person dismisses it. key: what it is about; null: nothing to say. */
+function headsUp(id, key, ...content) {
+  const el = $(`#${id}`);
+  const say = key && !dismissed.has(`${id} ${key}`) ? key : '';
+  if ((el.dataset.key ?? '') === say) return; // said once
+  el.dataset.key = say;
+  el.hidden = !say;
+  el.replaceChildren(...(say ? [h('span', {}, content[0]), ...content.slice(1), h('button', { type: 'button', class: 'wc-link', onclick: (ev) => { dismissed.add(`${id} ${key}`); headsUp(id, null); if (ev.detail === 0) $('#prompt').focus(); }, text: 'Dismiss' })] : []));
+}
+
 // ---- composer ---------------------------------------------------------------------------------------------------
 function composer() {
   return h('form', { id: 'composer', class: 'wc-composer', onsubmit: (ev) => { ev.preventDefault(); send(); } },
     h('div', { id: 'attached', class: 'wc-attached', role: 'list', 'aria-label': T.ATTACHED, hidden: true }, h('span', { id: 'attached-pictures', role: 'none' }), h('span', { id: 'attached-files', role: 'none' })),
-    h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onpaste: (ev) => { if (attachFiles(pastedFiles(ev.clipboardData))) ev.preventDefault(); }, oninput: () => renderSight(picked()) /* a long text takes the room of older pictures */, onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
+    h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onpaste: (ev) => { if (attachFiles(pastedFiles(ev.clipboardData))) ev.preventDefault(); }, onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
     h('div', { class: 'wc-controls' },
       h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onpointerdown: touched, onkeydown: (ev) => { if (ev.key !== 'Tab') touched(); }, onchange: async (ev) => { if (!await choose(ev.target.value)) return; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } }),
         h('span', { id: 'open-tag', class: 'wc-open-tag', hidden: true, dataset: { tip: PARTS.open.tip }, onclick: (ev) => ev.preventDefault(), text: OPEN_TAG })),
       h('label', { class: 'wc-sel mo-yield', id: 'effort-wrap' }, h('span', { class: 'sr', id: 'effort-name', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { if (direct()) state.pref.size = ev.target.value; else state.pref.effort = ev.target.value || null; focusAfterMouse($('#prompt')); } })),
-      h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Spending cap for this conversation' }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value).then(() => focusAfterMouse($('#prompt'))) })),
-      h('span', { id: 'spent', class: 'wc-spent tnum mo-yield' }),
+      h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', id: 'cap-name', text: T.CAP_NAME() }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value).then(() => focusAfterMouse($('#prompt'))) })),
       attachButton({ files: attachFiles }),
       h('button', { id: 'send', type: 'submit', class: 'btn-gold btn-sm', text: 'Send' })),
     h('div', { id: 'attach-note', class: 'wc-err', role: 'alert', hidden: true }),
     h('p', { id: 'sight', class: 'wc-dearer', role: 'status', hidden: true }),
-    h('p', { id: 'files-line', class: 'wc-dearer is-quiet', role: 'status', hidden: true }),
     h('p', { id: 'no-funds', class: 'wc-dearer', role: 'status', hidden: true }),
-    h('p', { id: 'unavailable', class: 'wc-dearer', role: 'status', hidden: true }),
-    h('p', { id: 'dearer', class: 'wc-dearer', role: 'status', hidden: true }));
+    h('p', { id: 'unavailable', class: 'wc-dearer', role: 'status', hidden: true }));
 }
 
 // ---- files and pictures a person sends (files.js, file-view.js; sight.js, sight-view.js) ------------------------------
@@ -1303,11 +1310,11 @@ function sayAttach(text) {
   else if (!attachSaid.why.includes(text)) attachSaid.why.push(text);
   renderNotes();
 }
-/** Under the box: why some were not attached, then what is missing of those that are. Two at once, the rest behind a word. */
+/** At the box: why some were not attached. Two at once, the rest behind a word. */
 function renderNotes() {
   const box = $('#attach-note');
   if (!box) return;
-  const { shown, more } = firstNotes([...attachSaid.why.map((text) => ({ text })), ...(state.fileDraft?.notes ?? []).map((text) => ({ text, class: 'is-quiet' }))], attachSaid.all);
+  const { shown, more } = firstNotes(attachSaid.why.map((text) => ({ text })), attachSaid.all);
   const key = JSON.stringify([shown, more]);
   if (box.dataset.key === key) return;
   box.dataset.key = key;
@@ -1315,7 +1322,7 @@ function renderNotes() {
   box.replaceChildren(list, ...(more ? [h('button', { type: 'button', class: 'wc-link', onclick: () => { attachSaid.all = true; renderNotes(); $('#attach-note .wc-notes').focus(); }, text: more })] : []));
   box.hidden = !shown.length;
 }
-/** → whether they are taken. Pictures also while a model that does not see is picked: then the line below the box asks (R-V11). folders: the names of those that were dropped. */
+/** → whether they are taken. Pictures also while a model that does not see is picked: then the box asks (R-V11). folders: the names of those that were dropped. */
 function attachFiles(files, folders = []) {
   if ((!files.length && !folders.length) || !state.session) return false;
   sayAttach(null);
@@ -1328,7 +1335,7 @@ function attachFiles(files, folders = []) {
   return true;
 }
 function startAttaching() {
-  const changed = () => { $('#attached').hidden = !state.draft.list.length && !state.fileDraft.any; renderNotes(); renderComposer(); };
+  const changed = () => { $('#attached').hidden = !state.draft.list.length && !state.fileDraft.any; renderComposer(); };
   state.fileDraft = createFileDraft({ cells: $('#attached-files'), files: state.files, changed, say: sayAttach });
   state.draft = createDraft({ row: $('#attached-pictures'), changed, say: sayAttach, limits: sightLimits });
   const box = $('#view-chat');
@@ -1343,70 +1350,61 @@ function startAttaching() {
     if (attachFiles(all.filter((x) => !x.folder).map((x) => x.file), all.filter((x) => x.folder).map((x) => x.file.name))) ev.preventDefault();
   });
 }
-let filesSaid = { key: null, at: null, word: null };
-/** What the files cost with the next message (R-F10, R-F8). Reckoned beside the page: the old words stay until the new ones are there. */
-function renderFilesLine(off) {
+/** The limit of the conversation: what it has cost so far is in its name and tip, what the files may cost in its tip (R-F10). */
+function renderCap(files = null) {
   const { conv } = state;
-  const list = state.fileDraft.list;
-  const p = $('#files-line');
-  const show = (text, details = null) => {
-    if (p.textContent !== (text ?? '')) p.textContent = text ?? '';
-    p.hidden = !text;
-    const cap = $('#cap'); // the details stand beside the limit, also once the line is gone
-    if (details) { cap.parentNode.dataset.tip = details; cap.setAttribute('aria-description', details); } else { delete cap.parentNode.dataset.tip; cap.removeAttribute('aria-description'); }
-  };
-  if (!off?.available || state.abort || (!state.fileDraft.any && !conv?.messages.some((m) => m.files?.length))) { filesSaid = { key: null, at: null, word: null }; return show(null); }
-  if (off.kind === 'picture') return show(state.fileDraft.any ? T.FILES_STAY : null);
-  const line = (word) => { const goes = word?.above ? picturesGo(off) : null; return aboveLine(word, goes?.n ? goes : null); };
-  const at = `${conv?.id} ${off.id} ${off.price_in}`;
-  const typed = typedRoom($('#prompt').value);
-  const key = JSON.stringify([at, conv?.messages.length, list.map((f) => f.id), typed]);
-  if (filesSaid.key !== key) {
-    filesSaid = { key, at, word: filesSaid.at === at ? filesSaid.word : null };
-    const messages = [...(conv?.messages ?? []), { role: 'user', content: '', files: list }];
-    const used = answeredSince(conv?.messages ?? [], (m) => m.files?.length).map(({ id, goes }) => ({ model: state.offerings.find((o) => o.id === id), goes })).filter((x) => x.model);
-    state.files.line((say, o) => turns(messages, pictureMode(state.api.images(), o.off, wantPictures()), null, { say, read: o.read }), messages, off, { attached: list.length > 0, used, typed }).catch(() => null).then((word) => {
-      if (filesSaid.key !== key) return;
-      filesSaid.word = word;
-      renderSight(off); // the pictures' part of it
-      show(line(word), word?.details);
-    });
+  const cap = $('#cap');
+  const spent = conv ? fmtMicro((conv.spentBefore || 0) + (conv.taskSpent || 0)) : null;
+  const name = T.CAP_NAME(spent);
+  if ($('#cap-name').textContent !== name) $('#cap-name').textContent = name;
+  const tip = [spent && T.SPENT_TIP(spent), files].filter(Boolean).join(' ');
+  if (tip) cap.parentNode.dataset.tip = tip; else delete cap.parentNode.dataset.tip;
+  if (files) cap.setAttribute('aria-description', files); else cap.removeAttribute('aria-description');
+}
+let filesSaid = { key: null };
+/**
+ * What the files cost with the next message is in the tip of the limit (R-F10); what this model gets only in part, on the file itself
+ * (R-F8). Reckoned beside the page: the old words stay until the new ones are there.
+ */
+function renderFiles(off) {
+  const { conv } = state;
+  const { list } = state.fileDraft;
+  const show = () => { renderCap(state.abort ? null : filesSaid.details); setPartly(filesSaid.partly); };
+  if (state.abort) return show();
+  if (off?.kind === 'picture') filesSaid = { key: null, partly: new Map(list.map((f) => [f.id, T.FILE_STAYS])) };
+  else if (!off?.available || (!list.length && !conv?.messages.some((m) => m.files?.length))) filesSaid = { key: null };
+  else {
+    const at = `${conv?.id} ${off.id} ${off.price_in}`;
+    const typed = typedRoom($('#prompt').value);
+    const key = JSON.stringify([at, conv?.messages.length, off.context_window, off.tools_mode, off.tools, list.map((f) => f.id), typed]);
+    if (filesSaid.key !== key) {
+      const said = (filesSaid = { ...(filesSaid.at === at ? filesSaid : {}), key, at });
+      const messages = [...(conv?.messages ?? []), { role: 'user', content: '', files: list }];
+      state.files.words((say, o) => turns(messages, pictureMode(state.api.images(), off, wantPictures()), null, { say, read: o.read }), messages, off, { typed }).catch(() => null).then((word) => {
+        if (filesSaid !== said) return;
+        said.details = word?.details ?? null;
+        said.partly = new Map([...(word?.partly ?? [])].map(([id, has]) => [id, T.FILE_PARTLY(has)]));
+        show();
+      });
+    }
   }
-  show(line(filesSaid.word), filesSaid.word?.details);
+  show();
 }
 /** The person's word that this model gets the text alone: for this conversation, until pictures go along again. */
 const agreed = () => (state.conv ?? state.pref).textOnly ?? null;
 function agree(id) { const at = state.conv ?? state.pref; if (id) at.textOnly = id; else delete at.textOnly; }
-/** The pictures that go along with the next message: how many, what they cost at most, how many of the oldest no longer go; null: none. */
-function picturesGo(off) {
-  if (!off?.available || !seesNow(off)) return null;
-  const waiting = state.draft.list.filter((x) => x.kept);
-  const have = new Map([...state.shown, ...waiting.map((x) => [x.id, x.kept])]);
-  const next = going([...(state.conv?.messages ?? []), { shown: waiting, content: $('#prompt').value }], have, off.sees);
-  const out = [...goingOn()].filter((id) => !next.has(id)).length;
-  if (!next.size) return out ? { n: 0, micro: 0, out } : null;
-  return { n: next.size, micro: pictureCost(off, [...next].map((id) => have.get(id))), out, again: pictureMode(state.api.images(), off, wantPictures()) === 'tool' };
-}
-/** What there is to say of the pictures before the next message is sent. ask: nothing goes until the person has chosen (R-V11). null: there are none. */
+/** The model does not see and there are pictures: nothing goes until the person has chosen (R-V11). null: nothing to choose. */
 function sightWord(off) {
   const waiting = state.draft.list.filter((x) => x.kept);
-  if (!off?.available || (!state.draft.list.length && !state.conv)) return null;
+  if (!off?.available || seesNow(off) || (!state.draft.list.length && !state.conv)) return null;
   const now = goingOn();
-  if (seesNow(off)) {
-    const goes = picturesGo(off);
-    // One line of cost: with files it is theirs. Less than a tenth of a cent is not said.
-    const cost = goes?.n && goes.micro >= WORTH_SAYING && !filesSaid.word?.parts?.cost && T.SIGHT_COST(goes.n, upTo(goes.micro), goes.again);
-    const text = [cost, goes?.out && T.SIGHT_OUT(goes.out)].filter(Boolean).join(' ');
-    return text ? { key: 'goes', text } : null;
-  }
   const makes = off.kind === 'picture'; // it gets the text of one message, never the conversation
   if (!waiting.length && (makes || !now.size)) return null;
-  const name = modelName(off);
-  if (agreed() === off.id) return { key: `alone ${off.id}`, text: T.TEXT_ALONE(name) };
+  if (agreed() === off.id) return null;
   const why = makes ? 'makes' : state.saw.has(off.id) || state.conv?.sight === off.id ? 'now' : 'never';
   const back = [state.conv?.sight, state.sawLast].map((id) => state.offerings.find((o) => o.id === id)).find((o) => o?.available && seesNow(o)) ?? null;
   const other = back ? 'back' : someoneSees() ? 'other' : '';
-  return { key: `${why} ${off.id} ${other} ${back?.id}`, ask: true, text: T.NO_SIGHT[why](name), back, other };
+  return { key: `${why} ${off.id} ${other} ${back?.id}`, text: T.NO_SIGHT[why], back, other };
 }
 function renderSight(off) {
   const name = someoneSees() ? T.ATTACH_BOTH : T.ATTACH;
@@ -1416,32 +1414,28 @@ function renderSight(off) {
   if (seesNow(off)) state.sawLast = off.id;
   const p = $('#sight');
   const word = sightWord(off);
-  const key = word ? `${word.key} ${word.text}` : '';
+  const key = word?.key ?? '';
   if (p.dataset.key !== key) { // said once; its buttons keep the focus
     p.dataset.key = key;
     p.hidden = !word;
-    p.classList.toggle('is-quiet', Boolean(word) && !word.ask);
-    const way = (text, onclick) => [' ', h('button', { type: 'button', class: 'wc-link', onclick, text })];
-    p.replaceChildren(...(!word ? [] : [word.text, ...(!word.ask ? [] : [
-      ...way(T.WITHOUT_PICTURES, (ev) => {
-        agree(picked()?.id);
-        renderComposer();
-        const goes = Boolean($('#prompt').value.trim());
-        if (goes) send();
-        if (!goes || ev.detail === 0) $('#prompt').focus(); // by keyboard too: this button is gone
-      }),
-      ...(word.other === 'back' ? way(T.KEEP_MODEL(modelName(word.back)), () => { setPick(word.back.id); renderComposer(); $('#prompt').focus(); }) : word.other ? way(T.OTHER_MODEL, openModelList) : []),
-    ])]));
+    const way = (text, name, onclick) => h('button', { type: 'button', class: 'wc-link', 'aria-label': name, title: name, onclick, text });
+    const alone = () => way(T.WITHOUT_PICTURES.text, T.WITHOUT_PICTURES.name, (ev) => {
+      agree(picked()?.id);
+      renderComposer();
+      const goes = Boolean($('#prompt').value.trim());
+      if (goes) send();
+      if (!goes || ev.detail === 0) $('#prompt').focus(); // by keyboard too: this button is gone
+    });
+    const keep = () => { const name = T.KEEP_MODEL(modelName(word.back)); return way(name, name, () => { setPick(word.back.id); renderComposer(); $('#prompt').focus(); }); };
+    p.replaceChildren(...(!word ? [] : [h('span', {}, h('span', { class: 'wc-this', text: 'This model ' }), h('span', { class: 'wc-why', text: word.text })),
+      alone(), ...(word.other === 'back' ? [keep()] : word.other ? [way(T.OTHER_MODEL.text, T.OTHER_MODEL.name, openModelList)] : [])]));
   }
-  return word?.ask === true;
+  return Boolean(word);
 }
 
-const TOLD_KEY = 'idyl.web.dictation-price';
-let toldHere = null; // only when the browser would not keep it
 /** The microphone in the message box (dictation-view.js): what is said is written into the box, never sent from there. */
 function startDictation() {
   const entry = () => (state.session ? state.api.dictation() : null);
-  const mine = (line) => `${state.session?.account_id} ${line}`; // each account is told the price once, and again when it changes
   const dictation = createDictation({
     entry,
     async call(what, { signal } = {}) {
@@ -1463,8 +1457,6 @@ function startDictation() {
     box: $('#composer'), button, text: $('#prompt'), line: null, dictation,
     limit: () => entry()?.max_seconds ?? 120,
     offer: () => dictationState(entry()),
-    told: () => { let kept = toldHere; try { kept ??= globalThis.localStorage.getItem(TOLD_KEY); } catch { /* this tab only */ } const at = mine(''); return kept?.startsWith(at) ? kept.slice(at.length) : null; },
-    tell: (line) => { try { globalThis.localStorage.setItem(TOLD_KEY, mine(line)); } catch { toldHere = mine(line); } },
   });
 }
 
@@ -1499,22 +1491,19 @@ function renderComposer() {
   model.replaceChildren(...(state.offerings.length ? [...(privates.length ? heading('private') : []), ...privates, ...(inParts ? [...heading('open'), ...listOf('open')] : [])] : [h('option', { value: '', text: state.catalogRead ? 'No models available' : 'Getting the models…' })]));
   const off = picked();
   if (!off && state.offerings.length) model.prepend(h('option', { value: '', selected: true, disabled: true, text: state.offerings.some((o) => o.available) ? 'Pick a model' : 'No model available' }));
-  const open = isOpen(off);
-  $('#open-tag').hidden = $('#open-line').hidden = !open;
-  if (open) $('#open-price').textContent = ` · ${fmtMicro(off.price_in)} in · ${fmtMicro(off.price_out)} out per 1M tokens`;
+  $('#open-tag').hidden = !isOpen(off);
   const empty = $('.wc-empty'); // what it says is true of one kind only
   if (empty && empty.dataset.open !== String(state.pref.open)) renderThread();
   const why = $('#unavailable');
   const out = Boolean(off && !off.available);
   why.hidden = !out;
-  const reason = out ? `${T.unavailableText(off)} ${T.PICK_ANOTHER}` : '';
+  const reason = out ? T.unavailableLine(off) : '';
   if (why.textContent !== reason) why.textContent = reason; // said once, not at every reading of the catalog
   const levels = effortsOf(off);
   const was = !out && dearerThan(state.conv, off);
   const prices = (p) => [p.price_in, p.price_cached, p.price_out].map(fmtMicro);
-  const dearer = $('#dearer');
-  dearer.hidden = !was;
-  dearer.textContent = was ? T.dearerText(modelName(off), prices(priceNow(off)), prices(was)) : '';
+  const dearer = was ? T.dearerText(modelName(off), prices(priceNow(off)), prices(was)) : null;
+  headsUp('dearer', dearer && `${state.conv.id} ${dearer}`, dearer);
   const drawing = off?.kind === 'picture';
   $('#prompt').placeholder = drawing ? 'Describe the picture' : 'Message IDYL';
   const sizes = drawing && !out ? images.sizes : [];
@@ -1525,14 +1514,12 @@ function renderComposer() {
   else $('#effort').replaceChildren(h('option', { value: '', text: 'Effort: auto' }), ...levels.map((l) => h('option', { value: l, selected: l === state.pref.effort, text: `Effort: ${l}` })));
   const cap = state.conv?.capMicro ?? state.pref.cap;
   $('#cap').replaceChildren(...CAP_CHOICES.map((c) => h('option', { value: String(c), selected: c === cap, text: capText(c) })));
-  const spent = (state.conv?.spentBefore || 0) + (state.conv?.taskSpent || 0);
-  $('#spent').textContent = state.conv ? `Spent ${fmtMicro(spent)}` : '';
   const busy = Boolean(state.abort);
   const btn = $('#send');
   btn.textContent = busy ? 'Stop' : 'Send';
   btn.type = busy ? 'button' : 'submit';
   btn.onclick = busy ? () => state.abort?.abort() : null;
-  renderFilesLine(off); // first: it says the cost of both
+  renderFiles(off);
   const ask = renderSight(off);
   btn.disabled = !busy && (out || ask || state.draft.reading || state.fileDraft.reading);
   btn.classList.toggle('mo-wait', !busy); // while a person dictates Send waits, Stop does not
@@ -1685,7 +1672,7 @@ async function sendNow(again, wrote) {
     renderComposer();
     return notice(T.NOT_PICKED_HERE);
   }
-  if (waiting.some((x) => x.reading) || (!again && !drawing && state.fileDraft.reading) || (!again && sightWord(off)?.ask)) return; // the line beside the box asks; what is written stays
+  if (waiting.some((x) => x.reading) || (!again && !drawing && state.fileDraft.reading) || (!again && sightWord(off))) return; // the line beside the box asks; what is written stays
   if (!text && !attached.length && !seesNow(off)) return sayAttach(T.WRITE_FIRST); // only pictures, for a model that gets the text alone
   if (isOpen(off) && !saidYes()) return 'send';
   if (attached.length) {
@@ -1891,6 +1878,7 @@ function renderVerifyBody() {
   const rows = r ? [['Release', r.release_hash], ['Release list version', r.list_version], ['Gateway boot', r.boot_id], ['Encryption key id', r.key_id], ['TLS key (SHA-256 of its public key)', r.tls_spki], ['Checked at', new Date(r.verified_at).toISOString()]] : [];
   body.replaceChildren(
     h('p', { class: `wc-verify-state is-${g.state}`, text: g.state === 'verified' ? 'This page verified IDYL’s gateway.' : g.state === 'checking' ? 'Checking IDYL’s gateway…' : `${T.gatewayCheckText(g.code)} Nothing was sent.` }),
+    h('p', { id: 'verify-code' }, codeLabel()),
     rows.length ? h('dl', { class: 'wc-verify-facts' }, rows.map(([k, v]) => [h('dt', { text: k }), h('dd', { class: 'mono', text: String(v) })])) : null,
     h('h3', { text: 'Checked in this browser' }), h('ul', {}, lists.checked.map((t) => h('li', { text: t }))),
     h('h3', { text: 'What a browser cannot check' }), h('ul', {}, lists.cannot.map((t) => h('li', { text: t }))),

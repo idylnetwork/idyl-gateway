@@ -1,20 +1,19 @@
 // Dictation in the message box: its steps, the words the person reads, and the way the text comes in. What it looks like is
 // voice-ring.js and styles/dictation.css; recording and asking for the text is dictation.js. One source with Desktop.
 //
-//   const d = dictationView({ box, button, text, line, dictation, offer, told, tell });
+//   const d = dictationView({ box, button, text, line, dictation, offer });
 //     box        positioned, holds everything below; class mo-yield on what makes room while it listens, mo-wait on Send
 //     button     micButton(), in the last row of the controls; text: the <textarea>; line: what usually stands below it, or null:
 //                ours takes its place while there is something to say
 //     dictation  { listen() -> { level(): 0..1, stop(), gone() }, write(sound, { signal }) -> text, forget(sound) }; errors carry a
 //                sentence in .message, .again when the same recording may be sent again, and .settings when openSettings() helps
-//     offer()    null (no dictation: no button) or { available, line }: the price in a sentence, or why there is none now
+//     offer()    null (no dictation: no button) or { available, line, price }: dictationState() of dictation.js
 //     limit()    how many seconds a recording may last
 //     carry      an object of the app's that outlives this view, or null: what is recorded or being written when the view goes is
 //                taken up by the next one
-//     told()     the price sentence this person was shown last; tell(sentence) keeps it. A new price is said again.
 //
-// The first press says the price and records nothing; the next one starts. The text goes in at the cursor, over a selection, as one
-// step of undo, and is never sent from here.
+// The first press records. What it costs is in the button's name and tip. At the box stands only what is going on, an error or a choice
+// (2026-12-28). The text goes in at the cursor, over a selection, as one step of undo, and is never sent from here.
 //
 // Nothing is recorded while the person cannot see this page: hidden, minimised, locked or asleep ends the recording. It is kept, and only
 // "Write it down" sends it. A page that is seen but has no focus goes on.
@@ -25,31 +24,33 @@ export const DICTATION_TEXT = Object.freeze({
   name: 'Dictate',
   stop: 'Stop dictation',
   cancel: 'Cancel dictation',
-  first: (price) => `${price} Press again to start.`,
   asking: 'Allow the microphone.',
-  listening: 'Listening. Press the ring or Enter when done, Esc to cancel.',
-  touch: 'Listening. Press the ring when done.', // no keys: Cancel stands beside it
+  hears: 'Listening',
+  writes: 'Writing it down',
   drop: 'Cancel',
+  // For a screen reader only, down to `done`.
+  listening: 'Listening. Press the ring or Enter when done, Esc to cancel.',
+  touch: 'Listening. Press the ring when done.', // no keys
   silence: 'Nothing heard yet. Still listening.',
   quiet: 'Quiet. Still listening.',
   last: 'Almost at the limit. What you said will be written down.',
   writing: 'Writing it down.',
+  cancelled: 'Cancelled. Nothing was sent.',
+  cancelledLate: 'Cancelled. If it was already written down, it is charged.',
   done: 'Check the words, then send.',
   nothing: 'No speech was heard. You were not charged.',
   error: 'The recording could not be written down.',
   again: 'Try again',
-  gone: 'The microphone is gone. What it heard until then is kept.',
+  gone: 'The microphone is gone. What it heard is kept.',
   goneEmpty: 'The microphone is gone. Nothing was sent.',
   paused: 'Recording stopped. What was heard is kept.',
   writeIt: 'Write it down',
   settings: 'Open settings',
-  cancelled: 'Cancelled. Nothing was sent.',
-  cancelledLate: 'Cancelled. If it was already written down, it is charged.',
+  priced: (price) => `The price of dictation is now ${price}. Nothing was charged.`,
 });
 const LAST = 5; // seconds before the limit from which it is counted down
 const ASLEEP = 5000; // ms without a step of our clock: the computer slept, or the page was frozen
 const SENT_NOTE = 15_000; // ms a sentence about a text already sent stays
-const READ = 600; // ms the price must have been there before a press starts
 const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const NS = 'http://www.w3.org/2000/svg';
 
@@ -72,11 +73,12 @@ export function micButton() {
 /** What goes in between the text before and after the cursor, with the spaces it needs. */
 export const fitted = (before, words, after) => (before && !/\s$/.test(before) ? ' ' : '') + words + (after && !/^[\s.,;:!?)\]}]/.test(after) ? ' ' : '');
 
-export function dictationView({ box, button, text, line, dictation, offer, told, tell, limit = () => 120, carry = null, reduced }) {
+export function dictationView({ box, button, text, line, dictation, offer, limit = () => 120, carry = null, reduced }) {
   const T = DICTATION_TEXT;
   const still = reduced ?? lessMotion();
   const touch = globalThis.matchMedia?.('(hover: none) and (pointer: coarse)').matches === true;
   const listening = touch ? T.touch : T.listening;
+  const key = (name, k) => (touch ? name : `${name} (${k})`);
   const time = document.createElement('span');
   time.className = 'mo-time';
   time.setAttribute('aria-hidden', 'true');
@@ -84,14 +86,18 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
   again.type = 'button';
   again.className = 'mo-again';
   again.hidden = true;
+  // At the box stands only a word for the state or what has to be done now; the whole sentence is for a screen reader.
   const words = document.createElement('span');
-  words.setAttribute('role', 'status');
+  words.setAttribute('aria-hidden', 'true');
+  const heard = document.createElement('span');
+  heard.className = 'mo-heard';
+  heard.setAttribute('role', 'status');
   const own = document.createElement('p');
   own.className = 'mo-say';
   own.hidden = true;
-  own.append(words, again);
-  if (line) line.after(own);
-  else box.append(own);
+  own.append(words, ' ', again);
+  if (line) line.after(heard, own);
+  else box.append(heard, own);
   button.parentElement.classList.add('mo-controls');
   button.parentElement.append(time);
   box.classList.add('mo-dictates');
@@ -103,7 +109,6 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
   let ticker = 0;
   let calm = 0;
   let arriving = null;
-  let priced = -Infinity; // when the price appeared
   let opening = false; // the microphone is being asked for: also after a cancel, until the system has answered
   let any = false; // the recording that runs has heard something
   let coming = null; // the text that is on its way
@@ -116,31 +121,43 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
   let act = null;
   function offerTo(label, go) {
     act = label ? go : null;
+    if (!label && document.activeElement === again) button.focus({ preventScroll: true }); // a keyboard keeps its place
     again.hidden = !label;
     if (label) again.textContent = label;
+    again.title = label === T.drop && !touch ? `${label} (Esc)` : '';
   }
-  function say(sentence) {
-    if (words.textContent !== (sentence ?? '')) words.textContent = sentence ?? '';
-    own.hidden = !sentence;
-    line?.classList.toggle('mo-away', Boolean(sentence));
+  /** seen: what stands at the box, null: nothing */
+  function say(sentence, seen = sentence) {
+    for (const [el, s] of [[heard, sentence], [words, seen]]) if (el.textContent !== (s ?? '')) el.textContent = s ?? '';
+    own.hidden = !seen;
+    line?.classList.toggle('mo-away', Boolean(seen));
   }
-  function show(next, sentence) {
+  function show(next, sentence, seen = sentence) {
     phase = next;
     box.dataset.voice = next;
     const busy = next !== 'idle';
     button.hidden = !busy && !offer(); // switched off meanwhile: it stays until this one is over
     box.classList.toggle('is-voice', busy);
-    button.setAttribute('aria-label', next === 'listening' ? T.stop : busy ? T.cancel : T.name);
-    button.title = busy ? button.getAttribute('aria-label') : `${T.name}. ${offer()?.line ?? ''}`.trim();
-    say(sentence);
+    if (busy) {
+      button.setAttribute('aria-label', next === 'listening' ? T.stop : T.cancel);
+      button.title = next === 'listening' ? key(T.stop, 'Enter') : key(T.cancel, 'Esc');
+    } else named();
+    say(sentence, seen);
   }
-  /** Idle again, with one sentence for as long as it takes to read it; ms = null: it stays. */
-  function rest(sentence, ms = 5000) {
+  /** What a dictation costs, or why there is none now, is in the button's name and tip. */
+  function named() {
+    const name = `${T.name}. ${offer()?.line ?? ''}`.trim();
+    button.setAttribute('aria-label', name);
+    button.title = name;
+  }
+  /** Idle again, with one sentence for as long as it takes to read it; ms = null: it stays. seen: as in say() */
+  function rest(sentence, ms = 5000, seen = sentence) {
     clearInterval(ticker);
     clearTimeout(calm);
     time.textContent = '';
     box.classList.remove('is-last');
-    show('idle', kept && (!sentence || sentence === T.done) ? kept : sentence);
+    if (kept && (!sentence || sentence === T.done)) show('idle', kept);
+    else show('idle', sentence, seen);
     if (sentence && ms) calm = setTimeout(() => { if (phase === 'idle') sayNote(); }, ms);
     if (kept && words.textContent === kept) sayNote();
   }
@@ -181,8 +198,6 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
     const o = offer();
     if (!o) return;
     if (!o.available) { rest(o.line); return; }
-    if (told() !== o.line) { tell(o.line); priced = performance.now(); rest(T.first(o.line), null); return; }
-    if (performance.now() - priced < READ) return;
     if (opening) { rest(T.asking); return; }
     finishWords();
     drop();
@@ -203,13 +218,13 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
     }
     if (me !== run) { dictation.forget(got); return; }
     sound = got;
-    show('listening', listening);
+    show('listening', listening, T.hears);
     any = false;
     if (!seen()) { hold(T.paused, null); return; }
-    if (touch) offerTo(T.drop, cancel);
+    offerTo(T.drop, cancel);
     ring.state('listening');
     const begun = performance.now();
-    let heard = begun;
+    let spoke = begun;
     let step = Date.now(); // goes on while the computer sleeps, which performance.now() may not
     const most = limit();
     ticker = setInterval(() => {
@@ -221,13 +236,13 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
       if (sound.gone?.()) { hold(T.gone, T.goneEmpty); return; }
       const x = sound.level();
       ring.level(x);
-      if (x > 0.12) { heard = now; any = true; }
+      if (x > 0.12) { spoke = now; any = true; }
       const left = most - s;
       const last = left <= LAST;
       time.textContent = last ? `0:0${Math.max(0, Math.ceil(left))}` : clock(s);
       box.classList.toggle('is-last', last);
       ring.remaining(last ? left / LAST : null);
-      say(last ? T.last : now - heard > 2500 ? (any ? T.quiet : T.silence) : listening);
+      say(last ? T.last : now - spoke > 2500 ? (any ? T.quiet : T.silence) : listening, T.hears);
       if (left <= 0) { if (seen()) stop(); else leave(); }
     }, 33);
   }
@@ -252,9 +267,10 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
     const me = run;
     went = false;
     box.classList.remove('is-last');
-    offerTo(null);
+    offerTo(T.drop, cancel);
     clearTimeout(calm);
-    show('writing', T.writing);
+    show('writing', T.writing, T.writes);
+    const price = offer()?.price; // what is agreed to
     asked = going?.asked ?? new AbortController();
     coming = going ?? { asked, text: dictation.write(sound, { signal: asked.signal }) };
     let written;
@@ -263,14 +279,13 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
       ring.state('idle');
       if (e?.again) offerTo(T.again, retry); // it is kept until this button, a new recording or Esc
       else drop();
-      const o = offer();
-      const dearer = e?.again && o?.available && told() !== o.line ? ` ${o.line}` : ''; // a new price is read before the next try
-      if (dearer) tell(o.line);
-      rest(`${e?.message || T.error}${dearer}`, e?.again ? null : 8000);
+      const now = offer()?.price;
+      rest(e?.code === 'price_changed' && now && now !== price ? T.priced(now) : e?.message || T.error, e?.again ? null : 8000); // a new price is read before the next try
       return;
     }
     if (me !== run) return;
     sound = null; // written down: let go of by dictation.js
+    offerTo(null);
     if (!written) { ring.state('idle'); rest(T.nothing); return; }
     await arrive(written);
   }
@@ -304,7 +319,7 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
       text.dispatchEvent(new Event('input', { bubbles: true }));
     }
     inserting = false;
-    rest(T.done, 6000);
+    rest(T.done, 6000, null); // a good end needs no word
     if (still || document.hidden || !box.getClientRects().length || box.classList.contains('mo-plain')) { ring.state('idle'); return; }
     const veil = document.createElement('div'); // the same words over the box, each on its own
     veil.className = 'mo-words';
@@ -338,7 +353,7 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
       if (!act) return false;
       const had = sound;
       drop();
-      rest(had ? T.cancelled : null, 2500);
+      rest(had ? T.cancelled : null, 2500, null);
       return true;
     }
     run++;
@@ -346,7 +361,7 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
     asked?.abort();
     drop();
     ring.state('idle');
-    rest(late ? T.cancelledLate : T.cancelled, late ? 5000 : 2500);
+    rest(late ? T.cancelledLate : T.cancelled, late ? 5000 : 2500, null);
     return true;
   }
   const press = (ev) => { if (ev.detail > 1) return; if (phase === 'idle') start(); else if (phase === 'listening') stop(); else cancel(); };
@@ -356,11 +371,14 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
     if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
     if (ev.target.closest?.('dialog, [role="menu"], [role="listbox"], [role="dialog"], [data-ask-card]')) return; // these have keys of their own
     const here = ev.target === text || ev.target === button || ev.target === again || ev.target === document.body;
-    const mine = ev.key === 'Escape' ? (phase !== 'idle' || here) && cancel() : ev.key === 'Enter' && here && (phase === 'listening' ? (stop(), true) : phase === 'writing' && ev.target === text); // Enter waits, as Send does
+    const mine = ev.key === 'Escape' ? (phase !== 'idle' || here) && cancel() : ev.key === 'Enter' && here && ev.target !== again && (phase === 'listening' ? (stop(), true) : phase === 'writing' && ev.target === text); // Enter waits, as Send does
     if (mine) { ev.preventDefault(); ev.stopPropagation(); }
   };
   button.addEventListener('click', press);
-  const doIt = () => act?.();
+  const doIt = (ev) => {
+    if (ev.detail > 1) return; // a double click is one press: the button may say something else by now
+    act?.();
+  };
   again.addEventListener('click', doIt);
   document.addEventListener('keydown', keys, true);
   const away = () => { if (document.hidden) leave(); };
@@ -371,7 +389,7 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
   function refresh() {
     const o = offer();
     button.hidden = !o && phase === 'idle';
-    if (phase === 'idle') button.title = `${T.name}. ${o?.line ?? ''}`.trim();
+    if (phase === 'idle') named();
   }
   /** The person goes where this box is not seen: no recording runs unseen. */
   function leave() {
@@ -414,6 +432,7 @@ export function dictationView({ box, button, text, line, dictation, offer, told,
       document.removeEventListener('visibilitychange', away);
       text.removeEventListener('input', edited);
       own.remove();
+      heard.remove();
       time.remove();
       box.classList.remove('mo-dictates');
     },

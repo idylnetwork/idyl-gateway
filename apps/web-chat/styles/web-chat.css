@@ -161,7 +161,8 @@ body { overflow: hidden; }
 }
 .wc-gw.is-failed .dot { background: var(--ember); }
 .wc-notice { flex: none; display: flex; align-items: start; gap: 16px; padding: 12px var(--gutter); background: #f2bf720a; color: #e1ccac; border-bottom: 1px solid #f2bf7226; font-size: 13px; max-height: 25dvh; overflow: auto; }
-.wc-notice button { margin-left: auto; }
+.wc-notice button { flex: none; margin-left: auto; }
+.wc-notice button + button { margin-left: 0; }
 
 @media (min-width: 761px) {
   .wc-app.is-chat .wc-side :is(.wc-word, .ac-nav span) { display: none; }
@@ -271,7 +272,7 @@ body { overflow: hidden; }
 .wc-evidence dd, .wc-verify-facts dd { margin: 0; color: var(--bone-2); overflow-wrap: anywhere; font-size: 12px; }
 
 .wc-composer {
-  flex: none; margin: 0 var(--chat-inset) 10px; padding: 14px 12px 10px;
+  flex: none; margin: 0 var(--chat-inset) max(14px, env(safe-area-inset-bottom)); padding: 14px 12px 10px;
   border: 1px solid #454e5e; border-radius: 20px; background: var(--ink-850);
   box-shadow: 0 8px 32px #05070b30, inset 0 1px #ffffff06;
   display: flex; flex-direction: column; gap: 10px; transition: border-color .2s;
@@ -370,23 +371,17 @@ body { overflow: hidden; }
 .wc-open-tag { flex: none; margin-right: 24px; padding: 1px 7px; border-radius: 99px; font: 550 11px/1.5 var(--font-ui); color: var(--gold); background: rgba(242, 184, 91, .13); white-space: nowrap; cursor: default; }
 .wc-sel:has(.wc-open-tag:not([hidden])) { display: flex; align-items: center; max-width: 420px; }
 .wc-sel:has(.wc-open-tag:not([hidden])) select { padding-right: 6px; }
-.wc-open-line { flex: none; display: flex; align-items: center; justify-content: center; gap: 6px; margin: 0 auto 8px; padding: 0 18px; color: var(--gold); font-size: 12px; line-height: 1.45; cursor: default; }
-.wc-open-line[hidden] { display: none; }
-#open-price { color: var(--mute); }
 
 .wc-tip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: min(280px, calc(100vw - 16px)); padding: 8px 11px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--ink-800); color: var(--bone); font: 450 12.5px/1.45 var(--font-ui); box-shadow: var(--shadow-lift); pointer-events: none; z-index: 50; }
 .wc-sel:has(#cap) { flex: none; order: -2; }
 #cap { padding-left: 28px; }
 .wc-sel:has(#cap)::before { content: ''; width: 15px; height: 15px; border: 2px solid #8995a7; border-radius: 50%; position: absolute; left: 6px; top: 9px; pointer-events: none; }
-.wc-spent { order: -1; color: var(--mute); font-size: 12px; }
 #send { flex: none; border-radius: 50%; padding: 0; width: 36px; height: 36px; font-size: 0; position: relative; margin-left: 4px; }
 #send:disabled { opacity: .4; cursor: default; }
 #send::before, #send::after { content: ''; position: absolute; }
 #send[type=submit]::before { width: 2px; height: 16px; background: currentColor; border-radius: 2px; }
 #send[type=submit]::after { width: 11px; height: 11px; border: solid currentColor; border-width: 2px 2px 0 0; transform: translateY(-2px) rotate(-45deg); }
 #send[type=button]::before { width: 13px; height: 13px; background: currentColor; border-radius: 2px; }
-.wc-label { flex: none; margin: 0 auto max(14px, env(safe-area-inset-bottom)); max-width: 790px; padding: 0 18px; text-align: center; font-size: 12px; line-height: 1.5; color: var(--mute); }
-.wc-label a { color: var(--bone-2); text-decoration: underline; text-underline-offset: 2px; }
 
 /* Files and pictures a person sends (file-view.js, sight-view.js): in the box, the button, in a sent message */
 #attached-pictures, #attached-files { display: contents; }
@@ -408,11 +403,11 @@ body { overflow: hidden; }
 .wc-composer.is-drop { border-color: var(--gold); }
 #attach-note { display: grid; gap: 2px; justify-items: start; margin: 0; padding: 0 5px; font-size: 13px; overflow-wrap: anywhere; }
 .wc-notes { display: grid; gap: 2px; width: 100%; max-height: min(110px, 20dvh); overflow-y: auto; outline: 0; }
-.wc-notes .is-quiet { color: var(--mute); font-size: 12px; }
 #attach-note[hidden] { display: none; }
-:is(#sight, #files-line).is-quiet { color: var(--mute); font-size: 12px; }
 .wc-file { position: relative; display: inline-flex; align-items: center; gap: 7px; box-sizing: border-box; min-width: 0; max-width: min(260px, 100%); height: 34px; padding: 0 10px; overflow: hidden; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--ink-800); color: var(--bone-2); font-size: 13px; line-height: 1.5; }
 .wc-file svg { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; color: var(--gold); }
+.wc-file-what { display: inline-flex; align-items: center; gap: 7px; min-width: 0; height: 100%; }
+.wc-file-part { display: grid; flex: none; cursor: default; }
 .wc-file-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .wc-file-size { flex: none; color: var(--mute); font-size: 12px; }
 .wc-file.is-gone { max-width: 100%; }
@@ -431,7 +426,9 @@ body { overflow: hidden; }
 .wc-looks ul { margin: 4px 0 0; padding-left: 20px; overflow-wrap: anywhere; }
 .wc-looks .wc-looks-said { list-style: none; margin: 6px 0 2px -20px; }
 .chat-msg.is-assistant.is-assistant .wc-looks .chat-text { padding: 0; border: 0; color: inherit; font-size: inherit; line-height: 1.5; }
-#sight { display: flex; flex-wrap: wrap; gap: 2px 14px; }
+#sight { display: flex; gap: 14px; white-space: nowrap; }
+#sight > span, #sight button:first-of-type { flex: none; }
+#sight button { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .wc-shown { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .wc-shown + .chat-text { margin-top: 8px; }
 .wc-shown figure { position: relative; margin: 0; }
@@ -449,16 +446,18 @@ body { overflow: hidden; }
   .wc-attach { grid-area: 2 / 1; } /* in the cap's cell, before it */
   .wc-controls:has(.wc-attach:not([hidden])) .wc-sel:has(#cap) { margin-left: 36px; }
   #effort-wrap { grid-area: 1 / 3; justify-self: end; }
-  .wc-spent { grid-area: 2 / 2; font-size: 11px; }
   .wc-controls:has(#effort-wrap[hidden]) .wc-sel:first-child { grid-column-end: -1; }
   #send { grid-area: 2 / 3; justify-self: end; }
   .wc-controls .mo-mic { grid-area: 2 / 3; justify-self: end; margin-right: 44px; } /* left of Send, in its cell */
   .wc-sel select { font-size: 12px; height: 32px; width: 100%; max-width: 100%; }
   .wc-sel:has(#cap)::before { top: 8px; }
-  .wc-composer { gap: 4px; padding: 10px 8px 8px; }
+  .wc-composer { gap: 4px; margin-bottom: max(10px, env(safe-area-inset-bottom)); padding: 10px 8px 8px; }
   .wc-attached { max-height: 110px; } /* one row, and a piece of the next */
+  #sight { gap: 12px; }
+  #sight .wc-this { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } /* the rest says enough, in one line */
+  #sight .wc-why { display: inline-block; }
+  #sight .wc-why::first-letter { text-transform: uppercase; }
   .wc-notes { max-height: 73px; } /* three lines, and a piece of the next: the box stays on the screen */
-  .wc-label { font-size: 11px; margin-bottom: max(8px, env(safe-area-inset-bottom)); }
   .wc-empty-title { font-size: clamp(29px, 8cqw, 38px); }
   .wc-empty p { font-size: 13px; }
   .wc-examples { grid-template-columns: 1fr; margin-top: 8px; }
@@ -515,11 +514,6 @@ body { overflow: hidden; }
   .wc-examples { width: 100%; display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; }
   .wc-example { flex: 0 0 88%; scroll-snap-align: start; }
   .wc-example:focus-visible { outline-offset: -2px; }
-}
-@media (max-height: 700px) and (max-width: 760px) {
-  /* room for the conversation; the line is there in a new chat */
-  .wc-chat:has(.chat-msg) .wc-label { display: none; }
-  .wc-chat:has(.chat-msg) .wc-composer { margin-bottom: max(10px, env(safe-area-inset-bottom)); }
 }
 @media (max-height: 620px) and (max-width: 760px) {
   .wc-app.is-chat { overflow-y: auto; min-height: 0; grid-template-rows: auto minmax(390px, 1fr); }

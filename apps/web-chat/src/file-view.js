@@ -8,7 +8,7 @@ import { looksTitle, NOT, sizeText } from '../../../packages/idyl-files/src/say.
 import * as T from './text.js';
 
 const NS = 'http://www.w3.org/2000/svg';
-const ICONS = { page: 'M6 3.5h7.5L18.5 8.5V20.5H6zM13.5 3.5v5h5M9.5 12.5h5.5M9.5 16h4', cross: 'M7 7l10 10M17 7L7 17' };
+const ICONS = { page: 'M6 3.5h7.5L18.5 8.5V20.5H6zM13.5 3.5v5h5M9.5 12.5h5.5M9.5 16h4', cross: 'M7 7l10 10M17 7L7 17', part: 'M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 8v5M12 16v.3' };
 function icon(name) {
   const svg = document.createElementNS(NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
@@ -18,11 +18,32 @@ function icon(name) {
   svg.append(p);
   return svg;
 }
+const shown = new WeakMap(); // chip → what it says of its file
+let partly = new Map(); // file id → what the model picked now does not get of it
+/** What is missing of a file, for every model or for the one picked now, is a small sign on it, with the words in its name and tip (R-F8, R-F10). */
+function sign(el) {
+  const { f, about } = shown.get(el);
+  const words = [f.note, partly.get(f.id)].filter(Boolean).join(' ');
+  const what = el.querySelector('.wc-file-what');
+  const old = what.querySelector('.wc-file-part');
+  if ((old?.getAttribute('aria-label') ?? '') === words) return;
+  old?.remove();
+  if (words) { what.append(h('span', { class: 'wc-file-part', role: 'img', 'aria-label': words }, icon('part'))); what.dataset.tip = `${about} · ${words}`; what.removeAttribute('title'); } else { delete what.dataset.tip; what.title = about; }
+}
+/** map: file id → a sentence on what the model picked now does not get of it. On every file that is on the page. */
+export function setPartly(map = new Map()) {
+  partly = map;
+  for (const el of document.querySelectorAll('.wc-file')) sign(el);
+}
 function chip(f, { remove = null, gone = false } = {}) {
   const meta = gone ? T.FILE_GONE : f.reading ? T.READING(f.share) : sizeText(f.size);
-  return h('span', { class: `wc-file${gone ? ' is-gone' : ''}`, title: [f.name, f.reading ? null : meta, f.note].filter(Boolean).join(' · '), ...(remove ? { role: 'listitem' } : {}), dataset: { file: f.id, ...(f.reading ? { reading: '' } : {}) } },
-    icon('page'), h('span', { class: 'wc-file-name', dir: 'auto', text: f.name }), h('span', { class: 'wc-file-size tnum', text: meta }),
+  const about = f.reading ? f.name : `${f.name} · ${meta}`;
+  const el = h('span', { class: `wc-file${gone ? ' is-gone' : ''}`, ...(remove ? { role: 'listitem' } : {}), dataset: { file: f.id, ...(f.reading ? { reading: '' } : {}) } },
+    h('span', { class: 'wc-file-what', title: about }, icon('page'), h('span', { class: 'wc-file-name', dir: 'auto', text: f.name }), h('span', { class: 'wc-file-size tnum', text: meta })),
     remove ? h('button', { type: 'button', 'aria-label': T.REMOVE_PICTURE(f.name), title: T.REMOVE, onclick: remove }, icon('cross')) : null);
+  shown.set(el, { f, about });
+  sign(el);
+  return el;
 }
 
 /** The files of a sent message. gone: the ids of those that are not kept here any more. */
@@ -78,8 +99,6 @@ export function createFileDraft({ cells, files, changed, say }) {
     get list() { return list.filter((x) => !x.reading); },
     get reading() { return list.some((x) => x.reading); },
     get any() { return list.length > 0; },
-    /** What is missing of them, a sentence each. */
-    get notes() { return list.filter((x) => x.note).map((x) => T.FILE_NOTE(x.name, x.note)); },
     add(all) {
       if (!all.length) return;
       const news = all.slice(0, Math.max(0, FILES_IN_MESSAGE - list.length)).map((file) => ({ file, id: globalThis.crypto.randomUUID(), name: cleanName(file.name) || 'File', reading: true, share: 0 }));

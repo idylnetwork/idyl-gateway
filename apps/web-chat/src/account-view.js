@@ -6,6 +6,7 @@ import { createTopupView } from './topup-view.js';
 import { sightMark } from './sight-view.js';
 import { CAP_CHOICES, DEFAULT_CAP, NO_LIMIT } from './chat.js';
 import { modelsOf, topupWord } from './account-api.js';
+import { dictationState } from './dictation.js';
 import * as T from './text.js';
 import { keysScreen } from './keys-view.js';
 import { redrawn, redrawnIn } from './patch.js';
@@ -32,6 +33,8 @@ const duration = (ms) => (ms % 60_000 === 0 && ms > 60_000 ? `${ms / 60_000} min
 
 const card = (title, ...body) => h('section', { class: 'ac-card' }, h('h2', {}, title), ...body);
 const note = (...text) => h('p', { class: 'muted' }, ...text);
+/** R12, R-K3: who serves this page, and the way to more. In Settings and in "What this page checks". */
+export const codeLabel = () => [T.WEB_LABEL, ' ', h('a', { href: T.DESKTOP_URL, target: '_blank', rel: 'noopener noreferrer', text: 'Get IDYL Desktop' })];
 const facts = (rows) => h('dl', { class: 'ac-facts' }, rows.map(([k, v]) => h('div', {}, h('dt', { text: k }), h('dd', {}, v))));
 /** A table that turns into labelled rows on a narrow screen (data-label, account.css). */
 const table = (caption, heads, rows) => h('table', { class: 'ac-table' },
@@ -111,7 +114,8 @@ function effortRange(levels) {
   return h('span', { dataset: { tip: names.join(', ') }, text: names.length === 1 ? names[0] : names[0] + (names.length === 2 ? ' or ' : ' to ') + names.at(-1) });
 }
 
-function catalogView(models, useModel) {
+/** dictation(): dictationState(), or null. */
+function catalogView(models, useModel, dictation) {
   const search = h('input', { type: 'search', placeholder: 'Search models', 'aria-label': 'Search models' });
   const available = h('input', { type: 'checkbox' });
   const draw = () => {
@@ -131,12 +135,16 @@ function catalogView(models, useModel) {
         m.available ? h('button', { type: 'button', class: 'btn-ghost btn-sm', 'aria-label': 'Chat with ' + modelName(m), dataset: { offering: m.id }, onclick: () => useModel(m.id), text: 'Chat' }) : '—',
       ])))]) : h('p', { class: 'ac-results ac-empty', role: 'status', text: 'No matching models. Try another name or change the filter.' }));
   };
+  const spoken = h('p', { id: 'dictation-price', class: 'muted' });
+  const priced = () => { const d = dictation(); spoken.hidden = !d?.available; spoken.textContent = d?.available ? T.DICTATION_PRICE(d.line) : ''; };
+  priced();
   const results = redrawn(draw());
-  const refresh = () => results.update(draw());
+  const refresh = () => { priced(); results.update(draw()); };
   search.addEventListener('input', refresh);
   available.addEventListener('change', refresh);
   const nodes = [
     note('Prices are per 1 million tokens. Cached is input that repeats the start of a recent request, such as the earlier part of a long chat. A price can change when a provider goes down, is too busy or comes back; a message already sent keeps its price. The number beside a model is its intelligence score (' + INDEX_NAME + '): higher is better. The line under a name is the model ID for the API; a click copies it.'),
+    spoken,
     h('div', { class: 'ac-filters' }, search, h('label', {}, available, 'Available only')),
     results.el,
   ];
@@ -416,7 +424,7 @@ export function createAccountView({ api, actions, gatewayState }) {
       seed: () => { const offerings = actions.offerings(); return offerings.length ? { models: modelsOf(offerings), offerings } : null; }, // the chat reads the same list
       load: () => api.listModels(),
       took: ({ offerings }) => actions.setOfferings(offerings),
-      render: ({ models }) => (models.length ? catalogView(models, actions.useModel) : [note('No models are offered right now.')]),
+      render: ({ models }) => (models.length ? catalogView(models, actions.useModel, () => dictationState(api.dictation())) : [note('No models are offered right now.')]),
     },
     activity: {
       load: () => api.getUsage(),
@@ -520,7 +528,7 @@ export function createAccountView({ api, actions, gatewayState }) {
           a.open_consent?.since ? h('section', { class: 'ac-card', id: 'open-yes' }, h('h2', { text: OPEN_YES.title }), note(OPEN_YES.given(new Date(a.open_consent.since).toLocaleDateString('en-US', { dateStyle: 'long' }))),
             h('button', { type: 'button', class: 'btn-ghost btn-sm', onclick: (ev) => stopOpen(ev.currentTarget), text: OPEN_YES.takeBack }), h('div', { role: 'alert' })) : null,
           card('Gateway check', h('p', { text: verified ? 'This page verified IDYL’s gateway before sending anything.' : 'The gateway is not verified.' }),
-            h('button', { type: 'button', class: 'btn-ghost btn-sm', onclick: actions.openVerify, text: 'What this page checks' })),
+            h('button', { type: 'button', class: 'btn-ghost btn-sm', onclick: actions.openVerify, text: 'What this page checks' }), h('p', { id: 'page-code', class: 'muted' }, codeLabel())),
         ];
       },
     },

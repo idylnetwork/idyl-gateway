@@ -22,6 +22,7 @@
 .mo-away { display: none !important; }
 .mo-say { margin: 0; padding: 0 5px; color: var(--mute); font-size: 12.5px; line-height: 1.5; }
 .mo-say[hidden] { display: none; }
+.mo-heard { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .mo-again { padding: 0; margin-left: 8px; border: 0; background: none; color: var(--gold); font: inherit; font-size: 12.5px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
 .mo-again[hidden] { display: none; }
 @media (prefers-reduced-motion: reduce) { .mo-mic svg, .mo-yield, .mo-wait { transition: none; } }

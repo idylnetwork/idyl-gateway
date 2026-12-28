@@ -11,26 +11,27 @@ const BITS_PER_SECOND = 32_000;
 /** How long the browser may take to hand over the end of a recording. */
 const FLUSH_MS = 5_000;
 
-const USUAL = 'The recording could not be written down. You were not charged. Try again.';
+// One short line each: they stand at the message box, some with a button "Try again" (2026-12-28).
+const USUAL = 'It could not be written down. You were not charged.';
 const SAY = {
-  not_allowed: 'The microphone is blocked. Allow it in the settings of your browser or system.',
+  not_allowed: 'The microphone is blocked. Allow it in your browser or system.',
   not_readable: 'The microphone is in use or cannot be read.',
   no_microphone: 'No microphone was found.',
   cannot_record: 'Recording does not work in this browser.',
-  too_large: 'The recording is too large. Nothing was sent. Try a shorter one.',
-  relay_off: 'Dictation runs only over relay routes, and they are switched off for your account.',
+  too_large: 'Too large, nothing was sent. Try a shorter recording.',
+  relay_off: 'Dictation needs relay routes. They are off in your account.',
   no_route: 'Dictation is not available right now. You were not charged.',
-  audio_unreadable: 'The recording could not be read. You were not charged. Record it again.',
-  rate_limited: 'Too many recordings at once. You were not charged. Wait a moment and try again.',
-  busy: 'IDYL has no room for a recording this large right now. You were not charged. Wait a moment and try again.', // not yet approved
+  audio_unreadable: 'It could not be read. You were not charged. Record it again.',
+  rate_limited: 'Too many recordings at once. You were not charged.',
+  busy: 'No room for it right now. You were not charged.',
   no_funds: 'Your balance is too low for a recording. Nothing was charged.',
-  price_changed: 'The price of dictation has changed. Nothing was charged. Look at the new price and try again.',
-  first_token_timeout: 'Writing it down took too long. You were not charged. Try again.',
-  total_timeout: 'Writing it down took too long. You were not charged. Try again.',
+  price_changed: 'The price of dictation has changed. Nothing was charged.',
+  first_token_timeout: 'Writing it down took too long. You were not charged.',
+  total_timeout: 'Writing it down took too long. You were not charged.',
   auth_failed: 'You are signed out. Sign in and try again.',
   stopped: 'Stopped.',
-  unproven: 'The answer did not pass its check, so its text is not shown. Look at Usage for its charge.',
-  lost: 'The connection was lost before the text came. If it was written down, it was charged. Trying again counts as a new recording.',
+  unproven: 'The text failed its check and is not shown. Usage has its charge.',
+  lost: 'Connection lost. You may be charged, and again if you try again.',
 };
 /** Trying the same recording again cannot help. */
 const FINAL = new Set(['audio_unreadable', 'too_large', 'relay_off']);
@@ -48,13 +49,14 @@ export class DictationError extends Error {
 const dollars = (micro) => `$${(micro / 1e6).toFixed(6).replace(/0{1,4}$/, '')}`;
 /**
  * What the page shows, from the catalog's `dictation`: null (switched off, or a gateway that does not know it: no button), or
- * { available, line }: the price in a sentence, to be read before the first recording, or why there is none now.
+ * { available, line, price }: line is the price in a sentence, for the button's name and tip, or why there is none now.
  */
 export function dictationState(entry) {
   if (!entry) return null;
   if (!entry.available) return { available: false, line: entry.unavailable_reason ? 'Dictation is not available right now.' : SAY.relay_off };
   const minutes = entry.max_seconds / 60;
-  return { available: true, line: `${dollars(entry.price)} for each recording of up to ${minutes === 1 ? 'a minute' : `${minutes} minutes`}. Charged only when text comes back. It does not count toward the conversation’s cap.` };
+  const price = dollars(entry.price);
+  return { available: true, price, line: `${price} for each recording of up to ${minutes === 1 ? 'a minute' : `${minutes} minutes`}. Charged only when text comes back. It does not count toward the conversation’s cap.` };
 }
 
 /** The whole text from an answer's checked frames (idyl-verify's iterator); reader: createDictationReader() of idyl-protocol. */

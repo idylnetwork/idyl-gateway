@@ -4,7 +4,7 @@
 import { cleanName } from '../../../packages/idyl-files/src/kinds.js';
 import { isCode, notAttached } from '../../../packages/idyl-files/src/say.js';
 import { conversation } from '../../../packages/idyl-files/src/conversation.js';
-import { CONTEXT_UNKNOWN, filesWord, recordOf, talking } from '../../../packages/idyl-files/src/talk.js';
+import { CONTEXT_UNKNOWN, recordOf, talking } from '../../../packages/idyl-files/src/talk.js';
 import { webReading } from '../../../packages/idyl-files/src/web-host.js';
 import { DRAFT } from './file-store.js';
 
@@ -91,7 +91,17 @@ export function createFiles({ store, accountId, reading = webReading(), now = Da
 
     /** The turns of an answer, and its looks into the files. build(say, { read }): chat.js turns() */
     answer: (build, messages, off, o) => talk.answer(build, messages, modelOf(off), { priceIn: (off.price_in || 0) / 1e6, priceOut: (off.price_out || 0) / 1e6 }, o),
-    /** What is said of the files before a message goes (R-F10, R-F8): { above the box, in the details of the limit }; null: nothing. messages: the new one last; used: the models that answered since the last message with files; typed: bytes set aside for what is typed. */
-    line: (build, messages, off, { attached = false, used = [], typed = 0 } = {}) => filesWord({ attached, used, now: off, line: (o) => talk.line((say, more) => build(say, { ...more, off: o }), messages, () => modelOf(o), (o.price_in || 0) / 1e6, { typed }) }),
+    /**
+     * What is shown of the files before a message goes, never at the box (R-F10, R-F8). details: for the tip of the limit, null: nothing;
+     * partly: file id → what this model gets of it, "the first 40 of 600 pages". messages: the new one last; typed: bytes set aside for
+     * what is typed in it.
+     */
+    async words(build, messages, off, { typed = 0 } = {}) {
+      const model = () => modelOf(off);
+      const { plan: made } = await talk.texts((say) => build(say, { read: null }), model);
+      const [line, has] = await Promise.all([talk.line(build, messages, model, (off.price_in || 0) / 1e6, { typed }), made.cut()]);
+      const short = made.files.filter((c) => c.as === 'start');
+      return { details: [line?.cut, line?.cost].filter(Boolean).join(' ') || null, partly: new Map(short.map((c, i) => [c.file.id, has[i].has])) };
+    },
   };
 }

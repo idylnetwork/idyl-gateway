@@ -113,10 +113,18 @@ const reasonOf = (o) => (isOpen(o) && o.unavailable_reason === 'verification' ? 
 export const unavailableText = (o) => UNAVAILABLE_TEXT[reasonOf(o)] ?? 'Unavailable.';
 /** The same in a list, a few words long. */
 export const unavailableShort = (o) => (reasonOf(o) === 'verification' ? 'Privacy can’t be verified right now' : reasonOf(o) === 'temporary' ? 'Temporarily unavailable' : 'Unavailable');
-export const PICK_ANOTHER = 'Pick another model.';
 
-/** One line beside the message box when a conversation's model costs more than it did there before. */
+/** The limit's list in the message box: its name for a reader, and its tip. spent: "$0.02", null: a new conversation. */
+export const CAP_NAME = (spent = null) => `Spending cap for this conversation${spent ? `. Spent: ${spent}` : ''}`;
+export const SPENT_TIP = (spent) => `Spent in this conversation: ${spent}.`;
+/** At the message box, when it is the model picked: one short line. */
+export const unavailableLine = (o) => `${reasonOf(o) === 'verification' ? 'Privacy can’t be verified now' : reasonOf(o) === 'temporary' ? 'Temporarily unavailable' : 'Unavailable'}. Pick another model.`;
+
+/** At the top of the chat, when a conversation's model costs more than it did there before. */
 export const dearerText = (name, is, was) => `${name} costs more now, per 1M tokens: input ${is[0]}, cached ${is[1]}, output ${is[2]} (was ${was[0]}, ${was[1]}, ${was[2]}).`;
+
+/** On the Models page, with the other prices; line: dictationState() of dictation.js. */
+export const DICTATION_PRICE = (line) => `Dictation: ${line}`;
 
 /** Pictures in an answer (pictures.js). */
 export const PICTURES_NOTE = (price, n) => `A Standard or fast model can create a picture when you ask for one: ${price} each, at most ${n} in one answer. Pictures are kept with their conversation, in this browser only.`;
@@ -154,12 +162,13 @@ export const ATTACH_BOTH = 'Attach files and pictures';
 export const ATTACHED = 'Attached';
 export const ATTACHED_FILES = 'Attached files';
 export const READING = (share) => `Reading ${Math.floor(100 * share)}%`;
+/** On the file itself, a small sign with these words (R-F8). */
+export const FILE_PARTLY = (has) => `This model gets only ${has}.`;
+export const FILE_STAYS = 'This model makes a picture from your words alone. The file stays here.';
 export const FILE_AGAIN = (name) => `“${name}” is attached already.`;
-export const FILE_NOTE = (name, note) => `“${name}”: ${note}`;
 export const FILES_NOT_KEPT = 'This browser could not keep your files with this conversation. Attach them again if you need them later.';
 export const FILE_GONE = 'Not kept in this browser any more';
 export const FILES_LOST = (names) => `${names.map((n) => `“${n}”`).join(', ')} ${names.length === 1 ? 'is' : 'are'} not kept in this browser any more. Attach ${names.length === 1 ? 'it' : 'them'} again.`;
-export const FILES_STAY = 'This model makes a picture from your words alone. The attached files stay here for your next message to another model.';
 export const FILES_GIVEN_UP = (names) => `${names.map((n) => `“${n}”`).join(', ')} ${names.length === 1 ? 'was' : 'were'} not read to the end. Attach ${names.length === 1 ? 'it' : 'them'} again.`;
 export const CHAT_MODEL_FIRST = 'Pick a chat model first. This one only makes pictures.';
 export const A_PICTURE = 'Picture';
@@ -169,24 +178,20 @@ export const REMOVE_PICTURE = (name) => `Remove ${name}`;
 /** A file's name may be 255 long: its beginning and its end are enough to know it. */
 const shortName = (name) => { const all = [...name]; return all.length > 48 ? `${all.slice(0, 32).join('')}…${all.slice(-12).join('')}` : name; };
 export const NOT_ATTACHED = (name, why) => `${shortName(name || A_PICTURE)} was not attached. ${why}`;
-/** Before the next message is sent: what goes along, and what it costs at most. again: the model may create pictures, and each takes a request more that carries them. */
-export const SIGHT_COST = (n, price, again = false) => `${n === 1 ? 'One picture goes' : `${n} pictures go`} along with your next message, for up to ${price}${again ? ` each time the model reads ${n === 1 ? 'it' : 'them'}. When it creates a picture, it reads ${n === 1 ? 'yours' : 'them'} again` : ''}.`;
-export const SIGHT_OUT = (n) => (n === 1 ? 'The oldest picture of this conversation will no longer be sent.' : `The ${n} oldest pictures of this conversation will no longer be sent.`);
 /** On a picture that was taken out before a limit is passed, or after a refusal. */
 export const PICTURE_NOT_SENT = Object.freeze({ text: 'Not sent along', title: 'The model does not get this picture any more.' });
 export const SIGHT_NOT_KEPT = 'This browser could not keep your picture. It is gone when you leave this conversation.';
-/** A model that takes no pictures: why, said before anything is sent; and the ways to go on. */
+/** A model that takes no pictures: "This model …", said before anything is sent, and the ways to go on, all in one line. name: for a reader and in the tip. */
 export const NO_SIGHT = Object.freeze({
-  never: (name) => `${name} can’t see pictures.`,
-  now: (name) => `${name} can’t read pictures at the moment.`,
-  makes: (name) => `${name} only makes pictures. It can’t see yours.`,
+  never: 'can’t see pictures.',
+  now: 'can’t read pictures now.',
+  makes: 'only makes pictures.',
 });
-export const WITHOUT_PICTURES = 'Send without pictures';
+export const WITHOUT_PICTURES = Object.freeze({ text: 'Send without', name: 'Send without pictures' });
 /** Only pictures are there, for a model that gets the text alone. */
 export const WRITE_FIRST = 'Write a message first.';
 export const KEEP_MODEL = (name) => `Keep ${name}`;
-export const OTHER_MODEL = 'Choose another model';
-export const TEXT_ALONE = (name) => `${name} gets your text without the pictures.`;
+export const OTHER_MODEL = Object.freeze({ text: 'Other model', name: 'Choose another model' });
 /** m: an answer that ended with an error. "You were not charged" is said of a whole answer only when it is true of all of it. */
 export const answerErrorText = (m) => {
   const text = replyRefusal(m);

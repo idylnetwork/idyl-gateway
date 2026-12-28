@@ -1,6 +1,6 @@
 // Pictures a person attaches, on the screen: the ones that wait in the message box, the ones in a sent message, the button, and the mark
 // of a model that sees. What is sent and what it costs is sight.js; making a picture ready is sight-prepare.js.
-import { h, fmtMicro } from './dom.js';
+import { h } from './dom.js';
 import { prepareSight, SightError } from './sight-prepare.js';
 import { readPicture } from '../../../packages/idyl-protocol/src/sight.js';
 import { kindByName } from '../../../packages/idyl-files/src/kinds.js';
@@ -24,9 +24,6 @@ function icon(name) {
 
 /** Beside a model's name in every list; null for one that takes no pictures now. No text: the closed list repeats an option's text. */
 export const sightMark = (o) => (seesNow(o) ? h('span', { class: 'wc-sees', role: 'img', 'aria-label': T.SEES, dataset: { tip: T.SEES } }, icon('eye')) : null);
-
-/** The most something costs, for the eye: two digits that count, rounded up. */
-export const upTo = (micro) => { const step = 10 ** Math.max(0, String(Math.ceil(micro)).length - 2); return fmtMicro(Math.ceil(micro / step) * step); };
 
 /** The one button in the message box, for files and pictures. files: takes what was chosen. */
 export function attachButton({ files }) {
