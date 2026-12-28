@@ -48,7 +48,9 @@
 //                    crashed) → not_rechecked, never invalid. A genuine list of that version that was not valid at
 //                    checked_at → not_rechecked with reason accepted_list_expired_at_check and warning: true (show it
 //                    prominently; recorded per request_id in store key RECHECK_WARNINGS for the operator report).
-// Errors carry codes only, never request or answer content.
+// Errors carry codes only, never request or answer content. A g0_* error of call() with `sent: true` came after the sealed
+// body was handed to the transport (no answer, or an answer that failed its check): the request may have been carried out.
+// Without it nothing of this request left the device, or the gateway said it did not open it (421).
 import crypto from 'node:crypto';
 import {
   ProtocolError, LIMITS, PROTOCOL_MINOR, HTTP, HYBRID_TLS_GROUPS, OPS, ANSWER_OPS, checkResult, sealRequest, createFrameReader,
@@ -149,7 +151,8 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
   async function getJson(path) {
     const res = await transport.request({ method: 'GET', url: `${base}${path}`, headers: { accept: 'application/json' }, expectTls: { groups }, onTls(tls) { tlsCheck(tls, tls?.spki_sha256); } });
     if (res.status !== 200) { await res.body?.return?.(); throw new ProtocolError('g0_unreachable', `GET ${path.split('?')[0]}: HTTP ${res.status}`); }
-    return { json: parseJson(await readAll(res.body, MAX_DOC_BYTES), 'g0_unreachable'), tls: res.tls };
+    const doc = await readAll(res.body, MAX_DOC_BYTES).catch((e) => { throw e instanceof ProtocolError ? e : new ProtocolError('g0_unreachable', `GET ${path.split('?')[0]}: the answer broke off`); });
+    return { json: parseJson(doc, 'g0_unreachable'), tls: res.tls };
   }
 
   // Corrupt stored state: a corrupt record is treated as no record (re-verify, fail closed). A corrupt highest
@@ -249,19 +252,18 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     return verifyGateway({ signal });
   }
 
-  async function post(record, request, signal) {
+  async function post(record, request, signal, st) {
     const { body, answer } = sealRequest({ hpkePub: Buffer.from(record.hpke_pub, 'base64'), keyId: record.key_id, request });
-    let checked = false;
     const res = await transport.request({
-      method: 'POST', url: `${base}${HTTP.SEALED}`, signal,
+      method: 'POST', url: `${base}${HTTP.SEALED}`, signal, answer: ANSWER_OPS.includes(request.op),
       headers: { 'content-type': HTTP.SEALED_CONTENT_TYPE, accept: HTTP.FRAMES_CONTENT_TYPE },
       expectTls: { groups, spki_sha256: record.tls_spki },
       // (b) the client's own check, called by the transport after the handshake: the sealed body is handed over
       // only as its return value, after the check passed (the transport never gets it otherwise).
-      onTls(tls) { tlsCheck(tls, record.tls_spki); checked = true; return body; },
+      onTls(tls) { tlsCheck(tls, record.tls_spki); st.sent = true; return body; },
     });
     tlsCheck(res.tls, record.tls_spki);
-    if (!checked) { await res.body?.return?.(); throw new ProtocolError('g0_tls_group', 'transport did not report TLS before sending'); }
+    if (!st.sent) { await res.body?.return?.(); throw new ProtocolError('g0_tls_group', 'transport did not report TLS before sending'); }
     return { res, answer };
   }
 
@@ -316,11 +318,15 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
    * (a cut stream, even before the first token, may be fetched later with op 'result').
    */
   async function* run(op, payload, opts) {
-    const st = { got200: false };
+    const st = { got200: false, sent: false };
     let refused = false;
     let first = true;
     try {
       for await (const f of run0(op, payload, { ...opts, st })) { if (first && f.t === 'error' && f.final) refused = true; first = false; yield f; }
+    } catch (e) {
+      // R-A10a: whether this request may have been carried out, or certainly was not: only the latter is tried again by itself.
+      if (e instanceof ProtocolError && e.code.startsWith('g0_')) e.sent = st.sent;
+      throw e;
     } finally {
       if (ANSWER_OPS.includes(op) && !opts.resend && (!st.got200 || refused)) await store.set(KEYS.sent(opts.requestId), null).catch(() => {});
     }
@@ -339,11 +345,12 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     let res;
     let answer;
     for (let reverified = false; ;) {
-      ({ res, answer } = await post(record, request, signal)); // (b), (c)
+      ({ res, answer } = await post(record, request, signal, st)); // (b), (c)
       if (res.status === 200) { st.got200 = true; break; }
       const code = await plainCode(res);
       if (res.status === 421 && code === 'reverify' && !reverified) { // (d)
         reverified = true;
+        st.sent = false; // the gateway did not open that envelope
         record = await verifyGateway({ signal });
         // The same request_id may be resent only while its envelope is inside the replay window (G7, R-G8); after
         // that a retry is a new request with a new request_id, which is the caller's choice.
@@ -353,7 +360,8 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
       }
       if (res.status === 421) throw new ProtocolError('reverify', 'gateway asked to re-verify again', { request_id: requestId });
       if (res.status === 400) throw new ProtocolError('bad_envelope', 'bad_envelope', { request_id: requestId });
-      if (res.status === 503) throw new ProtocolError('draining', 'draining', { request_id: requestId });
+      // v0.25: busy, no room for a large body now; every 503 is free and may be tried again
+      if (res.status === 503) throw new ProtocolError(code === 'busy' ? 'busy' : 'draining', code === 'busy' ? 'busy' : 'draining', { request_id: requestId });
       throw new ProtocolError('bad_frame', `unexpected HTTP status ${res.status}`, { request_id: requestId });
     }
     const ctype = String(res.headers?.['content-type'] ?? '').split(';')[0].trim();

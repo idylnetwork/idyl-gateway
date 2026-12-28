@@ -426,6 +426,7 @@
       ]
     }
   ],
+  "_comment_sees": "R-V1, R-V5: the routes whose model takes pictures people send, with the most tokens a picture can count (sightTokens). Set after the paid live test of each route on 2026-12-27: never counted above this, the picture truly seen, two in the right order, the proof as with text. Such a route is still closed until the operator opens it. sees_max_side: Tinfoil refuses 4096 x 4096 for Inkling and takes 3500 x 3500, so a longer side is refused before anything is held. Without sees: glm-5.3, gpt-oss-120b and qwen2.5-7b do not see; a model that is not private never gets a picture.",
   "_comment_routes": "The provider module's route ids (the AcceptedList v1 routes), exact model ids only, never a provider's alias. No cost price here: a route carrying provider_price refuses boot (route_price_in_config). A route here that no offering names is never served. Whenever a route is added, add its cost price to IDYL_PROVIDER_PRICES and the private prices file (R-C1). context_window: the provider's figure, the smaller one where it contradicts itself. reasoning_effort true and tools: only as a live test of that route showed (services/provider-tee/bin/live-routes.mjs).",
   "routes": [
     {
@@ -450,7 +451,13 @@
         "high",
         "max"
       ],
-      "context_window": 1048576
+      "context_window": 1048576,
+      "sees": {
+        "cell": 28,
+        "least": 1,
+        "most": 16731,
+        "extra": 40
+      }
     },
     {
       "id": "tinfoil:deepseek-v4-1-flash-1214",
@@ -463,7 +470,13 @@
         "high",
         "max"
       ],
-      "context_window": 1048576
+      "context_window": 1048576,
+      "sees": {
+        "cell": 4096,
+        "least": 1024,
+        "most": 1024,
+        "extra": 0
+      }
     },
     {
       "id": "tinfoil:deepseek-v4-1-flash",
@@ -475,7 +488,13 @@
         "high",
         "max"
       ],
-      "context_window": 1048576
+      "context_window": 1048576,
+      "sees": {
+        "cell": 4096,
+        "least": 1024,
+        "most": 1024,
+        "extra": 0
+      }
     },
     {
       "id": "tinfoil:gpt-oss-120b",
@@ -498,7 +517,13 @@
         "none",
         "high"
       ],
-      "context_window": 262144
+      "context_window": 262144,
+      "sees": {
+        "cell": 4096,
+        "least": 1122,
+        "most": 1122,
+        "extra": 0
+      }
     },
     {
       "id": "tinfoil:inkling-2-small",
@@ -511,7 +536,14 @@
         "high",
         "max"
       ],
-      "context_window": 524288
+      "context_window": 524288,
+      "sees": {
+        "cell": 40,
+        "least": 1,
+        "most": 10609,
+        "extra": 8
+      },
+      "sees_max_side": 3500
     },
     {
       "id": "phala:z-ai/glm-5.3",
@@ -533,7 +565,13 @@
         "high",
         "max"
       ],
-      "context_window": 1048576
+      "context_window": 1048576,
+      "sees": {
+        "cell": 28,
+        "least": 1,
+        "most": 16731,
+        "extra": 40
+      }
     },
     {
       "id": "phala:deepseek/deepseek-v4.1-flash-1214",
@@ -544,7 +582,13 @@
         "high",
         "max"
       ],
-      "context_window": 1048576
+      "context_window": 1048576,
+      "sees": {
+        "cell": 4096,
+        "least": 1024,
+        "most": 1024,
+        "extra": 0
+      }
     },
     {
       "id": "phala:google/gemma-4-31b-it",
@@ -554,7 +598,13 @@
         "none",
         "high"
       ],
-      "context_window": 262144
+      "context_window": 262144,
+      "sees": {
+        "cell": 4096,
+        "least": 1122,
+        "most": 1122,
+        "extra": 0
+      }
     },
     {
       "id": "phala:qwen/qwen4-35b-a3b",
@@ -565,7 +615,13 @@
         "medium",
         "high"
       ],
-      "context_window": 262144
+      "context_window": 262144,
+      "sees": {
+        "cell": 32,
+        "least": 256,
+        "most": 16384,
+        "extra": 8
+      }
     },
     {
       "id": "phala:qwen/qwen-2.5-7b-instruct",
@@ -593,7 +649,13 @@
         "high",
         "max"
       ],
-      "context_window": 1048576
+      "context_window": 1048576,
+      "sees": {
+        "cell": 28,
+        "least": 1,
+        "most": 16731,
+        "extra": 40
+      }
     },
     {
       "id": "phala:phala/deepseek-v4.1-flash-1214-uncensored",
@@ -604,7 +666,13 @@
         "high",
         "max"
       ],
-      "context_window": 1048576
+      "context_window": 1048576,
+      "sees": {
+        "cell": 4096,
+        "least": 1024,
+        "most": 1024,
+        "extra": 0
+      }
     },
     {
       "id": "phala:phala/qwen4-35b-a3b-uncensored",
@@ -615,7 +683,13 @@
         "medium",
         "high"
       ],
-      "context_window": 262144
+      "context_window": 262144,
+      "sees": {
+        "cell": 32,
+        "least": 256,
+        "most": 16384,
+        "extra": 8
+      }
     },
     {
       "id": "phala:phala/gemma-4-26b-a4b-uncensored",
@@ -625,7 +699,13 @@
         "none",
         "high"
       ],
-      "context_window": 262144
+      "context_window": 262144,
+      "sees": {
+        "cell": 4096,
+        "least": 1122,
+        "most": 1122,
+        "extra": 0
+      }
     },
     {
       "id": "outside:glm-5.4-abliterated",

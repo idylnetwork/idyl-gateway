@@ -31,3 +31,11 @@ export function openProviderOf(config, now = Date.now()) {
 const isText = (c) => c === null || c === undefined || typeof c === 'string' || (Array.isArray(c) && c.every((p) => p?.type === 'text' && typeof p.text === 'string'));
 /** R-O6: an open offering takes nothing but text, also as a tool's result. */
 export const onlyText = (messages) => messages.every((m) => isText(m.content));
+/** The place of the first picture in the messages, not looked at, or null. */
+export function pictureIn(messages) {
+  for (const [i, m] of messages.entries()) {
+    const k = Array.isArray(m.content) ? m.content.findIndex((p) => p?.type === 'image_url') : -1;
+    if (k >= 0) return `messages[${i}].content[${k}]`;
+  }
+  return null;
+}

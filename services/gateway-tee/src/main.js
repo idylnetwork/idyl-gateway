@@ -18,7 +18,7 @@ import { acceptedArchive } from './accepted-archive.js';
 import { recoveryOps, readVmBootId, SNAPSHOT_SINK_DIR } from './recovery.js';
 import { openWithRetry, maintenanceApp } from './maintenance.js';
 import { keyIdOf } from '../../provider-tee/src/key-pool.js';
-import { createAdmin, providerOps, loadAbuseReportKeys } from './admin.js';
+import { createAdmin, providerOps, sightOp, loadAbuseReportKeys } from './admin.js';
 import { releaseListStore } from './release-lists.js';
 import { usageFetchStreak } from './usage-streak.js';
 import { healthOf } from './health.js';
@@ -402,6 +402,7 @@ async function boot() {
         if (!dictation) throw Object.assign(new Error('no dictation'), { code: 'no_dictation' });
         return dictation.admin(p);
       },
+      sight: sightOp(ledger, providers), // pictures as input (R-V15)
       ...providerOps(providers, pics?.spec ? pics : null, speech?.spec ? speech : null), // R-K1 clearReview, E6/R-P4 banKey: provider-tee's calls (admin.js)
       ...recovery(null, () => ({ n: ledger.n, hash: ledger.committedHash })), // export default: the anchored head; recoveryInfo, snapshotList, snapshotExport (the rest refuse: not_in_maintenance)
       health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: speech?.providers ?? null }),

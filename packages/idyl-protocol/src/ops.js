@@ -212,6 +212,9 @@ const OfferingShape = T.obj({
   // v0.23: only with min_grade open, only true: the provider goes on writing after a stop, so the whole answer is charged; the
   // app says that Stop does not make it cheaper. Absent: a stopped answer costs what was written until then.
   charged_after_stop: T.opt(T.lit(true)),
+  // v0.25: the model takes pictures now (sight.js), on a route that would serve this account at no more than the price shown.
+  // cell, least, most, extra: the bound of sightTokens; the rest: the limits of one request. Absent = no pictures.
+  sees: T.opt(T.obj({ cell: T.int(1, 4096), least: T.int(1, 1_000_000), most: T.int(1, 1_000_000), extra: T.int(0, 1_000_000), max_side: T.int(1), max_pictures: T.int(1), max_bytes: T.int(1) })),
   // v0.14: which request fields that depend on the route (ROUTE_PARAMS) a request may use now; another is bad_request.
   route_params: T.opt(T.arr(T.oneOf(...ROUTE_PARAMS), 8)),
   // v0.4 (2026-12-15, version-gated): the routes that may serve the offering (grade >= min_grade, G3), so the
@@ -229,6 +232,7 @@ const Offering = (v, p) => {
   OfferingShape(v, p);
   if (v.price_cached !== undefined && v.price_cached > v.price_in) throw new ProtocolError('bad_request', `${p}.price_cached: above price_in`);
   if (v.unavailable_reason !== undefined && v.available) throw new ProtocolError('bad_request', `${p}.unavailable_reason: the offering is available`);
+  if (v.sees && (v.sees.least > v.sees.most || v.min_grade === 'open')) throw new ProtocolError('bad_request', `${p}.sees: least above most, or an open offering (R-V1)`);
   if (v.charged_after_stop && v.min_grade !== 'open') throw new ProtocolError('bad_request', `${p}.charged_after_stop: only in an open offering`);
   if (v.tools_mode !== undefined && v.tools !== (v.tools_mode === 'native')) throw new ProtocolError('bad_request', `${p}.tools: must equal tools_mode === 'native'`);
   if (v.reasoning_efforts) {
@@ -427,7 +431,7 @@ export const RESULT_FIELDS_SINCE = Object.freeze({
   account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }, { path: ['open_consent'], since: 23 }],
   'login.methods': [{ path: ['terms_version'], since: 15 }],
   'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }, { path: ['credits', '*', 'bonus'], since: 20 }],
-  catalog: [{ path: ['dictation'], since: 22 }, { path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
+  catalog: [{ path: ['offerings', '*', 'sees'], since: 25 }, { path: ['dictation'], since: 22 }, { path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
   'usage.list': [{ path: ['entries', '*', 'dictations'], since: 22 }, { path: ['entries', '*', 'images'], since: 21 }, { path: ['entries', '*', 'tokens_cached'], since: 13 }, { path: ['entries', '*', 'api_key_id'], since: 14 }],
   'topup.networks': [{ path: ['before_final_usd_micro'], since: 17 }, { path: ['account_day_usd_micro'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'price'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'own'], since: 20 }],
   'topup.address': [{ path: ['day'], since: 17 }],

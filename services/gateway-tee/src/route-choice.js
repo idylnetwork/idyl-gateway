@@ -26,7 +26,7 @@ export const DUE_AT_ONCE = 6;
 // Between two attested sessions of a provider (`renewing`) the module itself says when to look (check_due): every tick may.
 export const RENEWING_CHECK_MS = 5_000;
 
-export function createRouteChoice({ catalog, providers, preference = 'grade_first', avoidProbe = null, now = Date.now, stableMs = RETURN_STABLE_MS, checkMs = RETURN_CHECK_MS, fast = null, bounded = (fn) => fn() }) {
+export function createRouteChoice({ catalog, providers, preference = 'grade_first', avoidProbe = null, now = Date.now, stableMs = RETURN_STABLE_MS, checkMs = RETURN_CHECK_MS, fast = null, sightOff = null, bounded = (fn) => fn() }) {
   const lastDown = new Map(); // route id → when it was last seen not usable (only routes not settled yet)
   const lastCheck = new Map();
   const since = new Map(); // route id → when the outage it is coming back from began
@@ -114,7 +114,9 @@ export function createRouteChoice({ catalog, providers, preference = 'grade_firs
       return providers.rateLimited?.(route, null, { every: true }) ? 'rate_limited' : null;
     },
     /** Whether this account's own requests keep failing on this route (provider-tee own-failures.js): used only when no other passes. */
-    failing: (route, account) => account?.id !== undefined && providers.ownFailures?.(route, account.id) === true,
+    failing: (route, account, sight = false) => account?.id !== undefined && providers.ownFailures?.(route, account.id, { sight }) === true,
+    /** R-V6a, R-V15: whether pictures are switched off on this route, for everybody or for this account (the ledger's). */
+    sightOff,
     /** One round of status reading and re-checks; one at a time. */
     tick(readRoutes) {
       running ??= run(readRoutes).finally(() => (running = null));

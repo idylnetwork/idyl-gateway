@@ -1,6 +1,7 @@
 // The pictures of the conversations: in this browser only, beside them (history.js) and in a database of their own, so that the
 // conversations' one stays as it is for every version of this page. A picture goes when its conversation goes: the conversation is
-// always written first and deleted first, so a picture without one is a leftover.
+// always written first and deleted first, so a picture without one is a leftover. The ones a person sends lie here too, in the same form:
+// an older version of this page deletes them with their conversation.
 const DB = 'idyl-web-chat-pictures';
 const STORE = 'pictures';
 
@@ -34,6 +35,7 @@ export async function openPictures(idb) {
     async get(id) { return (await req(db.transaction(STORE).objectStore(STORE).get(id))) ?? null; },
     async of(convId) { return req(db.transaction(STORE).objectStore(STORE).index('conv').getAll(convId)); },
     put: (p) => run('readwrite', (s) => { s.put(p); }),
+    remove: (ids) => run('readwrite', (s) => { for (const id of ids) s.delete(id); }),
     removeOf: drop,
     clear: () => run('readwrite', (s) => { s.clear(); }),
     /**
@@ -64,6 +66,7 @@ export function memoryPictures() {
     async get(id) { return m.get(id) ?? null; },
     async of(convId) { return of(convId); },
     async put(p) { m.set(p.id, p); },
+    async remove(ids) { for (const id of ids) m.delete(id); },
     async removeOf(convId) { for (const p of of(convId)) m.delete(p.id); },
     async clear() { m.clear(); },
     async sweep() { /* gone with the tab */ },

@@ -241,14 +241,16 @@ export const toolsModeOf = (r) => (r?.tools === 'native' || r?.tools === 'text' 
  * when no other passes.
  * `ceiling`: a price; only routes that are not dearer for any kind of token qualify (a request never costs more than the
  * price shown, whatever it asks for).
+ * `sight`: the request has pictures: only a route that takes this account's pictures now (takesPictures; `sightOff`: (route, account) →
+ * whether they are switched off there).
  * `avoidRenewing`: a route between two attested sessions (provider-tee: renewing) serves only when no other passes; the price
  * shown is still its own, so it does not change for those seconds.
  */
-export function pickRoute(offering, allRoutes, account, { nativeTools = false, params = [], avoidProbe = null, effort = false, preference = 'grade_first', settled: isSettled = null, blocked = null, failing = null, ceiling = null, avoidRenewing = false } = {}) {
+export function pickRoute(offering, allRoutes, account, { nativeTools = false, params = [], avoidProbe = null, effort = false, preference = 'grade_first', settled: isSettled = null, blocked = null, failing = null, ceiling = null, avoidRenewing = false, sight = false, sightOff = null } = {}) {
   const own = offering.routes.map((id) => allRoutes.get(id)).filter(Boolean);
-  let ok = own.filter((r) => passesG3(r, offering, account, own, preference) && (!nativeTools || toolsModeOf(r) === 'native') && !params.some((p) => r.refused_params?.includes(p)) && !blocked?.(offering, r, account) && (!ceiling || !dearer(priceOf(offering, r.id), ceiling)));
+  let ok = own.filter((r) => passesG3(r, offering, account, own, preference) && (!nativeTools || toolsModeOf(r) === 'native') && !params.some((p) => r.refused_params?.includes(p)) && !blocked?.(offering, r, account) && (!ceiling || !dearer(priceOf(offering, r.id), ceiling)) && (!sight || takesPictures(r, account, sightOff)));
   if (failing) {
-    const good = ok.filter((r) => !failing(r, account));
+    const good = ok.filter((r) => !failing(r, account, sight));
     if (good.length > 0) ok = good;
   }
   if (avoidProbe instanceof Set && avoidProbe.size > 0) {
@@ -359,6 +361,20 @@ export const PROTOCOL_HAS_CONTEXT_WINDOW = (P.RESULT_FIELDS_SINCE?.catalog ?? []
  */
 const supportedRouteParams = (now) => P.ROUTE_PARAMS.filter((p) => now.some((r) => !r.refused_params?.includes(p)));
 
+/**
+ * R-V1, R-V12: whether a route takes this account's pictures now. Its model sees and its encryption covers a picture (`sees`, measured
+ * config), it is not open, nothing switched pictures off there (`off`: losses or the operator, the ledger's), and they do not
+ * pause after failures (R-V16). A route that was down is tried out with text first.
+ */
+const takesPictures = (r, account, off) => !!r.sees && r.grade !== 'open' && r.sight_paused !== true && r.needs_probe !== true && !off?.(r, account);
+/** R-V4: the longest side of a picture for this offering: the protocol's, or the least that a route of it takes (measured config). */
+export const largestSide = (o, allRoutes) => Math.min(P.SIGHT.MAX_SIDE, ...o.routes.map((id) => allRoutes.get(id)?.sees_max_side ?? P.SIGHT.MAX_SIDE));
+/** Catalog `sees` (v0.25): the bound of a picture over these routes, and the limits of a request; undefined when there is none. */
+function offeringSees(routes, max_side) {
+  const most = (k) => Math.max(...routes.map((r) => r.sees[k]));
+  return routes.length === 0 ? undefined : { cell: Math.min(...routes.map((r) => r.sees.cell)), least: most('least'), most: most('most'), extra: most('extra'), max_side, max_pictures: P.SIGHT.MAX_PICTURES, max_bytes: P.SIGHT.MAX_BYTES };
+}
+
 /** The offering's routes routing may choose from now for this account at the price shown (G3, never a dearer one). */
 function usable(o, allRoutes, account, choice, price) {
   const own = o.routes.map((id) => allRoutes.get(id)).filter(Boolean);
@@ -384,6 +400,7 @@ export function publicCatalog(catalog, allRoutes, { proto = P.PROTO_ASSUMED_WHEN
     const m = bestMode(now);
     const effort = offeringEffort(now);
     const efforts = offeringEfforts(now);
+    const sees = offeringSees(now.filter((r) => takesPictures(r, account, choice.sightOff)), largestSide(o, allRoutes));
     const contextWindow = PROTOCOL_HAS_CONTEXT_WINDOW ? offeringContextWindow(now) : undefined;
     return {
       id: o.id,
@@ -403,6 +420,7 @@ export function publicCatalog(catalog, allRoutes, { proto = P.PROTO_ASSUMED_WHEN
       tools_mode: m,
       ...(effort !== undefined ? { reasoning_effort: effort } : {}), // v0.5: false greys out the app's effort control
       ...(efforts !== undefined ? { reasoning_efforts: efforts } : {}), // v0.8: the levels the app offers
+      ...(sees ? { sees } : {}), // v0.25: takes pictures now, at the price shown (R-V12)
       ...(now.length ? { route_params: supportedRouteParams(now) } : {}), // v0.14
       ...(o.routes.some((id) => allRoutes.get(id)?.abort_bills_all) ? { charged_after_stop: true } : {}), // v0.23: gateway.js runChat `leave`
       ...(contextWindow !== undefined ? { context_window: contextWindow } : {}), // the smallest window the offering may be served with

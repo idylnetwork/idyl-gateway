@@ -13,6 +13,10 @@ const FORWARD = ['messages', 'max_tokens', 'temperature', 'top_p', 'stop', 'tool
 export function upstreamBody(request, upstreamModel, extra = {}) {
   const out = { model: upstreamModel };
   for (const k of FORWARD) if (request?.[k] !== undefined) out[k] = request[k];
+  // A text part goes on with its text alone: what a client puts beside it is not counted (count.js), and a model server may read an address there.
+  if (Array.isArray(out.messages)) {
+    out.messages = out.messages.map((m) => (Array.isArray(m?.content) ? { ...m, content: m.content.map((p) => (p?.type === 'text' ? { type: 'text', text: p.text } : p)) } : m));
+  }
   // A tool call's `index` is a streaming artifact some clients keep in their history; requests never carry it.
   if (Array.isArray(out.messages)) {
     out.messages = out.messages.map((m) => (Array.isArray(m?.tool_calls) ? { ...m, tool_calls: m.tool_calls.map((c) => (c && typeof c === 'object' ? (({ index, ...rest }) => rest)(c) : c)) } : m));

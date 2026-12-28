@@ -1,5 +1,6 @@
 // The HTTP side both servers share: paths, the key header, body limits, JSON answers. The server gives the work:
 //   models(key | null) → offerings;  authorize(key) → throws ApiError;  chat({ key, payload, … responder parts }).
+// The gateway also gives a budget for large bodies (its body-budget.js); the broker, on one person's machine, has none.
 // Nothing here logs. No CORS headers: a key must not sit in a web page, and the broker must not answer one.
 import { ApiError, errorOf, errorHeaders } from './errors.js';
 import { chatPayload } from './request.js';
@@ -28,12 +29,29 @@ export function bearerKey(req) {
   return m[1];
 }
 
-/** The JSON body, or ApiError 413/400/415. */
-export function readJson(req, limit = MAX_BODY_BYTES) {
+const large = () => new ApiError(413, 'request_too_large', 'The request is larger than 8 MB.', { retry: false });
+const incomplete = () => new ApiError(400, 'request_incomplete', 'The request was not received completely.', { retry: false });
+function jsonOf(bytes) {
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch {
+    throw new ApiError(400, 'invalid_json', 'The request body is not valid JSON.', { retry: false });
+  }
+}
+/** The body through its place in the budget. */
+async function readPlace(place) {
+  const got = await place.read();
+  if (typeof got !== 'string') return jsonOf(got);
+  if (got === 'length') throw new ApiError(411, 'length_required', 'A request over 1 MB needs a Content-Length header.', { retry: false });
+  throw got === 'large' ? large() : got === 'late' ? errorOf('busy') : incomplete();
+}
+
+/** The JSON body, or ApiError 413/411/400/415. place: its place in the budget (none: read here). */
+export function readJson(req, limit = MAX_BODY_BYTES, place = null) {
   const type = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
   if (type !== 'application/json') return Promise.reject(new ApiError(415, 'unsupported_media_type', 'Send JSON with Content-Type: application/json.', { retry: false }));
   if ((req.headers['content-encoding'] ?? 'identity') !== 'identity') return Promise.reject(new ApiError(415, 'unsupported_media_type', 'Send the body without compression.', { retry: false }));
-  const large = () => new ApiError(413, 'request_too_large', 'The request is larger than 8 MB.', { retry: false });
+  if (place) return readPlace(place);
   return new Promise((resolve, reject) => {
     if (Number(req.headers['content-length']) > limit) return reject(large());
     const chunks = [];
@@ -45,24 +63,28 @@ export function readJson(req, limit = MAX_BODY_BYTES) {
     });
     req.on('end', () => {
       try {
-        resolve(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))));
-      } catch {
-        reject(new ApiError(400, 'invalid_json', 'The request body is not valid JSON.', { retry: false }));
+        resolve(jsonOf(Buffer.concat(chunks)));
+      } catch (e) {
+        reject(e);
       }
     });
-    req.on('error', () => reject(new ApiError(400, 'request_incomplete', 'The request was not received completely.', { retry: false })));
-    req.on('close', () => reject(new ApiError(400, 'request_incomplete', 'The request was not received completely.', { retry: false })));
+    req.on('error', () => reject(incomplete()));
+    req.on('close', () => reject(incomplete()));
   });
 }
 
-/** → handle(req, res, url) → true when the path is part of the API (and is answered), else false. */
+/**
+ * → handle(req, res, url, bodies?) → true when the path is part of the API (and is answered), else false.
+ * bodies: { enter(limit) → place, lastWord } of the gateway's body-budget.js.
+ */
 export function createApi({ models, authorize, chat, now = Date.now }) {
-  return async function handle(req, res, url) {
+  return async function handle(req, res, url, bodies = null) {
     if (!url.pathname.startsWith(PREFIX)) return false;
     const path = url.pathname.slice(PREFIX.length).replace(/\/$/, '');
     const isModels = path === 'models' || path.startsWith('models/');
     const isChat = path === 'chat/completions';
     if (!isModels && !isChat && !NOT_OFFERED.has(path.split('/')[0])) return false;
+    let place = null;
     try {
       if (!isModels && !isChat) throw new ApiError(404, 'not_offered', `/v1/${path.split('/')[0]} is not offered. Use /v1/chat/completions.`, { retry: false });
       const want = isModels ? 'GET' : 'POST';
@@ -79,18 +101,23 @@ export function createApi({ models, authorize, chat, now = Date.now }) {
         return sendJson(res, 200, {}, modelObject(o)), true;
       }
       if (!key) throw errorOf('auth_failed');
+      place = bodies?.enter(MAX_BODY_BYTES) ?? null; // R-V4a: before sign-in and before the body
+      if (place?.refuse) throw place.refuse === 'busy' ? errorOf('busy') : large();
       await authorize(key); // before the body: a caller with no valid key makes no work
       const idempotencyKey = req.headers['idempotency-key'] ?? null;
       if (idempotencyKey !== null && !/^[\x20-\x7e]{1,255}$/.test(idempotencyKey)) throw new ApiError(400, 'invalid_value', 'Idempotency-Key is up to 255 plain characters.', { param: 'Idempotency-Key', retry: false });
-      const { payload, model, stream, includeUsage, toolsFromHistory } = chatPayload(await readJson(req));
+      const { payload, model, stream, includeUsage, toolsFromHistory, picture, placeOf } = chatPayload(await readJson(req, MAX_BODY_BYTES, place));
       await chat({
-        key, payload, stream, req, res, idempotencyKey, toolsFromHistory,
+        key, payload, stream, req, res, idempotencyKey, toolsFromHistory, picture, placeOf,
         responder: (more) => createResponder({ out: outOf(res), model, stream, includeUsage, maxTokens: payload.max_tokens ?? null, now, ...more }),
       });
     } catch (e) {
       const err = e instanceof ApiError ? e : errorOf('internal');
       if (res.headersSent) res.destroy();
+      else if (place && !req.complete) bodies.lastWord(req, res, err.status, err.body(), errorHeaders(err)); // answered first, closed after
       else sendError(res, err, err.status === 413 ? { connection: 'close' } : {});
+    } finally {
+      place?.leave();
     }
     return true;
   };

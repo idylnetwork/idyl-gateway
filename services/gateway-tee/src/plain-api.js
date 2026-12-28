@@ -33,7 +33,7 @@ export function plainApiOf(config) {
   return { name: v.name, groups: [HYBRID.join(':'), ...(classical.length ? [classical.join(':')] : [])].join('/'), hybridOnly: classical.length === 0 };
 }
 
-/** → handle(req, res, url) → whether it answered. */
+/** → handle(req, res, url, bodies) → whether it answered. bodies: the server's budget for large bodies (body-budget.js). */
 export function createPlainApi({ gateway }) {
   const { perMinute, burst, refillPerSec } = gateway.rateLimit;
   const cred = (key) => ({ kind: 'api_key', value: key });
@@ -44,8 +44,9 @@ export function createPlainApi({ gateway }) {
       const code = await gateway.plainAuth(cred(key));
       if (code) throw errorOf(code, { topups: gateway.topupsNow() });
     },
-    async chat({ key, payload, stream, res, responder, idempotencyKey, toolsFromHistory }) {
+    async chat({ key, payload, stream, res, responder, idempotencyKey, toolsFromHistory, placeOf }) {
       if (!gateway.offers(payload.offering)) throw modelNotFound();
+      // that a model does not see is for the gateway to say: there the request counts in the key's limit (R-P7)
       refusedByModel((await gateway.plainCatalog(cred(key))).find((o) => o.id === payload.offering), payload, { toolsFromHistory });
       const info = {};
       let out = null;
@@ -53,7 +54,7 @@ export function createPlainApi({ gateway }) {
       const answer = () => (out ??= responder({
         requestId: () => info.request_id,
         topups: gateway.topupsNow,
-        info: () => ({ ...(info.grade ? { route: ROUTE_NAMES[info.grade] ?? info.grade } : {}), ...(info.param ? { param: info.param } : {}) }),
+        info: () => ({ ...(info.grade ? { route: ROUTE_NAMES[info.grade] ?? info.grade } : {}), ...(info.param ? { param: placeOf(info.param) } : {}), ...(info.why ? { why: info.why } : {}), ...(info.side ? { side: info.side } : {}) }),
         headers() {
           const r = info.rate;
           if (!r) return {};

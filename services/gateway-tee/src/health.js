@@ -99,6 +99,7 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     memory: { heap_mb: Math.round(process.memoryUsage().heapUsed / 2 ** 20), tables: gateway.memory?.() ?? null },
     alerts,
     refused,
+    body_refused: labelled('body_refused'), // large requests answered `busy` (body-budget.js): the budget full, a sender's part, too slow
     chat_refusals: labelled('chat_refusal'), // why provider calls failed before any answer (observe.js CHAT_REFUSALS): our own rule or the HTTP status
   };
 }
@@ -125,13 +126,15 @@ export const WARN_ALERTS = new Set([
   'measurement_admitted_by_rule', // R-P3: a provider release nobody at IDYL signed for is in use; said in full below
   'picture_route', 'picture_proof', 'pictures_off', // pictures inform, they never page; the models go on
   'dictation_route', 'dictation_off', // the same for dictation
+  'sight_loss', 'sight_off', 'sight_paused', 'sight_left_uncounted', // pictures as input: text goes on
+  'body_busy', 'body_slow', // large requests found no room: small ones go on
 ]);
 /** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
-export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
+export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'sight_off', 'sight_left_uncounted', 'body_busy', 'body_slow', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
 /** Told to a person at every rise, once each: something to look at now, which may well be fine (alert-causes.mjs: CHECK NOW). */
 export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_token_day_high']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */
-export const COUNT_ONLY_ALERTS = new Set(['route_probe_ok', 'provider_balance_back']);
+export const COUNT_ONLY_ALERTS = new Set(['route_probe_ok', 'provider_balance_back', 'sight_resumed']);
 /** Refusal reasons that point at a provider (section 10: "any provider check failure spike"). */
 export const PROVIDER_REFUSALS = Object.freeze(['provider_check_failed', 'provider_refused', 'request_not_sent', 'provider_error', 'no_route', 'first_token_timeout']);
 

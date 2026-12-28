@@ -7,6 +7,7 @@
 // on with usage in the last chunk (R-B2), max_tokens always sent (R-B1).
 import { ProviderError } from '../errors.js';
 import { upstreamBody } from '../openai-stream.js';
+import { textPart } from '../sight.js';
 
 const NOTHING = Object.freeze({ input_tokens: 0, output_tokens: 0 });
 const refuse = () => {
@@ -85,13 +86,12 @@ export function nearUpstreamBody(body, upstreamModel) {
     if (typeof m.content !== 'string' && !(m.role === 'assistant' && m.tool_calls && m.content == null)) {
       if (!Array.isArray(m.content)) refuse();
       for (const part of m.content) {
-        shape(part, ['type', 'text']);
-        if (part.type !== 'text') refuse(); // URLs, images, audio and files are not sent
+        if (!isObj(part) || part.type !== 'text') refuse(); // URLs, images, audio and files are not sent
         text(part.text);
       }
     }
     for (const k of ['name', 'reasoning', 'reasoning_content']) if (m[k] !== undefined) text(m[k]);
-    const out = { ...m, role: m.role === 'developer' ? 'system' : m.role };
+    const out = { ...m, role: m.role === 'developer' ? 'system' : m.role, ...(Array.isArray(m.content) ? { content: m.content.map(textPart) } : {}) };
     if (m.tool_calls !== undefined) {
       if (m.role !== 'assistant' || !Array.isArray(m.tool_calls)) refuse();
       for (const call of m.tool_calls) {

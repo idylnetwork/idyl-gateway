@@ -50,6 +50,10 @@ export const EMAIL_LIVE_CODES_PER_ADDRESS = 8; // live codes of one address acro
 export const EMAIL_WINDOW_MS = 3600 * 1000;
 /** R-B6: factor applied to a route's R-B4 (c) tail per reconciliation alert, permille; cap. */
 export const TAIL_RAISE_PERMILLE = 1500;
+/** R-V6a: so many losses with pictures within the window switch pictures off: of one account, on that route for it; of so many accounts, on that route for all. */
+export const SIGHT_LOSS_WINDOW_MS = 24 * 3600 * 1000;
+export const SIGHT_LOSSES_ACCOUNT = 2;
+export const SIGHT_LOSSES_ROUTE = 3;
 export const MAX_TAIL_FACTOR_PERMILLE = 10_000;
 /** R-B8: a top-up credited before finality can be taken back this long, never later. */
 export const TAKE_BACK_MAX_AGE_MS = 7 * 24 * 3600 * 1000;

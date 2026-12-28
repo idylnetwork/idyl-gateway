@@ -31,7 +31,7 @@ const usageOf = (u) => (u ? { charged_micro: u.charged, requests: u.requests, re
 /** The catalog's offerings as the Models page shows them (listModels). */
 export const modelsOf = (offerings) => offerings.map((o) => ({
   id: o.id, model: o.model, tier: o.tier, price_in_micro: o.price_in, price_cached_micro: o.price_cached ?? null, price_out_micro: o.price_out, context_window: o.context_window ?? null,
-  efforts: o.reasoning_efforts ?? [], default_max_tokens: o.default_max_tokens, min_grade: o.min_grade ?? null, available: o.available, unavailable_reason: o.unavailable_reason ?? null,
+  efforts: o.reasoning_efforts ?? [], default_max_tokens: o.default_max_tokens, min_grade: o.min_grade ?? null, available: o.available, unavailable_reason: o.unavailable_reason ?? null, ...(o.sees ? { sees: o.sees } : {}),
 }));
 /** The gateway takes one history read per account at a time: waits before asking again (another tab may be reading). */
 const USAGE_RETRY_MS = [250, 500, 1000, 2000, 4000];

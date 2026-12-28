@@ -12,7 +12,7 @@
 
 import { ERR, P, openEnvelope, plainError, signEvidence, settlementFields } from './protocol.js';
 import { RequestFsm, S } from './state.js';
-import { pickRoute, publicCatalog, publicStatusOf, usesNativeTools, shownPrice, priceOf, dearer, rateLimitedOnly, publicRouteId } from './routing.js';
+import { pickRoute, publicCatalog, publicStatusOf, usesNativeTools, shownPrice, largestSide, priceOf, dearer, rateLimitedOnly, publicRouteId } from './routing.js';
 import { audioLength } from './audio-length.js';
 import { createCounters, createLogger, chatRefusal, OWN_REFUSALS } from './observe.js';
 import {
@@ -62,7 +62,7 @@ import { createRouteSpeed, sampleTokens } from './route-speed.js';
 import { createFastCheck } from './fast.js';
 import { blameOf, recordingOf } from './dictation.js';
 import { acceptedOf } from './terms.js';
-import { onlyText } from './open.js';
+import { onlyText, pictureIn } from './open.js';
 
 const PROOFS = new Set(['valid', 'invalid', 'missing', 'channel_only']); // values a complete answer may carry (R-K1)
 const sha256hex = (b) => createHash('sha256').update(b).digest('hex');
@@ -276,7 +276,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   const gwProbe = createGatewayProbe({ providers, counters, now, firstTokenMs: t.firstToken, providerCallMs: t.providerCall, abortReadMs: t.abortRead });
   // R-C2: the preference of the measured config, and which routes are settled after an outage (route-choice.js)
   const fast = createFastCheck({ catalog, measured: (id) => routeSpeed.p50(id), idleMs: (id) => routeSpeed.idleMs?.(id) ?? 0, forget: (id) => routeSpeed.forget?.(id), released: releasedSpeeds, now });
-  const choice = createRouteChoice({ catalog, providers, preference: routePreference, avoidProbe: probeKeyProviders, now, fast, bounded: (fn) => bounded(fn, t.providerCall) });
+  const choice = createRouteChoice({ catalog, providers, preference: routePreference, avoidProbe: probeKeyProviders, now, fast, sightOff: (route, account) => !ledger.sightOff || !!ledger.sightOff({ route_id: route.id, account_id: account?.id ?? null }), bounded: (fn) => bounded(fn, t.providerCall) });
   // R-G6: when an answer last used a provider machine accepted in its TCB grace (OutOfDate after an Intel TCB recovery)
   let tcbGraceAt = null;
   let tcbGraceUntil = null; // the earliest grace end provider-tee reported for a machine an answer used (provider-tee: tcb_grace_until)
@@ -437,7 +437,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       out: frameWriter({ write: (frame) => frame }, sink, t.batch),
       sink,
       request,
-      requestHash: P.requestHash(request),
+      requestHash: null, // chatSteps: only for a request that is let in
       requestId: request.request_id,
       reserved: false,
       forwarded: false,
@@ -575,6 +575,9 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     if (!offering) return refuseEarly(ctx, ERR.BAD_REQUEST);
     if (offering.min_grade === 'open') {
       if (P.requestProto(request) < P.OPEN_SINCE) return refuseEarly(ctx, ERR.BAD_REQUEST); // R-O12: to this client there is no such model
+      if (pictureIn(request.payload.messages)) return cannotSee(ctx); // R-V1, without a look
+      const odd = look(ctx);
+      if (odd) return odd;
       if (!onlyText(request.payload.messages)) {
         if (ctx.info) ctx.info.param = 'messages';
         return refuseEarly(ctx, ERR.BAD_REQUEST);
@@ -611,6 +614,23 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         if (viaKey) count(keysConcurrent, account.id, -1);
       }
     }
+  }
+
+  /** R-V2, R-V3: looks at every picture of a request; a part of an unknown kind is refused here too. side: the longest this model takes. → the refusal, or null. */
+  function look(ctx, side) {
+    try {
+      ctx.pictures = P.checkSight(ctx.request.payload.messages);
+      return null;
+    } catch (e) {
+      if (ctx.info) Object.assign(ctx.info, { param: e.param, why: e.why, side });
+      return refuseEarly(ctx, ERR.PICTURE_REFUSED);
+    }
+  }
+
+  /** R-V7: the model takes no pictures, or not now. The first of them is named (the API's `param`). */
+  function cannotSee(ctx) {
+    if (ctx.info) ctx.info.param = pictureIn(ctx.request.payload.messages);
+    return refuseEarly(ctx, ERR.NO_SIGHT);
   }
 
   /** What routing needs to know of an account. */
@@ -686,27 +706,39 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       }
       if (ctx.info) ctx.info.rate = ctx.rate;
       let routes;
-      let probe;
-      let inputTokens = 0;
-      const length = wantedLength({ named: payload.max_tokens, offering, proto: P.requestProto(request), session: !ctx.plain && request.cred.kind === 'session', whole: ctx.whole });
       try {
         routes = await bounded(() => routesMap(), t.providerCall, ac.signal);
+      } catch {
+        return refuseEarly(ctx, ERR.INTERNAL);
+      }
+      // R-V7: before anything is held. After the limits: a look is work on the one thread everybody shares.
+      const side = largestSide(offering, routes);
+      const unseen = look(ctx, side);
+      if (unseen) return unseen;
+      let probe;
+      let inputTokens = 0;
+      const sight = ctx.pictures.length > 0;
+      const mayServe = (r) => r && (!sight || (r.sees && r.grade !== 'open')); // R-V1: with pictures, only routes that see are asked, counted and held for
+      const length = wantedLength({ named: payload.max_tokens, offering, proto: P.requestProto(request), session: !ctx.plain && request.cred.kind === 'session', whole: ctx.whole });
+      try {
         // R-B1 (ledger): our own input count (provider-tee's countInput; the route is picked after the reservation, so
         // the largest count over the offering's routes); the ledger applies the margin and max_tokens.
         probe = buildUpstream(payload, length.wanted);
         for (const id of offering.routes) {
           const r = routes.get(id);
-          if (r) inputTokens = Math.max(inputTokens, await bounded(() => providers.countInput(r, probe), t.providerCall, ac.signal));
+          if (mayServe(r)) inputTokens = Math.max(inputTokens, await bounded(() => providers.countInput(r, probe), t.providerCall, ac.signal));
         }
       } catch {
         return refuseEarly(ctx, ERR.INTERNAL);
       }
+      if (sight && !offering.routes.some((id) => mayServe(routes.get(id)))) return cannotSee(ctx);
       ctx.counted.input_tokens = inputTokens;
       // Longer than the window of every route of this model, whichever is up: said before anything is reserved or sent. Only
       // when certain (count.js countInputAtLeast); a request that may fit goes on, and the provider decides.
-      const windows = offering.routes.map((id) => routes.get(id)).filter(Boolean).map((r) => r.context_window);
+      const windows = offering.routes.map((id) => routes.get(id)).filter(mayServe).map((r) => r.context_window);
       const largest = windows.length > 0 && windows.every(Number.isSafeInteger) ? Math.max(...windows) : Infinity;
       if (inputTokens >= largest && atLeast(probe, largest) >= largest) return refuseUnreserved(ctx, account, ERR.TOO_LONG);
+      ctx.requestHash ??= P.requestHash(request); // R-K2. The API's: the dearest step for a large request, so not for one refused above
 
       // RouteCheck's G3 + R-C2, decided here so that the reservation holds the price of the route that will serve: one
       // route (5.4), never dearer than the price the catalog shows this account at this moment, whatever the request asks
@@ -721,8 +753,16 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       // G3 runs on the real statuses (relay clause intact); the half-open route is dropped only afterwards
       const shown = shownPrice(offering, routes, account, choice);
       const params = P.ROUTE_PARAMS.filter((p) => probe[p] !== undefined);
-      const pick = (more) => pickRoute(offering, routes, account, { nativeTools: usesNativeTools(probe), effort: probe.reasoning_effort !== undefined, avoidProbe: choice.avoidProbe, preference: choice.preference, settled: choice.settled, blocked: choice.blocked, failing: choice.failing, ceiling: shown, avoidRenewing: true, ...more });
+      const pick = (more) => pickRoute(offering, routes, account, { nativeTools: usesNativeTools(probe), effort: probe.reasoning_effort !== undefined, avoidProbe: choice.avoidProbe, preference: choice.preference, settled: choice.settled, blocked: choice.blocked, failing: choice.failing, ceiling: shown, avoidRenewing: true, sight, sightOff: choice.sightOff, ...more });
       const route = pick({ params });
+      // R-V7: text would be served now, pictures would not: said before anything is held
+      if (!route && sight && !pick({ blocked: null }) && pick({ sight: false, blocked: null })) return cannotSee(ctx);
+      const large = ctx.pictures.find((p) => Math.max(p.width, p.height) > side);
+      if (large) { // R-V4: its provider takes less than the protocol lets through
+        if (ctx.info) Object.assign(ctx.info, { param: `messages[${large.message}].content[${large.part}]`, why: 'side', side });
+        return refuseEarly(ctx, ERR.PICTURE_REFUSED);
+      }
+      if (!route && sight && !pick({}) && pick({ blocked: null })) return refuseUnreserved(ctx, account, ERR.RATE_LIMITED); // it sees, and waits out a provider's limit (R-P7)
       // a field no route takes at this price (provider-tee: refused_params): said before anything is reserved
       if (!route && params.length > 0 && pick({})) {
         if (pick({ params, blocked: null })) return refuseUnreserved(ctx, account, ERR.RATE_LIMITED); // the route that takes it waits out a provider's limit (R-P7)
@@ -753,12 +793,13 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       }
       // R-B3: the answer gets shorter where the window ends, then (in the ledger, in the tick that takes the money) where the money does
       const added = isOpen ? OPEN_ADDED_INPUT : 0;
-      const { first: max_tokens, then } = fitWindow(length, { window: route?.context_window ?? largest, bound: inputTokens + added, about: () => countAbout(probe, inputTokens) + added, atLeast: (enough) => atLeast(probe, enough) });
+      const { first: max_tokens, then } = fitWindow(length, { window: route?.context_window ?? largest, bound: inputTokens + added, about: () => countAbout(route ?? offering.routes.map((id) => routes.get(id)).find(mayServe), probe, inputTokens) + added, atLeast: (enough) => atLeast(probe, enough) });
       const res = await reserve(ctx, account, {
         offering_id: offering.id,
         input_tokens: inputTokens + added, // held only: our own count of an answer has none of it (R-B2)
         max_tokens,
         fit: { least: length.least, usual: Math.min(length.usual, max_tokens), shared: length.shared, places: ACCOUNT_CONCURRENT_REQUESTS },
+        ...(sight ? { sight: true } : {}), // R-V6: its own rules for charge and loss
         prices: price, // fixed now and kept with the reservation: a route change or a restart never changes the charge
       });
       if (!res) return;
@@ -846,10 +887,10 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
   }
 
-  /** About how many tokens this input is (provider-tee count.js); the bound when it cannot be said. */
-  function countAbout(request, bound) {
+  /** About how many tokens this input is on that route, its pictures with the route's bound (R-V5; provider-tee count.js); the bound when it cannot be said. */
+  function countAbout(route, request, bound) {
     try {
-      return providers.countInputAbout?.(request) ?? bound;
+      return providers.countInputAbout?.(route, request) ?? bound;
     } catch {
       return bound;
     }
@@ -1065,6 +1106,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       fsm.to(S.Refused);
       // Section 4/7: "charge = what the provider billed (usually 0)"; R-B0. The provider's report; else, if it
       // generated tokens, our count (R-B2); else {0,0}.
+      // With pictures that can be much for a provider that reads them before it says a word: how often it happens is counted.
+      if (ctx.pictures.length > 0 && ctx.forwarded && cutReason === 'client_disconnected' && !usage && !tokensArrived) alert('sight_left_uncounted');
       const s = await ledger.refuse({
         request_id: requestId,
         reason: cutReason === 'client_disconnected' ? 'client_disconnected' : code,
@@ -2181,6 +2224,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     publicStatus,
     plainAuth,
     offers: (id) => catalog.has(id),
+    /** R-V4a: a large request was answered `busy` before anything of it was read (body-budget.js says why). */
+    bodyRefused(why) {
+      counters.inc('body_refused', why);
+      counters.inc('alert', why === 'slow' ? 'body_slow' : 'body_busy');
+    },
     /** Whether somebody could top up right now: what a refusal for a low balance tells to do. */
     topupsNow: () => topup?.takes() ?? false,
     /** R-P7: the per-account request limit, for the OpenAI-compatible API's x-ratelimit headers. */

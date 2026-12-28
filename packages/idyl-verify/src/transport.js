@@ -33,6 +33,11 @@ export const TRANSPORT_LIMITS = Object.freeze({
   /** No byte for this long while waiting for the response or between body chunks. Above the gateway's 60 s
    * first-token limit (R-B3), so a slow first token is reported by the gateway, not cut by the client. */
   READ_IDLE_TIMEOUT_MS: 90_000,
+  /** The same once an answer has begun (R-B3): the gateway ends one after 5 minutes without anything from the model and
+   * says so with its settlement; the client waits a little longer, so that it hears it. */
+  ANSWER_IDLE_TIMEOUT_MS: 330_000,
+  /** An open connection says so every so often, so that no router on the way forgets it while the model is silent. */
+  KEEP_ALIVE_MS: 30_000,
 });
 
 /** sha256 hex of an X509Certificate's DER SPKI. */
@@ -82,9 +87,9 @@ function checkExpected(info, expectTls, socket) {
  * armIdleTimeout(req, ms, onTimeout): how the read-idle timeout is armed (default: req.setTimeout, idle-based); a
  * test injects its own clock to fire it exactly when it wants, so no real timer races a loaded machine.
  */
-export function createNodeTransport({ tlsOptions = {}, connectTimeoutMs = TRANSPORT_LIMITS.CONNECT_TIMEOUT_MS, readIdleTimeoutMs = TRANSPORT_LIMITS.READ_IDLE_TIMEOUT_MS, armIdleTimeout = (req, ms, onTimeout) => req.setTimeout(ms, onTimeout) } = {}) {
+export function createNodeTransport({ tlsOptions = {}, connectTimeoutMs = TRANSPORT_LIMITS.CONNECT_TIMEOUT_MS, readIdleTimeoutMs = TRANSPORT_LIMITS.READ_IDLE_TIMEOUT_MS, answerIdleTimeoutMs = TRANSPORT_LIMITS.ANSWER_IDLE_TIMEOUT_MS, armIdleTimeout = (req, ms, onTimeout) => req.setTimeout(ms, onTimeout) } = {}) {
   return {
-    async request({ method, url, headers = {}, signal, expectTls, onTls }) {
+    async request({ method, url, headers = {}, signal, expectTls, onTls, answer = false }) { // answer: the response is an answer that is being written
       const u = new URL(url);
       let socket = null;
       let info = null;
@@ -101,9 +106,14 @@ export function createNodeTransport({ tlsOptions = {}, connectTimeoutMs = TRANSP
       return new Promise((resolve, reject) => {
         const opts = { method, host: u.hostname, port: u.port || (socket ? 443 : 80), path: `${u.pathname}${u.search}`, headers, signal };
         if (socket) opts.createConnection = () => socket;
-        const req = http.request(opts, (res) => resolve({ status: res.statusCode, headers: res.headers, body: res, tls: info }));
+        const timedOut = () => req.destroy(new ProtocolError('g0_unreachable', 'transport: read timed out'));
+        const req = http.request(opts, (res) => {
+          if (answer) armIdleTimeout(req, answerIdleTimeoutMs, timedOut);
+          resolve({ status: res.statusCode, headers: res.headers, body: res, tls: info });
+        });
         // Idle timeout for the whole exchange (response headers and every body chunk): destroy → the body breaks.
-        armIdleTimeout(req, readIdleTimeoutMs, () => req.destroy(new ProtocolError('g0_unreachable', 'transport: read timed out')));
+        armIdleTimeout(req, readIdleTimeoutMs, timedOut);
+        if (answer) req.once('socket', (s) => s.setKeepAlive(true, TRANSPORT_LIMITS.KEEP_ALIVE_MS));
         req.once('error', (e) => reject(e.name === 'AbortError' ? e : new ProtocolError('g0_unreachable', `HTTP request failed (${e.code || 'error'})`)));
         req.end(body);
       });

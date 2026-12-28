@@ -15,5 +15,6 @@ export { OPS, ROUTE_PARAMS, checkOpPayload, RESULTS, RESULT_OF, checkResult, TOO
 export { EvidenceBody, TOOL_COVERAGE, EVIDENCE_FIELDS_SINCE, evidenceBodyFor, evidenceFitsProto, signEvidence, verifyEvidence, answerHasher, splitProviderEvidence, createEvidenceAssembler } from './evidence.js';
 export { DICTATION, AUDIO_TYPES, audioType, isSpokenText, createDictationReader } from './dictation.js';
 export { PICTURE, PICTURE_PARTS_MAX, splitPicture, createPictureAssembler, pictureInfo } from './pictures.js';
+export { SIGHT, readPicture, checkSight, sightPart, sightTokens } from './sight.js';
 export { T, check } from './schema.js';
 export { makeFakeQuote, parseFakeQuote } from './fake-quote.js';

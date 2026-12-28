@@ -11,10 +11,14 @@
 //   - Pictures (pictures.js): a model with the tool may ask for one; this page gets it from the gateway, shows it and tells the model in
 //     one line. One answer is then several requests: its label is that of the worst of them, its charge the sum. At most the catalog's
 //     per_answer pictures and that many steps and two more, whatever the model asks for.
+//   - Pictures the person sends (sight.js): only to a model that sees, checked before anything is sent (checkSight, R-V7), and counted
+//     with the catalog's bound. What does not go along is a line of text in its place (R-V10, R-V11).
 // One turn at a time per conversation.
 import { createPictureAssembler } from '../../../packages/idyl-protocol/src/pictures.js';
+import { checkSight } from '../../../packages/idyl-protocol/src/sight.js';
 import { isOpen } from './model-info.js';
 import { TOOL_NAME, SYSTEM_TEXT, TOOL_RESULT, pictureMode, pictureTool, pictureArgs, resultFor, addToolCalls, cleanCalls, stepMessages, earlierAnswer, earlierPictures, madeIn } from './pictures.js';
+import { SEE_TEXT, contentOf, fits, going, seesNow } from './sight.js';
 
 /** Provider evidence kept with an answer in this browser at most this big (larger: its hash stays in the bundle). */
 export const MAX_KEPT_PROVIDER_EVIDENCE = 512 * 1024;
@@ -35,10 +39,11 @@ export function dearerThan(conv, off) {
 /** The levels a model takes (catalog v0.8), [] when none. */
 export const effortsOf = (o) => (o?.reasoning_effort === false ? [] : Array.isArray(o?.reasoning_efforts) ? o.reasoning_efforts : o?.reasoning_effort === true ? ['low', 'medium', 'high'] : []);
 
-/** Earlier turns as the model gets them: user turns and whole assistant answers (no failed or empty ones, unless a picture came of it). mode: pictureMode(). */
-export function turns(messages, mode = null) {
+/** Earlier turns as the model gets them: user turns and whole assistant answers (no failed or empty ones, unless a picture came of it). mode: pictureMode(). sight: { have: Map id → sight.js kept(), limits }, null: this model sees no pictures. */
+export function turns(messages, mode = null, sight = null) {
+  const on = sight ? going(messages, sight.have, sight.limits) : new Set();
   const kept = messages.filter((m) => typeof m.content === 'string' && (m.role === 'user' || (m.role === 'assistant' && ((!m.error && m.content) || madeIn(m).length))));
-  const out = kept.flatMap((m) => (m.role === 'assistant' && madeIn(m).length ? (mode === 'tool' ? earlierAnswer(m) : [{ role: 'assistant', content: m.content.trim() ? m.content : 'Here it is.' }]) : [{ role: m.role, content: m.content }]));
+  const out = kept.flatMap((m) => (m.role === 'assistant' && madeIn(m).length ? (mode === 'tool' ? earlierAnswer(m) : [{ role: 'assistant', content: m.content.trim() ? m.content : 'Here it is.' }]) : [{ role: m.role, content: contentOf(m, sight?.have, on) }]));
   const system = mode === 'tool' ? '' : [SYSTEM_TEXT[mode], earlierPictures(kept)].filter(Boolean).join(' ');
   return system ? [{ role: 'system', content: system }, ...out] : out;
 }
@@ -68,8 +73,11 @@ export async function readFrames(frames, end, onDelta, onThinking = () => {}, on
 
 /** R-O3, R-O4: a conversation that has messages goes to a model of the other kind only when the person picked that model in it (pickedHere). */
 export const kindAgreed = (conv, offering, pickedHere) => !conv?.messages.length || isOpen(offering) === (conv.open === true) || pickedHere;
-/** The model went away before it gave anything, or the person has yet to say yes to it (R-O4), and nothing was charged: the message is taken back, its text returns to the box. */
-export const nothingCame = (reply) => ['no_route', 'provider_check_failed', 'consent_required'].includes(reply?.error) && !reply.content && !reply.pictures && !(reply.charge > 0);
+/**
+ * The model went away before it gave anything, or takes no pictures now, or the person has yet to say yes to it (R-O4), and nothing was charged:
+ * the message is taken back, its text and its pictures return to the box. pictures: it has some; then also when there was no room for it.
+ */
+export const nothingCame = (reply, pictures = false) => (['no_route', 'provider_check_failed', 'consent_required', 'no_sight', 'picture_refused'].includes(reply?.error) || (pictures && reply?.error === 'busy')) && !reply.content && !reply.pictures && !(reply.charge > 0);
 
 /** The conversation's last answer reached its length and has text to go on from. */
 export const canContinue = (conv, m) => m.atLength === true && !m.pending && !m.error && Boolean(m.content.trim()) && conv?.messages.at(-1) === m;
@@ -81,7 +89,7 @@ const capOf = (v) => (v === NO_LIMIT ? null : v);
 
 /**
  * createChat({ gateway, credential: () => cred|null, now })
- *   .send({ conv, offering, text, effort, images, onDelta, onThinking, onPicture, beforePicture, keepPicture }) → the reply message (also appended to conv.messages)
+ *   .send({ conv, offering, text, effort, images, shown, refusedOnce, sightOf, beforeSight, onDelta, onThinking, onPicture, beforePicture, keepPicture }) → the reply message (also appended to conv.messages)
  *   conv: { id, messages: [], capMicro (number|'none'), taskId?, gwCap?, spentMicro? } (mutated; the caller saves it)
  */
 export function createChat({ gateway, credential, now = Date.now, newId = () => globalThis.crypto.randomUUID() }) {
@@ -164,7 +172,7 @@ export function createChat({ gateway, credential, now = Date.now, newId = () => 
     }, (it, end) => readFrames(it, end, () => {}, () => {}, (d) => parts.push(d)));
     if (r.end) settle(conv, reply, r.end.settlement);
     // Asked for and nothing heard of its charge: it may have been made, and is paid then. The balance says it.
-    const unsure = Boolean(r.end && !r.end.settlement && !r.end.error && !/^g0_|^(draining|bad_envelope)$/.test(String(r.thrown?.code ?? '')));
+    const unsure = Boolean(r.end && !r.end.settlement && !r.end.error && !/^g0_|^(draining|busy|bad_envelope)$/.test(String(r.thrown?.code ?? '')));
     if (unsure) pic.unsure = true;
     if (r.end?.data) try { whole = parts.end(); } catch { /* not whole */ }
     let said;
@@ -188,15 +196,16 @@ export function createChat({ gateway, credential, now = Date.now, newId = () => 
    * The picture model picked by the person: the message is the prompt, as it is and alone; the answer is one picture. What was refused
    * at no charge is an error of the message, as with a chat model.
    */
-  async function sendPicture({ conv, text, size, images, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
+  async function sendPicture({ conv, text, size, images, shown = [], beforeSight = async () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
     busy.add(conv.id);
-    conv.messages.push({ id: newId(), role: 'user', content: text, at: now() });
+    conv.messages.push({ id: newId(), role: 'user', content: text, at: now(), ...(shown.length ? { shown } : {}) });
     const reply = { id: newId(), role: 'assistant', content: '', offering: images.offering, direct: true, pending: true, at: now() };
     conv.messages.push(reply);
     try {
+      if (shown.length) await beforeSight(reply); // they stay with the message; this model gets its text alone
       await draw({ conv, cred, reply, args: { prompt: text, size: images.sizes.includes(size) ? size : images.sizes[0] }, images, signal, onPicture, beforePicture, keepPicture });
       const [p] = reply.pictures;
       if (p.state !== 'failed' || p.unsure || p.charge > 0) return reply;
@@ -222,20 +231,29 @@ export function createChat({ gateway, credential, now = Date.now, newId = () => 
     return said;
   }
 
-  /** images, wantPictures: the catalog's `images`, and this person's own switch. onPicture(reply): one began, came or failed. beforePicture(reply): keeps the conversation before a picture is paid for. keepPicture(picture, bytes). */
-  async function send({ conv, offering, text, effort = null, images = null, wantPictures = true, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
+  /** images, wantPictures: the catalog's `images`, and this person's own switch. onPicture(reply): one began, came or failed. beforePicture(reply): keeps the conversation before a picture is paid for. keepPicture(picture, bytes).
+   *  shown: the pictures of this message, as they are kept with it. sightOf(messages) → Map id → sight.js kept(), asked only when the model sees. beforeSight(reply): keeps them, before the message is sent.
+   *  refusedOnce: it was refused before with some of them; if it is again, the pictures before it are taken for the cause (R-V7). */
+  async function send({ conv, offering, text, effort = null, images = null, wantPictures = true, shown = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
     busy.add(conv.id);
-    const user = { id: newId(), role: 'user', content: text, at: now() };
+    const user = { id: newId(), role: 'user', content: text || (shown.length ? SEE_TEXT : text), at: now(), ...(shown.length ? { shown } : {}) };
     conv.messages.push(user);
     const open = isOpen(offering);
     const reply = { id: newId(), role: 'assistant', content: '', offering: offering.id, ...(open ? { open } : {}), pending: true, at: now() };
     conv.messages.push(reply);
     try {
       const mode = pictureMode(images, offering, wantPictures);
-      const messages = turns(conv.messages.slice(0, -1), mode);
+      const talk = conv.messages.slice(0, -1);
+      const have = seesNow(offering) && talk.some((m) => m.shown?.length) ? await sightOf(talk) : null;
+      const messages = turns(talk, mode, have && { have, limits: offering.sees });
+      let pictures;
+      try { pictures = checkSight(messages); } catch (e) { return Object.assign(fail(reply, 'picture_refused', true), { why: e?.why }); }
+      if (pictures.length && !fits(messages)) return Object.assign(fail(reply, 'picture_refused', true), { why: 'room' }); // this message's own: older ones have made room
+      if (shown.length) await beforeSight(reply);
+      if (pictures.length) conv.sight = offering.id;
       const params = {};
       if (mode === 'tool') params.tools = [pictureTool(images)];
       const payload = { offering: offering.id, messages, max_price: priceNow(offering) };
@@ -284,8 +302,9 @@ export function createChat({ gateway, credential, now = Date.now, newId = () => 
         settle(conv, reply, end.settlement);
         // Nothing was sent: G0 failed, or the request never got in.
         if (thrown && String(thrown.code || '').startsWith('g0_')) return fail(reply, thrown.code, step === 0);
-        if (thrown && (thrown.code === 'draining' || thrown.code === 'bad_envelope') && !end.data) return fail(reply, thrown.code, step === 0 && thrown.code === 'draining');
+        if (thrown && ['draining', 'busy', 'bad_envelope'].includes(thrown.code) && !end.data) return fail(reply, thrown.code, step === 0 && thrown.code !== 'bad_envelope');
         // Refused before any answer.
+        if (end.error === 'picture_refused') for (const m of shown.length && !refusedOnce ? [user] : talk) if (m.shown) m.refused = true; // it does not say which one: these are not sent again
         if (end.error && end.data === 0) return fail(reply, end.error, false);
         const whole = isWhole(r, signal);
         const label = whole && !end.replayed ? answerLabel(end.settlement.proof, { open, grade: end.evidence?.body?.proof_grade }) : 'cut';

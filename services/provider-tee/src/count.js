@@ -3,24 +3,28 @@
 // the input. No pilot model's tokenizer ships in the enclave, so every route uses the bound:
 //   UTF-8 bytes of every text field (content, tool calls, tool schemas) — a byte-level BPE token covers at least one
 //   byte, so bytes ≥ tokens — plus the chat template's overhead per message, per tool and per request (COUNT, TO_SET).
-// Non-text parts (images) are refused before forwarding by api.chat (textOnly), so they are never under-counted.
+// A picture counts with the bound of the route that sees it (sight.js, R-V5). Any other part that is not text is refused before
+// forwarding by api.chat, so it is never under-counted.
 import { COUNT } from './constants.js';
+import { pictureTokens } from './sight.js';
 
 /** bytes of a text, or the size another measure gives it (countInputAbout). */
 const bytes = (v) => (v == null ? 0 : Buffer.byteLength(typeof v === 'string' ? v : JSON.stringify(v), 'utf8'));
 
 const COUNTED = new Set(['role', 'content', 'tool_calls', 'tool_call_id', 'name', 'reasoning_content', 'reasoning']);
 
-export const countInputUpperBound = (request) => sizeOf(request, bytes);
+/** `sees`: the route's bound for a picture (R-V5). A route without one refuses pictures before anything is sent. */
+export const countInputUpperBound = (request, sees = null) => sizeOf(request, bytes, sees);
 
-function sizeOf(request, bytes) {
+function sizeOf(request, bytes, sees) {
   const msgs = Array.isArray(request?.messages) ? request.messages : [];
+  const pictures = sees ? pictureTokens(request, sees) : null;
   let n = COUNT.PER_REQUEST;
   for (const m of msgs) {
     n += COUNT.PER_MESSAGE + bytes(m?.role);
     const c = m?.content;
     if (typeof c === 'string') n += bytes(c);
-    else if (Array.isArray(c)) for (const p of c) n += bytes(p?.text ?? p) + COUNT.PER_MESSAGE;
+    else if (Array.isArray(c)) for (const p of c) n += (pictures?.get(p) ?? bytes(p?.text ?? p)) + COUNT.PER_MESSAGE;
     else if (c != null) n += bytes(c);
     if (m?.tool_calls != null) n += bytes(m.tool_calls);
     if (m?.tool_call_id != null) n += bytes(m.tool_call_id);
@@ -111,4 +115,5 @@ const aboutOf = (s) => {
   return Math.min(n, Buffer.byteLength(s, 'utf8'));
 };
 const aboutSize = (v) => (v == null ? 0 : aboutOf(typeof v === 'string' ? v : JSON.stringify(v)));
-export const countInputAbout = (request) => sizeOf(request, aboutSize);
+/** `sees` as in countInputUpperBound: a picture counts with the route's bound, never as the text of its base64. */
+export const countInputAbout = (request, sees = null) => sizeOf(request, aboutSize, sees);

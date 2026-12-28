@@ -23,6 +23,13 @@ export const D_ALERTS = Object.freeze([
 export const PICTURE_ALERTS = Object.freeze(['picture_route', 'picture_proof', 'pictures_off']);
 /** Dictation: the same for its two routes; off since boot, or one of its routes unused. They inform, never page. */
 export const DICTATION_ALERTS = Object.freeze(['dictation_route', 'dictation_off']);
+/**
+ * Pictures as input: a request with one cost more than was held; switched off for that (the ledger's); paused on a route after
+ * failures, and back (provider-tee); left before the first word with no count from the provider, so free (R-B0). They never page.
+ */
+export const SIGHT_ALERTS = Object.freeze(['sight_loss', 'sight_off', 'sight_paused', 'sight_resumed', 'sight_left_uncounted']);
+/** Large request bodies (body-budget.js): no room for one, or it came too slowly. A few addresses can fill the budget for everybody. */
+export const BODY_ALERTS = Object.freeze(['body_busy', 'body_slow']);
 /** Crypto top-ups (topup/topup.js, main.js); health.js says which of them page. */
 export const TOPUP_ALERTS = Object.freeze([
   'topup_held', 'topup_holds_full', 'topup_duplicate', 'topup_unknown_token', 'topup_taken_back', 'topup_correction_unmatched', 'topup_dismissals_dropped', 'topup_clock', 'topup_queue_long', 'topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_sums_differ', 'topup_sum_unanswered', 'topup_small_credits_full', 'topup_early_full', 'topup_early_not_final', 'topup_address_half', 'topup_addresses_low', 'topup_paused', 'topup_resumed', 'topup_token_day_high', 'topup_token_price_high', 'topup_token_live', 'topup_token_off', 'topup_bonus_corrected', 'topup_bad_answer', 'topup_unsigned_answer', 'topup_service_down', 'topup_poll_failed', 'topup_events_gap', 'topup_events_changed', 'topup_ledger_unknown',
@@ -109,11 +116,14 @@ const COUNTERS = Object.freeze({
     'usage_record_fetch_failing',
     ...PICTURE_ALERTS,
     ...DICTATION_ALERTS,
+    ...SIGHT_ALERTS,
+    ...BODY_ALERTS,
     'web_chat_off', // web.js: the image's web chat files were refused at boot (main.js webOf); the API serves without it
     // provider-tee, stack outage drill: were counted as dropped_field
     ...D_ALERTS,
     ...TOPUP_ALERTS,
   ]),
+  body_refused: new Set(['full', 'sender', 'slow']), // answered `busy` before sign-in, for its size: the whole budget, its sender's part, too slow
   fast_changes: new Set(['qualified', 'withdrawn']), // R-C3
   gateway_probe_failed: new Set(['rejected', 'rate_limited', 'error', 'check_failed']), // E5 gateway probe, no verdict
   dropped_field: null,

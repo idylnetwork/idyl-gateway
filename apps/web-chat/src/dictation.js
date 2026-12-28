@@ -22,6 +22,7 @@ const SAY = {
   no_route: 'Dictation is not available right now. You were not charged.',
   audio_unreadable: 'The recording could not be read. You were not charged. Record it again.',
   rate_limited: 'Too many recordings at once. You were not charged. Wait a moment and try again.',
+  busy: 'IDYL has no room for a recording this large right now. You were not charged. Wait a moment and try again.', // not yet approved
   no_funds: 'Your balance is too low for a recording. Nothing was charged.',
   price_changed: 'The price of dictation has changed. Nothing was charged. Look at the new price and try again.',
   first_token_timeout: 'Writing it down took too long. You were not charged. Try again.',
@@ -70,7 +71,7 @@ export async function readDictation(frames, reader) {
   } catch (e) {
     const code = String(e?.code ?? '');
     // The gateway was not verified, or refused before anything was sent on: nothing was charged. Else nobody knows.
-    if (text === null) throw Object.assign(new Error('dictation'), { code: settled ? error ?? 'lost' : /^(g0_|draining$|bad_envelope$)/.test(code) ? code : 'lost' });
+    if (text === null) throw Object.assign(new Error('dictation'), { code: settled ? error ?? 'lost' : /^(g0_|draining$|busy$|bad_envelope$)/.test(code) ? code : 'lost' });
     if (code !== 'cut') throw Object.assign(new Error('dictation'), { code: 'unproven' }); // not the text the gateway signed for
   }
   if (text !== null) return text; // it is paid: the person gets it, also when only the end of the answer was cut

@@ -54,11 +54,14 @@ export const ERR = Object.freeze({
   KEY_LIMIT_REACHED: 'key_limit_reached', // v0.14: the key's own monthly spending limit
   AUDIO_UNREADABLE: 'audio_unreadable', // v0.22, dictation only: no provider can read the recording
   NOTHING_HEARD: 'nothing_heard', // v0.22: no word was understood in it
+  NO_SIGHT: 'no_sight', // v0.25, R-V7: this model takes no pictures, or not now
+  PICTURE_REFUSED: 'picture_refused', // v0.25, R-V7: a picture that cannot be used
+  BUSY: 'busy', // v0.25, R-V4a: plain 503, no room for a body over 1 MiB now
   INTERNAL: 'internal',
 });
 for (const c of Object.values(ERR)) if (!P.ERROR_CODES[c]) throw new Error(`protocol adapter: unknown code ${c}`);
 
-const HTTP_OF = { reverify: 421, bad_envelope: 400, draining: 503 };
+const HTTP_OF = { reverify: 421, bad_envelope: 400, draining: 503, busy: 503 };
 /** A plain (unsealed) error: only where the gateway cannot or must not open the envelope. */
 export function plainError(code) {
   return { status: HTTP_OF[code] ?? 400, body: { code } };

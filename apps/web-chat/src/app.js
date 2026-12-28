@@ -6,7 +6,7 @@ import { createWebGateway } from './gateway.js';
 import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, dearerThan, nothingCame, kindAgreed, canContinue } from './chat.js';
 import { mergeMessages, openHistory, memoryHistory, titleOf } from './history.js';
 import { openPictures, memoryPictures } from './picture-store.js';
-import { pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
+import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
 import { h, mark, $, fmtMicro, fmtBalance, scoreBadge, lockIcon, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
@@ -18,6 +18,8 @@ import { goToGoogle, googleOffered, takeAnswer } from './google.js';
 import { recordSignIn, signedInUnderTerms, signInTerms } from './legal.js';
 import { saveSession, loadSession, dropSession, bindToTab, stillKept, canKeep, keepSignIn, setKeepSignIn, followTabs } from './session.js';
 import { createDictation, dictationState } from './dictation.js';
+import { LIMITS, going, kept as keptPicture, onlyPicture, pictureCost, seesNow, shownIn } from './sight.js';
+import { attachButton, createDraft, pastedFiles, shownEl, sightMark, upTo } from './sight-view.js';
 import { dictationView, micButton } from './dictation-view.js';
 import * as T from './text.js';
 
@@ -43,7 +45,8 @@ const state = {
   stay: false, // signed out in this tab: another tab's sign-in is offered, never taken unasked
   balanceAt: null, balanceOld: false, balanceAsked: 0, // when the balance was read last; the last try failed; when that was
   unsaid: null, // why it did not say: the code of the last read of login.methods that failed
-  history: null, pictures: null /* where they are kept */, seen: new Map() /* picture id → { bytes, type, src } of the open conversation */, kept: new Set(), wrote: new Set() /* ids of the messages written in this tab */, dropped: new Set() /* and taken back */, elsewhere: new Set() /* answers another tab is writing */, convs: [], conv: null, pref: noPick(), abort: null,
+  history: null, pictures: null /* where they are kept */, seen: new Map() /* picture id → { bytes, type, src } of the open conversation */,
+  shown: new Map() /* the pictures a person sent in it: id → sight.js kept(), null = gone */, draft: null /* those of the message being written */, saw: new Set() /* the models that took pictures at some time since this page is open */, sawLast: null /* the last of them that was picked */, kept: new Set(), wrote: new Set() /* ids of the messages written in this tab */, dropped: new Set() /* and taken back */, elsewhere: new Set() /* answers another tab is writing */, convs: [], conv: null, pref: noPick(), abort: null,
 };
 /** What is picked: a model (open: it is not private, R-O1), its settings; pickedIn: the id of the conversation a person picked it in; own: the pick of a new chat while the open conversation has a model of the other kind. */
 function noPick() { return { offering: null, open: false, pickedIn: null, own: null, effort: null, cap: DEFAULT_CAP }; }
@@ -113,6 +116,7 @@ export async function start({ config, root = document.body }) {
   const began = orbit(root)?.startTime ?? null;
   root.replaceChildren(shell(config));
   watchThread();
+  startSight();
   startDictation();
   const now = orbit(root);
   if (now && began !== null) now.startTime = began;
@@ -216,6 +220,7 @@ function setWantPictures(on) {
  */
 function takeOfferings(list) {
   state.offerings = list;
+  for (const o of list) if (seesNow(o)) state.saw.add(o.id);
   const keep = state.pref.chosen || state.conv;
   if (keep && isPictureModel(state.pref.offering)) return;
   if (!list.some((o) => o.id === state.pref.offering && isOpen(o) === state.pref.open && (keep || o.available))) state.pref.offering = firstOf(state.pref.open);
@@ -628,6 +633,9 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   state.unsaid = null; // the card asks again
   state.conv = null;
   state.seen.clear();
+  state.shown = new Map();
+  state.draft?.clear();
+  sayAttach(null);
   state.convs = [];
   state.view.forget();
   state.offerings = []; // the prices are this account's
@@ -893,14 +901,17 @@ async function openConv(id) {
   // Before the conversation is read: an answer that ends in between is then in it. A new chat waits for nothing: what is sent at once goes into it.
   let held = null;
   let conv = null;
+  let shown = new Map();
   opening = id ? at : 0;
   try {
     if (id) [held, conv] = [await answersHeld(), await state.history.get(id)];
+    if (conv) shown = await readShown(conv.messages, shown);
   } finally { if (opening === at) opening = 0; }
   if (state.session !== session || state.abort || at !== acts) return; // signed out, something was sent, or another one opened meanwhile
   act();
   if (state.conv?.id !== id) state.seen.clear();
   state.conv = conv;
+  state.shown = shown;
   if (conv) state.kept.add(conv.id);
   if (conv) othersAnswers(conv, conv.messages, held);
   if (state.conv) {
@@ -927,9 +938,19 @@ function takeConvModel(conv) {
   pref.own = own.offering && own.open !== open ? own : null;
 }
 
+/** Reads the pictures a person sent in these messages into `have`, those that are not in it yet; null: not kept here any more (R-V10). → have */
+async function readShown(messages, have) {
+  for (const p of shownIn(messages)) {
+    if (have.has(p.id)) continue;
+    const r = await state.pictures.get(p.id).catch(() => null);
+    have.set(p.id, r ? keptPicture(r.type, r.bytes) : null);
+  }
+  return have;
+}
+
 function newConv(text) {
   const now = Date.now();
-  return { id: globalThis.crypto.randomUUID(), accountId: state.session.account_id, title: titleOf(text), createdAt: now, updatedAt: now, offering: state.pref.offering, effort: state.pref.effort, capMicro: state.pref.cap, messages: [] };
+  return { id: globalThis.crypto.randomUUID(), accountId: state.session.account_id, title: titleOf(text), createdAt: now, updatedAt: now, offering: state.pref.offering, effort: state.pref.effort, capMicro: state.pref.cap, messages: [], ...(state.pref.textOnly ? { textOnly: state.pref.textOnly } : {}) };
 }
 
 // An answer kept while it is still coming in: the tab that writes it holds a lock of its name until it is kept whole. A closed page lets go of it.
@@ -978,7 +999,8 @@ async function readOthers(conv) {
     notice(T.DELETED_ELSEWHERE);
   }
   othersAnswers(conv, conv.messages, isHeld);
-  if (state.elsewhere.size !== before) renderThread();
+  if (kept) await readShown(conv.messages, state.shown); // what the other tab sent
+  if (state.conv === conv && state.elsewhere.size !== before) renderThread();
 }
 /** The conversation as this tab has it, with what another tab wrote. */
 function merged(kept, conv) {
@@ -1006,9 +1028,19 @@ async function keep(conv) {
   return true;
 }
 
-async function save(conv) {
-  if (!await keep(conv)) notice(T.DELETED_ELSEWHERE);
-  state.convs = await state.history.list(state.session.account_id);
+/** quiet: there is something else to say already. A browser that takes nothing any more never holds up the page. */
+async function save(conv, { quiet = false } = {}) {
+  const { session } = state;
+  let convs = null;
+  try {
+    if (!await keep(conv)) {
+      notice(T.DELETED_ELSEWHERE);
+      if (shownIn(conv.messages).length) await state.pictures.removeOf(conv.id).catch(() => { /* the next start */ });
+    }
+    convs = await state.history.list(session.account_id);
+  } catch { if (!quiet && state.session === session) notice(T.NOT_SAVED); }
+  if (state.session !== session) return; // signed out meanwhile
+  if (convs) state.convs = convs;
   renderSide();
 }
 
@@ -1070,7 +1102,7 @@ function thinkingEl(m, open) {
 }
 
 function messageEl(m, open = false) {
-  if (m.role === 'user') return h('div', { class: 'chat-msg is-user', dataset: { id: m.id } }, h('div', { class: 'chat-text', text: m.content }));
+  if (m.role === 'user') return h('div', { class: 'chat-msg is-user', dataset: { id: m.id } }, m.shown?.length ? shownEl(m, state.shown, goingOn()) : null, onlyPicture(m) ? null : h('div', { class: 'chat-text', text: m.content }));
   const cls = ['chat-msg', 'is-assistant', m.pending ? 'is-pending' : '', m.label ? `is-${m.label}` : '', m.error ? 'is-error' : ''].join(' ');
   // The last piece is always there: the answer goes on in it.
   const body = pieces(m).map(({ text, picture }) => [text.trim() ? markdownEl(document, text) : picture ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : null]);
@@ -1081,7 +1113,7 @@ function messageEl(m, open = false) {
   else if (m.label && !m.pending) foot.push(h('span', { class: `wc-badge is-${m.label}`, title: [T.LABEL_TITLE[m.label], T.PROOF_TEXT[m.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[m.label] }));
   if (Number.isSafeInteger(m.charge) && !m.pending && !m.direct) foot.push(h('span', { class: 'wc-charge tnum', text: `Charged ${fmtMicro(m.charge)}` }));
   if (m.evidence && !m.pending) foot.push(evidenceEl(m)); // of an answer that takes several requests: when all are there
-  const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing ? `${T.refusalText(m.error)} Nothing was sent.` : T.answerErrorText(m), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: T.stoppedText(m) }) : null;
+  const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing && !m.why ? `${T.refusalText(m.error)} Nothing was sent.` : T.answerErrorText(m), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: T.stoppedText(m) }) : null;
   const silent = !m.pending && !m.error && m.thinking && !m.content.trim() && !m.pictures?.length ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
   const early = m.atLength && !m.pending && !m.error ? h('p', { class: 'muted wc-early', role: 'note' }, T.AT_LENGTH_TEXT, canContinue(state.conv, m) ? [' ', h('button', { type: 'button', class: 'wc-link', onclick: goOn, text: T.CONTINUE })] : null) : null;
   return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, body, silent, early, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
@@ -1199,17 +1231,101 @@ function notice(text) {
 // ---- composer ---------------------------------------------------------------------------------------------------
 function composer() {
   return h('form', { id: 'composer', class: 'wc-composer', onsubmit: (ev) => { ev.preventDefault(); send(); } },
-    h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
+    h('div', { id: 'attached', class: 'wc-attached', role: 'list', 'aria-label': T.ATTACHED, hidden: true }),
+    h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onpaste: (ev) => { if (attachFiles(pastedFiles(ev.clipboardData))) ev.preventDefault(); }, oninput: () => renderSight(picked()) /* a long text takes the room of older pictures */, onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
     h('div', { class: 'wc-controls' },
       h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onpointerdown: touched, onkeydown: (ev) => { if (ev.key !== 'Tab') touched(); }, onchange: async (ev) => { if (!await choose(ev.target.value)) return; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } }),
         h('span', { id: 'open-tag', class: 'wc-open-tag', hidden: true, dataset: { tip: PARTS.open.tip }, onclick: (ev) => ev.preventDefault(), text: OPEN_TAG })),
       h('label', { class: 'wc-sel mo-yield', id: 'effort-wrap' }, h('span', { class: 'sr', id: 'effort-name', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { if (direct()) state.pref.size = ev.target.value; else state.pref.effort = ev.target.value || null; focusAfterMouse($('#prompt')); } })),
       h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Spending cap for this conversation' }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value).then(() => focusAfterMouse($('#prompt'))) })),
       h('span', { id: 'spent', class: 'wc-spent tnum mo-yield' }),
+      attachButton({ files: attachFiles }),
       h('button', { id: 'send', type: 'submit', class: 'btn-gold btn-sm', text: 'Send' })),
+    h('p', { id: 'attach-note', class: 'wc-err', role: 'alert', hidden: true }),
+    h('p', { id: 'sight', class: 'wc-dearer', role: 'status', hidden: true }),
     h('p', { id: 'no-funds', class: 'wc-dearer', role: 'status', hidden: true }),
     h('p', { id: 'unavailable', class: 'wc-dearer', role: 'status', hidden: true }),
     h('p', { id: 'dearer', class: 'wc-dearer', role: 'status', hidden: true }));
+}
+
+// ---- pictures a person sends (sight.js, sight-view.js) --------------------------------------------------------------
+/** There is a model that can be used now and sees: only then this page takes a picture; else a pasted or dropped file goes the browser's own way. */
+const someoneSees = () => state.offerings.some((o) => o.available && seesNow(o));
+const sightLimits = () => { const off = picked(); return seesNow(off) ? off.sees : LIMITS; };
+/** The ids of the pictures of the open conversation that a model that sees gets with it. */
+const goingOn = () => (state.conv ? going(state.conv.messages, state.shown, sightLimits()) : new Set());
+function sayAttach(text) {
+  const p = $('#attach-note');
+  if (!p) return;
+  if (text === null) p.replaceChildren();
+  else if (![...p.children].some((el) => el.textContent === text)) p.append(h('span', { text }));
+  p.hidden = !p.childElementCount;
+}
+/** → whether the files are taken. Also while a model that does not see is picked: then the line below the box asks (R-V11). */
+function attachFiles(files) {
+  if (!files.length || !state.session || !someoneSees()) return false;
+  agree(null); // it was about the pictures before this one
+  state.draft.add(files);
+  $('#prompt').focus();
+  return true;
+}
+function startSight() {
+  state.draft = createDraft({ row: $('#attached'), changed: renderComposer, say: sayAttach, limits: sightLimits });
+  const box = $('#view-chat');
+  const over = (on) => $('#composer').classList.toggle('is-drop', on);
+  const files = (ev) => ev.dataTransfer?.types.includes('Files') && state.session && someoneSees();
+  box.addEventListener('dragover', (ev) => { if (!files(ev)) return; ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; over(true); });
+  box.addEventListener('dragleave', (ev) => { if (!box.contains(ev.relatedTarget)) over(false); });
+  box.addEventListener('drop', (ev) => { over(false); if (files(ev) && attachFiles([...ev.dataTransfer.files])) ev.preventDefault(); });
+}
+/** The person's word that this model gets the text alone: for this conversation, until pictures go along again. */
+const agreed = () => (state.conv ?? state.pref).textOnly ?? null;
+function agree(id) { const at = state.conv ?? state.pref; if (id) at.textOnly = id; else delete at.textOnly; }
+/** What there is to say of the pictures before the next message is sent. ask: nothing goes until the person has chosen (R-V11). null: there are none. */
+function sightWord(off) {
+  const waiting = state.draft.list.filter((x) => x.kept);
+  if (!off?.available || (!state.draft.list.length && !state.conv)) return null;
+  const now = goingOn();
+  if (seesNow(off)) {
+    const have = new Map([...state.shown, ...waiting.map((x) => [x.id, x.kept])]);
+    const next = going([...(state.conv?.messages ?? []), { shown: waiting, content: $('#prompt').value }], have, off.sees);
+    const out = [...now].filter((id) => !next.has(id)).length;
+    if (!next.size && !out) return null;
+    const cost = next.size && T.SIGHT_COST(next.size, upTo(pictureCost(off, [...next].map((id) => have.get(id)))), pictureMode(state.api.images(), off, wantPictures()) === 'tool');
+    return { key: 'goes', text: [cost, out && T.SIGHT_OUT(out)].filter(Boolean).join(' ') };
+  }
+  const makes = off.kind === 'picture'; // it gets the text of one message, never the conversation
+  if (!waiting.length && (makes || !now.size)) return null;
+  const name = modelName(off);
+  if (agreed() === off.id) return { key: `alone ${off.id}`, text: T.TEXT_ALONE(name) };
+  const why = makes ? 'makes' : isOpen(off) ? 'open' : state.saw.has(off.id) || state.conv?.sight === off.id ? 'now' : 'never';
+  const back = [state.conv?.sight, state.sawLast].map((id) => state.offerings.find((o) => o.id === id)).find((o) => o?.available && seesNow(o)) ?? null;
+  const other = back ? 'back' : someoneSees() ? 'other' : '';
+  return { key: `${why} ${off.id} ${other} ${back?.id}`, ask: true, text: T.NO_SIGHT[why](name), back, other };
+}
+function renderSight(off) {
+  $('#attach').hidden = !someoneSees();
+  if (seesNow(off)) state.sawLast = off.id;
+  const p = $('#sight');
+  const word = sightWord(off);
+  const key = word ? `${word.key} ${word.text}` : '';
+  if (p.dataset.key !== key) { // said once; its buttons keep the focus
+    p.dataset.key = key;
+    p.hidden = !word;
+    p.classList.toggle('is-quiet', Boolean(word) && !word.ask);
+    const way = (text, onclick) => [' ', h('button', { type: 'button', class: 'wc-link', onclick, text })];
+    p.replaceChildren(...(!word ? [] : [word.text, ...(!word.ask ? [] : [
+      ...way(T.WITHOUT_PICTURES, (ev) => {
+        agree(picked()?.id);
+        renderComposer();
+        const goes = Boolean($('#prompt').value.trim());
+        if (goes) send();
+        if (!goes || ev.detail === 0) $('#prompt').focus(); // by keyboard too: this button is gone
+      }),
+      ...(word.other === 'back' ? way(T.KEEP_MODEL(modelName(word.back)), () => { setPick(word.back.id); renderComposer(); $('#prompt').focus(); }) : word.other ? way(T.OTHER_MODEL, openModelList) : []),
+    ])]));
+  }
+  return word?.ask === true;
 }
 
 const TOLD_KEY = 'idyl.web.dictation-price';
@@ -1265,9 +1381,9 @@ function renderComposer() {
         if (!themed) return h('option', props, `${modelName(o)} (${T.unavailableShort(o)})`);
         return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { dataset: { facts: T.unavailableShort(o) } })), scoreBadge(o));
       }
-      if (!themed) return h('option', props, modelName(o) + (score === null ? '' : ` (intelligence ${score})`) + `, ${facts}`);
-      if (inParts) return h('option', props, h('span', { class: 'wc-opt', dataset: { tip: PARTS[g.section].tip } }, h('span', { text: modelName(o) }), h('small', { dataset: { facts, tip: 'Prices per 1M tokens.' } })), scoreBadge(o));
-      return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { title: 'Prices per 1M tokens.', dataset: { facts } })), scoreBadge(o));
+      if (!themed) return h('option', props, modelName(o) + (score === null ? '' : ` (intelligence ${score})`) + `, ${facts}${seesNow(o) ? `, ${T.SEES.toLowerCase()}` : ''}`);
+      if (inParts) return h('option', props, h('span', { class: 'wc-opt', dataset: { tip: PARTS[g.section].tip } }, h('span', { text: modelName(o) }), h('small', { dataset: { facts, tip: 'Prices per 1M tokens.' } })), sightMark(o), scoreBadge(o));
+      return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { title: 'Prices per 1M tokens.', dataset: { facts } })), sightMark(o), scoreBadge(o));
     })));
   const heading = (section) => (inParts && themed ? [partHead(section)] : []);
   const pictures = images ? [pictureOption(images, themed, names({ section: 'private', title: T.PICTURE_GROUP.title }))] : []; // made in a Trusted Execution Environment
@@ -1308,7 +1424,8 @@ function renderComposer() {
   btn.textContent = busy ? 'Stop' : 'Send';
   btn.type = busy ? 'button' : 'submit';
   btn.onclick = busy ? () => state.abort?.abort() : null;
-  btn.disabled = !busy && out;
+  const ask = renderSight(off);
+  btn.disabled = !busy && (out || ask || state.draft.reading);
   btn.classList.toggle('mo-wait', !busy); // while a person dictates Send waits, Stop does not
 }
 
@@ -1441,7 +1558,8 @@ async function send(again = null) {
 async function sendNow(again, wrote) {
   const ta = $('#prompt');
   const text = again?.text ?? ta.value.trim();
-  if (!text) return;
+  const waiting = again ? [] : state.draft.list;
+  if (!text && !waiting.length) return;
   if (state.gw.state === 'checking' || !state.catalogRead) { // just opened: goes out by itself in a moment
     state.sendLater = { conv: state.conv?.id, open: state.pref.open };
     return notice(T.SEND_SOON);
@@ -1456,17 +1574,24 @@ async function sendNow(again, wrote) {
     renderComposer();
     return notice(T.NOT_PICKED_HERE);
   }
+  if (waiting.some((x) => x.reading) || (!again && sightWord(off)?.ask)) return; // the line beside the box asks; what is written stays
+  if (!text && !seesNow(off)) return sayAttach(T.WRITE_FIRST); // only pictures, for a model that gets the text alone
   if (isOpen(off) && !saidYes()) return 'send';
   const drawing = off.kind === 'picture';
   if (drawing && text.length > PROMPT_MAX) return notice(T.PROMPT_TOO_LONG(PROMPT_MAX));
-  const conv = state.conv ?? newConv(text);
+  const conv = state.conv ?? newConv(text || T.A_PICTURE);
+  delete state.pref.textOnly;
+  if (seesNow(off)) delete conv.textOnly;
   state.conv = conv;
   conv.offering = off.id;
   if (isOpen(off)) conv.open = true; else delete conv.open;
   conv.effort = state.pref.effort;
   if (!again) ta.value = '';
-  const session = state.session;
+  const { session, shown: have } = state;
+  for (const x of waiting) have.set(x.id, x.kept);
   state.abort = new AbortController();
+  if (waiting.length) state.draft.take();
+  sayAttach(null);
   const sent = act();
   renderComposer();
   let live = null; // the reply being written
@@ -1491,8 +1616,18 @@ async function sendNow(again, wrote) {
   };
   let started = false;
   const had = new Set(conv.messages.map((m) => m.id));
+  /** The pictures of this message are kept before it is sent: the conversation first, so that none lies there without one. */
+  const keepShown = async (reply) => {
+    await holdAnswer(reply.id);
+    if (!await keep(conv).catch(() => true)) return; // deleted in another tab meanwhile: said when the answer ends
+    try { for (const x of waiting) await state.pictures.put({ id: x.id, convId: conv.id, accountId: session.account_id, at: Date.now(), type: x.type, bytes: x.bytes }); } catch { notice(T.SIGHT_NOT_KEPT); }
+  };
   const pending = state.chat[drawing ? 'sendPicture' : 'send']({
     conv, offering: off, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(),
+    shown: waiting.map(({ id, type, w, h: high, name }) => ({ id, type, w, h: high, name })),
+    refusedOnce: waiting.some((x) => x.refusedIn === conv.id),
+    sightOf: (messages) => readShown(messages, have),
+    beforeSight: keepShown,
     beforePicture: async (reply) => { await holdAnswer(reply.id); await keep(conv).catch(() => { /* said when the answer ends */ }); }, // it is paid for from here on: a closed page must not lose it
     keepPicture: async (p, bytes) => {
       state.seen.set(p.id, seenOf(p.type, bytes));
@@ -1538,17 +1673,18 @@ async function sendNow(again, wrote) {
   }
   clearInterval(timer);
   clearTimeout(thinkTimer);
+  for (const m of conv.messages) if (m.refused) state.wrote.add(m.id); // so that the mark is kept on a message from before too
   await keep(conv).catch(() => { /* said below */ });
   state.abort = null;
   if (state.session !== session) { // signed out meanwhile: keep the text in its own history, touch nothing on screen
-    await keep(conv);
+    await keep(conv).catch(() => { /* there is nobody to tell */ });
     return renderComposer();
   }
   if (reply?.error === 'auth_failed') {
-    await keep(conv);
+    await keep(conv).catch(() => { /* the account is left all the same */ });
     return leaveAccount(T.refusalText('auth_failed'));
   }
-  if (['price_changed', 'rate_limited', 'no_route', 'provider_check_failed'].includes(reply?.error)) await refreshCatalog(); // the price now (another route may take over), with the line that says so; or the model turns grey
+  if (['price_changed', 'rate_limited', 'no_route', 'provider_check_failed', 'no_sight'].includes(reply?.error)) await refreshCatalog(); // the price now (another route may take over), with the line that says so; or the model turns grey
   else if (reply?.pictures?.some((p) => p.state !== 'done')) await refreshCatalog(); // pictures may not be available any more
   const here = () => state.session === session && state.conv === conv; // another conversation may be opened from here on: its box and its place are not ours
   let ask = null;
@@ -1556,9 +1692,15 @@ async function sendNow(again, wrote) {
     ask = ta.value ? 'ask' : 'send';
     state.account = { ...state.account, open_consent: { ...state.account?.open_consent, since: null } };
   }
-  // The model went away before it answered, or waits for the person's yes: the text goes back to the box
-  if (nothingCame(reply) && !ta.value && here()) {
+  let takenBack = false;
+  let undone = []; // the pictures of the message that is taken back: what was kept of them goes, after the conversation is kept without it
+  const undo = async () => { if (undone.length) await state.pictures.remove(undone).catch(() => { /* with the conversation */ }); };
+  // The model went away before it answered, takes no pictures now, or waits for the person's yes: the text and its pictures go back to the box
+  if (nothingCame(reply, waiting.length > 0) && !ta.value && !state.draft.list.length && here()) {
+    takenBack = true;
     ta.value = text;
+    undone = waiting.map((x) => x.id);
+    if (waiting.length) state.draft.back(waiting, { refusedIn: reply.error === 'picture_refused' && !reply.why ? conv.id : null });
     for (const id of wrote) state.dropped.add(id);
     conv.messages = conv.messages.filter((m) => !state.dropped.has(m.id));
     notice(T.replyRefusal(reply));
@@ -1567,7 +1709,9 @@ async function sendNow(again, wrote) {
       const more = state.kept.has(conv.id) && await state.history.update(conv.id, (old) => { const next = merged(old, conv); return next.messages.length ? next : null; }).catch(() => null);
       if (!more) {
         state.kept.delete(conv.id);
+        await undo();
         if (!here()) return null;
+        if (conv.textOnly) state.pref.textOnly = conv.textOnly; // the person's word holds for the message in the box
         state.conv = null;
         renderThread();
         renderComposer();
@@ -1576,7 +1720,7 @@ async function sendNow(again, wrote) {
       }
     }
   }
-  if (state.session !== session) return keep(conv); // signed out while the prices were read
+  if (state.session !== session) return keep(conv).catch(() => { /* as above */ }); // signed out while the prices were read
   if (Number.isSafeInteger(reply?.balanceAfter) && state.account) {
     const after = reply.balanceAfter; // 0 also when something is owed: what is known of that stays until the account is read again
     state.account = { ...state.account, balance_usd_micro: after, owed_micro: after > 0 ? 0 : state.account.owed_micro ?? 0 };
@@ -1584,7 +1728,9 @@ async function sendNow(again, wrote) {
   }
   state.view.changed(Number.isSafeInteger(reply?.balanceAfter) ? reply.balanceAfter : null, state.account?.owed_micro); // the sections ask again
   if (reply?.balanceAfter === 0 || reply?.error === 'no_funds' || reply?.pictures?.some((p) => p.unsure || p.error === 'no_funds')) refreshAccount();
-  await save(conv);
+  await save(conv, { quiet: takenBack });
+  await undo();
+  await readShown(conv.messages, have); // another tab may have sent some meanwhile
   renderThread();
   renderComposer();
   renderTop();

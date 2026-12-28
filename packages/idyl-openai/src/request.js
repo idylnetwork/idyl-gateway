@@ -15,15 +15,35 @@ const bad = (param, message, code = 'invalid_value') => { throw new ApiError(400
 const unsupported = (param, message) => bad(param, message, 'unsupported_parameter');
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 
+const NOT_SENT = 'Only text and pictures are supported: audio and files are not.';
+function partText(p, at) {
+  if (isObj(p) && p.type === 'text' && typeof p.text === 'string') return p.text;
+  if (isObj(p) && p.type === 'refusal' && typeof p.refusal === 'string') return p.refusal;
+  return unsupported(at, NOT_SENT);
+}
+
 function textOf(content, at) {
   if (typeof content === 'string') return content;
   if (content === null || content === undefined) return '';
   if (!Array.isArray(content)) bad(at, `${at} must be text.`);
+  return content.map((p, i) => partText(p, `${at}[${i}]`)).join('');
+}
+
+/**
+ * Text as one string; a user message with a picture as its list of parts, in their order. A picture's `detail` is accepted and has
+ * no effect, so it is not sent on.
+ */
+function contentOf(content, at, role) {
+  const picture = Array.isArray(content) ? content.findIndex((p) => isObj(p) && p.type === 'image_url') : -1;
+  if (picture < 0) return textOf(content, at);
+  if (role !== 'user') unsupported(`${at}[${picture}]`, 'A picture can only be in a user message.');
   return content.map((p, i) => {
-    if (isObj(p) && p.type === 'text' && typeof p.text === 'string') return p.text;
-    if (isObj(p) && p.type === 'refusal' && typeof p.refusal === 'string') return p.refusal;
-    return unsupported(`${at}[${i}]`, 'Only text is supported: images, audio and files are not.');
-  }).join('');
+    if (!isObj(p) || p.type !== 'image_url') return { type: 'text', text: partText(p, `${at}[${i}]`) };
+    const { url, detail } = isObj(p.image_url) ? p.image_url : {};
+    if (typeof url !== 'string') bad(`${at}[${i}]`, 'image_url must be an object with a url.');
+    if (detail != null && !['low', 'high', 'auto'].includes(detail)) bad(`${at}[${i}]`, 'detail must be low, high or auto.');
+    return { type: 'image_url', image_url: { url } };
+  });
 }
 
 /**
@@ -59,10 +79,12 @@ function toolCalls(calls, at, tools, ids, next) {
   });
 }
 
+/** → { messages, from: for each of them, its number in the request } */
 function messagesOf(list, tools) {
   if (!Array.isArray(list) || list.length === 0) bad('messages', 'messages must be a list with at least one message.');
   if (list.length > MAX_MESSAGES) bad('messages', `messages may hold at most ${MAX_MESSAGES} messages.`);
   const out = [];
+  const from = new Map(); // a message sent on → its number in the request
   let calls = 0;
   const next = () => `call_${calls++}`;
   let open = new Map(); // calls of the last assistant message without a result yet: their id → the one sent on
@@ -73,12 +95,12 @@ function messagesOf(list, tools) {
     if (!['system', 'user', 'assistant', 'tool'].includes(role)) bad(`${at}.role`, 'role must be system, developer, user, assistant or tool.');
     if (m.function_call != null) unsupported(`${at}.function_call`, 'function_call is not supported. Use tool_calls.');
     if (role !== 'tool' && open.size > 0) bad(at, 'Every tool call must be answered by a tool message right after it.');
-    const content = textOf(m.content, `${at}.content`);
+    const content = contentOf(m.content, `${at}.content`, role);
     if (role === 'system') {
       if (out.length === 1 && out[0].role === 'system') { out[0].content += `\n\n${content}`; continue; } // several at the start are one
       if (out.length > 0) unsupported(at, 'System messages must come before the conversation.');
     }
-    if ((role === 'system' || role === 'user') && !content.trim()) {
+    if ((role === 'system' || role === 'user') && typeof content === 'string' && !content.trim()) {
       if (role === 'system') continue;
       bad(`${at}.content`, 'A user message must not be empty.');
     }
@@ -94,10 +116,11 @@ function messagesOf(list, tools) {
       open.delete(m.tool_call_id);
     }
     out.push(msg);
+    from.set(msg, i);
   }
   if (open.size > 0) bad('messages', 'Every tool call must be answered by a tool message.');
   if (!['user', 'tool'].includes(out.at(-1)?.role)) bad('messages', 'The last message must be from the user or a tool.');
-  return out;
+  return { messages: out, from: out.map((m) => from.get(m)) };
 }
 
 function toolsOf(tools) {
@@ -137,7 +160,11 @@ function check(k, v, tools) {
   }
 }
 
-/** → { payload: the protocol's chat payload, model, stream, includeUsage, toolsFromHistory }. Throws ApiError. */
+/**
+ * → { payload: the protocol's chat payload, model, stream, includeUsage, toolsFromHistory, picture, placeOf }. Throws ApiError.
+ * picture: where the first picture is in the request, or null; its file is not looked at here. placeOf: a place in the payload's
+ * messages → the same place in the request.
+ */
 export function chatPayload(body) {
   if (!isObj(body)) bad(null, 'The request body must be a JSON object.');
   const b = Object.fromEntries(Object.entries(body).filter(([, v]) => v !== null && v !== undefined)); // null = not set, as OpenAI reads it
@@ -165,11 +192,14 @@ export function chatPayload(body) {
     if (k === 'stop' && Array.isArray(b[k]) && b[k].length === 0) continue;
     params[k] = check(k, b[k], tools);
   }
-  const history = messagesOf(messages, tools);
+  const { messages: history, from } = messagesOf(messages, tools);
+  const placeOf = (at) => at.replace(/^messages\[(\d+)\]/, (_, i) => `messages[${from[i]}]`);
+  const seen = history.findIndex((m) => Array.isArray(m.content)); // text is one string by now
+  const picture = seen < 0 ? null : placeOf(`messages[${seen}].content[${history[seen].content.findIndex((p) => p.type === 'image_url')}]`);
   // Earlier calls with no tools sent along: the functions are named to the model, and it may not call them.
   const named = new Set(tools ? [] : history.flatMap((m) => m.tool_calls ?? []).map((c) => c.function.name));
   if (named.size > 128) bad('messages', 'The messages may name up to 128 different functions.');
   if (named.size > 0) Object.assign(params, { tools: [...named].map((name) => ({ type: 'function', function: { name } })), tool_choice: 'none' });
   const payload = { offering: model, messages: history, ...(max !== undefined ? { max_tokens: max } : {}), ...(Object.keys(params).length ? { params } : {}) };
-  return { payload, model, stream, includeUsage: so?.include_usage === true, toolsFromHistory: named.size > 0 };
+  return { payload, model, stream, includeUsage: so?.include_usage === true, toolsFromHistory: named.size > 0, picture, placeOf };
 }

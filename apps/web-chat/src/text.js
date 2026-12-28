@@ -71,6 +71,10 @@ export const REFUSAL_TEXT = Object.freeze({
   first_token_timeout: 'The model did not start answering in time.',
   anchor_unavailable: 'IDYL cannot take new requests right now. Try again shortly.',
   draining: 'IDYL is restarting its gateway. Try again in a few minutes.',
+  busy: 'IDYL could not take in a message this large right now. You were not charged. Send it again in a moment.', // v0.25: no room for it, or it came in too slowly; not yet approved
+  // pictures as input (v0.25, R-V7); not yet approved
+  no_sight: 'This model can’t read pictures at the moment, so your message was not passed on to it. You were not charged.',
+  picture_refused: 'IDYL’s gateway could not use a picture that went along, so your message was not passed on to the model. You were not charged.',
   in_progress: 'This request is still being answered.',
   envelope_expired: 'The request took too long to reach IDYL, or this device’s clock is wrong. Check its date and time, then try again.',
   bad_request: 'The request was not accepted.',
@@ -142,6 +146,36 @@ const PICTURE_REFUSAL = {
 export const PICTURE_CHARGE_LATE = Object.freeze({ text: 'Charge not received', title: 'The connection broke before the charge arrived. The balance and Activity show what was charged.' });
 export const PICTURE_NOT_KEPT = 'This browser could not keep the picture. Download it before you leave this page.';
 export const PICTURE_GONE = 'This picture is not kept in this browser any more.';
+/** Pictures a person sends (sight.js). None of these texts is approved yet. */
+export const SEES = 'Sees pictures';
+export const ATTACH = 'Attach pictures';
+export const ATTACHED = 'Attached pictures';
+export const A_PICTURE = 'Picture';
+export const PREPARING = (name) => `Preparing ${name}`;
+export const REMOVE = 'Remove';
+export const REMOVE_PICTURE = (name) => `Remove ${name}`;
+/** A file's name may be 255 long: its beginning and its end are enough to know it. */
+const shortName = (name) => { const all = [...name]; return all.length > 48 ? `${all.slice(0, 32).join('')}…${all.slice(-12).join('')}` : name; };
+export const NOT_ATTACHED = (name, why) => `${shortName(name || A_PICTURE)} was not attached. ${why}`;
+/** Before the next message is sent: what goes along, and what it costs at most. again: the model may create pictures, and each takes a request more that carries them. */
+export const SIGHT_COST = (n, price, again = false) => `${n === 1 ? 'One picture goes' : `${n} pictures go`} along with your next message, for up to ${price}${again ? ` each time the model reads ${n === 1 ? 'it' : 'them'}. When it creates a picture, it reads ${n === 1 ? 'yours' : 'them'} again` : ''}.`;
+export const SIGHT_OUT = (n) => (n === 1 ? 'The oldest picture of this conversation will no longer be sent.' : `The ${n} oldest pictures of this conversation will no longer be sent.`);
+/** On a picture that was taken out before a limit is passed, or after a refusal. */
+export const PICTURE_NOT_SENT = Object.freeze({ text: 'Not sent along', title: 'The model does not get this picture any more.' });
+export const SIGHT_NOT_KEPT = 'This browser could not keep your picture. It is gone when you leave this conversation.';
+/** A model that takes no pictures: why, said before anything is sent; and the ways to go on. */
+export const NO_SIGHT = Object.freeze({
+  never: (name) => `${name} can’t see pictures.`,
+  now: (name) => `${name} can’t read pictures at the moment.`,
+  open: (name) => `${name} is not private, so it gets no pictures.`,
+  makes: (name) => `${name} only makes pictures. It can’t see yours.`,
+});
+export const WITHOUT_PICTURES = 'Send without pictures';
+/** Only pictures are there, for a model that gets the text alone. */
+export const WRITE_FIRST = 'Write a message first.';
+export const KEEP_MODEL = (name) => `Keep ${name}`;
+export const OTHER_MODEL = 'Choose another model';
+export const TEXT_ALONE = (name) => `${name} gets your text without the pictures.`;
 /** m: an answer that ended with an error. "You were not charged" is said of a whole answer only when it is true of all of it. */
 export const answerErrorText = (m) => {
   const text = replyRefusal(m);
@@ -150,8 +184,19 @@ export const answerErrorText = (m) => {
   return m.charge > 0 ? 'The answer could not be finished. What was made before is charged.' : 'The answer could not be finished. What was made before may be charged.';
 };
 export const refusalText = (code) => REFUSAL_TEXT[code] || GATEWAY_CHECK_TEXT[code] || 'The request was refused.';
+/** Why the pictures of a message cannot be used, found by this page before anything was sent (idyl-protocol checkSight). Not yet approved. */
+const UNREADABLE = 'A picture in this message can’t be read.';
+export const SIGHT_WHY = Object.freeze({
+  role: UNREADABLE, kind: UNREADABLE, link: UNREADABLE, base64: UNREADABLE, type: UNREADABLE, structure: UNREADABLE,
+  moving: 'A picture in this message is a moving one.',
+  side: 'A picture in this message is too large.',
+  shape: 'A picture in this message is too long and narrow.',
+  count: 'A message can go with at most 16 pictures.',
+  bytes: 'The pictures of this message are too large together.',
+  room: 'The text and the pictures are too large together.',
+});
 /** The same for an answer: an outside provider has no enclave that could fail its check. */
-export const replyRefusal = (m) => (m.open && m.error === 'provider_check_failed' ? 'This model’s provider could not be reached safely, so nothing was forwarded. You were not charged.' : refusalText(m.error));
+export const replyRefusal = (m) => (m.why ? `${SIGHT_WHY[m.why] ?? UNREADABLE} Nothing was sent, and nothing was charged.` : m.open && m.error === 'provider_check_failed' ? 'This model’s provider could not be reached safely, so nothing was forwarded. You were not charged.' : refusalText(m.error));
 /** After Stop; a model that is billed to its end says so (R-O9). */
 export const stoppedText = (m) => OPEN_STOPPED[m.chargedWhole] ?? 'Stopped.';
 

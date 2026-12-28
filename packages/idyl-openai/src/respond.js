@@ -37,7 +37,8 @@ export function createResponder({ out, requestId, model, stream, includeUsage, m
     const { tokens_in: i = 0, tokens_out: o = 0, tokens_cached: c = 0 } = s?.usage ?? {};
     return { prompt_tokens: i ?? 0, completion_tokens: o ?? 0, total_tokens: (i ?? 0) + (o ?? 0), prompt_tokens_details: { cached_tokens: c } };
   };
-  const idylOf = (s) => ({ request_id: requestId(), ...(s ? { charge_usd: s.charge / 1_000_000, proof: s.proof, verified: VERIFIED.has(s.proof) } : {}), ...info() });
+  const said = () => { const { why, side, ...rest } = info(); return rest; }; // `why` and `side` are for the text of a refusal
+  const idylOf = (s) => ({ request_id: requestId(), ...(s ? { charge_usd: s.charge / 1_000_000, proof: s.proof, verified: VERIFIED.has(s.proof) } : {}), ...said() });
   const reasonOf = (s) => finish ?? (whole.calls.length ? 'tool_calls' : maxTokens !== null && s?.usage?.tokens_out >= maxTokens ? 'length' : 'stop');
 
   /** Tool-call pieces of one frame, those of one call joined; the first piece of a call carries its id, type and name. */
@@ -80,7 +81,7 @@ export function createResponder({ out, requestId, model, stream, includeUsage, m
   function fail(e) {
     if (done) return;
     done = true;
-    let err = e instanceof ApiError ? e : errorOf(e, { param: info().param ?? null, topups: e === 'no_funds' ? topups() : null });
+    let err = e instanceof ApiError ? e : errorOf(e, { param: info().param ?? null, why: info().why ?? null, side: info().side ?? null, topups: e === 'no_funds' ? topups() : null });
     if (settlement?.charge > 0 && err.retry !== false) err = new ApiError(err.status, err.code, err.message, { type: err.type, param: err.param, retry: false });
     const body = err.body(idylOf(settlement));
     if (started) {

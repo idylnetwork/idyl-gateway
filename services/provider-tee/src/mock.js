@@ -40,7 +40,7 @@ export function createMockProvider({ routes: given = MOCK_ROUTES, scenarios = {}
       return [{ enclave_key: `ek-${route.id}`, measurement: 'mock', evidence: Buffer.from(`mock-evidence-${route.id}`), checked_at: 1_700_000_000_000, accepted_list_version: acceptedListVersion, tcb_policy_version: tcbPolicyVersion }];
     },
     countInputAtLeast,
-    countInputAbout,
+    countInputAbout: (route, request) => countInputAbout(request, byId(route?.id)?.sees),
     async countInput(_route, request) {
       return Math.ceil(Buffer.byteLength(JSON.stringify(request.messages ?? [])) + 64);
     },

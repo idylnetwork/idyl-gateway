@@ -18,6 +18,9 @@
 //   pictures       pictures in our apps (pictures.js): {} shows what is set and whether they are available; { on, tiers, per_answer, per_task }
 //                  sets what is given, within the measured config's `pictures`. Off until switched on; kept in the ledger
 //   dictation      dictation in our apps (dictation.js): {} shows, { on } switches. Off until switched on; kept in the ledger
+//   sight          pictures as input (R-V6a, R-V15): {} shows for each route that sees who can send some and why not everybody, and how many
+//                  requests with pictures are not settled; { on, route_id, account_id } switches, for a route, an account, both or
+//                  everybody; { as_all: true, account_id }: that account as everybody again. Closed until switched on; kept in the ledger
 //   setStatus      G1 account status: { account_id, status: active | suspended }
 //   blockProvider  R-P5 / E6 abuse report: { provider, provider_request_id } blocks that account for that provider only
 //   providerReport R-P5: { provider, provider_request_id, issued_at (ms), signature (ed25519, 128 hex) } a provider's
@@ -73,7 +76,7 @@ import { dictationPayloadOk } from './dictation.js';
 import { PROVIDERS } from '../../provider-tee/src/constants.js';
 
 export const ADMIN_PATH = '/v1/admin';
-export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'pictures', 'dictation', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'pictures', 'dictation', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
 /** Ledger refusal codes passed back to the operator (anything else is `internal`). */
 export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_key', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
 /** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
@@ -88,9 +91,11 @@ export const ADMIN_TOPUP_CODES = Object.freeze(['topup_off', 'topup_unavailable'
 export const ADMIN_PICTURE_CODES = Object.freeze(['no_pictures', 'pictures_tiers']);
 /** dictation: none in the measured config, or off since boot (health says why). */
 export const ADMIN_DICTATION_CODES = Object.freeze(['no_dictation']);
+/** sight: a route that takes no pictures cannot be switched; with none that does, nothing can be switched on. */
+export const ADMIN_SIGHT_CODES = Object.freeze(['no_such_route']);
 /** grant: a new event id must say whether the credit was paid for. */
 export const ADMIN_GRANT_CODES = Object.freeze(['event_id_unmarked']);
-export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_PICTURE_CODES, ...ADMIN_DICTATION_CODES, ...ADMIN_GRANT_CODES]);
+export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_PICTURE_CODES, ...ADMIN_SIGHT_CODES, ...ADMIN_DICTATION_CODES, ...ADMIN_GRANT_CODES]);
 
 const str = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/; // The ledger's account ids (randomId: 16 random bytes, hex)
@@ -177,6 +182,10 @@ function plan(op, p) {
     case 'dictation':
       if (!dictationPayloadOk(p)) return null;
       return (_l, x) => x.dictation(p);
+    case 'sight': // a scope only with a switch; never a switch meant by leaving `on` out; `as_all` is for one account, everywhere
+      if (p.as_all !== undefined ? !(only('as_all', 'account_id') && p.as_all === true && p.account_id !== undefined) : !only('on', 'route_id', 'account_id') || (p.on === undefined ? Object.keys(p).length > 0 : typeof p.on !== 'boolean')) return null;
+      if ((p.route_id !== undefined && !routeId(p.route_id)) || (p.account_id !== undefined && !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)))) return null;
+      return (_l, x) => x.sight(p);
     case 'topupTokenShow':
       if (Object.keys(p).length) return null;
       return (_l, x) => topupOf(x).topupTokenShow();
@@ -246,6 +255,39 @@ export function providerOps(providers, pics = null, speech = null) {
 }
 
 /**
+ * The op `sight` (R-V15). A route that sees is closed until it is opened here: for everybody, for one account, for one account on one
+ * route. A switch lasts until it is set again, also over a restart; text goes on. An account's own entry goes before the one for all, so
+ * `on` for all leaves an account that is off by name (also by losses); but `off` for all leaves nobody on by name. `as_all` takes an
+ * account's own entries away.
+ * → { opened?, note?, routes: { <route>: { can_send, why?, on, off } }, unsettled }: the routes that `on` without a route opened; who can
+ * send now, why not everybody, the accounts with an entry of their own that can and that cannot; and how many requests with pictures are
+ * not settled.
+ */
+const OPENED = 'opened are the routes that can take pictures now; one that comes with a later release stays closed until somebody opens it';
+export const sightOp = (ledger, providers) => async ({ on, as_all, route_id = null, account_id = null }) => {
+  const routes = [...(await providers.routes()).values()].filter((r) => r.sees);
+  const ids = routes.map((r) => r.id);
+  if (on !== undefined || as_all) {
+    if (route_id !== null ? !routes.some((r) => r.id === route_id) : on && routes.length === 0) throw Object.assign(new Error('route'), { code: 'no_such_route' });
+    if (account_id !== null && !(await ledger.account(account_id))) throw Object.assign(new Error('account'), { code: 'unknown_account' });
+    await ledger.setSight(as_all ? { as_all, account_id } : { route_id, account_id, on, routes: ids });
+  }
+  const named = Object.keys(ledger.sight().accounts).map((key) => key.split(' '));
+  const said = (r) => {
+    const all = ledger.sightOff({ route_id: r.id });
+    const theirs = new Set(named.filter(([, route]) => route === r.id || route === '*').map(([id]) => id));
+    const own = [...theirs].map((id) => [id, ledger.sightOff({ route_id: r.id, account_id: id })]);
+    const yes = own.filter(([, no]) => !no).map(([id]) => id);
+    const not = Object.fromEntries(own.filter(([, no]) => no).map(([id, no]) => [id, no.why]));
+    const but = Object.keys(not).length;
+    const some = (n) => `${n} account${n === 1 ? '' : 's'}`;
+    const can_send = r.sight_paused ? 'nobody while it is paused after failures' : all ? (yes.length ? `only ${some(yes.length)}` : 'nobody') : `everybody${but ? ` but ${some(but)}` : ''}`;
+    return { can_send, ...(all ? { why: all.why } : {}), on: yes, off: not };
+  };
+  return { ...(on && route_id === null ? { opened: ids, note: OPENED } : {}), routes: Object.fromEntries(routes.map((r) => [r.id, said(r)])), unsettled: ledger.sightUnsettled() };
+};
+
+/**
  * @param {object} o
  * @param {object} o.ledger           the ledger
  * @param {Buffer|null} o.tokenSha256 SHA-256 of the admin token (env.js adminTokenSha256), or null: endpoint off
@@ -282,7 +324,7 @@ export function createAdmin({ ledger, tokenSha256, log = () => {}, now = Date.no
       const result = await run(ledger, extra);
       return answer(op, 200, 'ok', result);
     } catch (e) {
-      const code = ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) || ADMIN_TOPUP_CODES.includes(e?.code) || ADMIN_PICTURE_CODES.includes(e?.code) || ADMIN_DICTATION_CODES.includes(e?.code) || ADMIN_GRANT_CODES.includes(e?.code) ? e.code : 'internal';
+      const code = ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) || ADMIN_TOPUP_CODES.includes(e?.code) || ADMIN_PICTURE_CODES.includes(e?.code) || ADMIN_SIGHT_CODES.includes(e?.code) || ADMIN_DICTATION_CODES.includes(e?.code) || ADMIN_GRANT_CODES.includes(e?.code) ? e.code : 'internal';
       return answer(op, code === 'internal' ? 500 : 409, code);
     }
   }

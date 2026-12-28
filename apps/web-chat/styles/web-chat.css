@@ -331,7 +331,9 @@ body { overflow: hidden; }
   #model .wc-opt { display: grid; gap: 1px; min-width: 0; }
   #model .wc-opt small { font: 400 11.5px/1.4 var(--font-ui); color: var(--mute); font-variant-numeric: tabular-nums; }
   #model .wc-opt small::after { content: attr(data-facts); } /* not text: the closed list shows the name alone */
-  #model option .wc-score { margin-left: auto; }
+  #model option .wc-score, #model option .wc-sees { margin-left: auto; }
+  #model option .wc-sees + .wc-score { margin-left: 0; }
+  #model option .wc-sees:not(:has(+ .wc-score)) { margin-right: 44px; } /* a model without a score: its place stays free */
   #model option::checkmark { margin-left: 0; width: 14px; }
   @media (max-width: 760px) { #model::picker(select) { margin-inline: 10px; } }
   #model option:disabled { color: var(--mute); cursor: default; }
@@ -341,6 +343,8 @@ body { overflow: hidden; }
 .wc-score { display: inline-flex; flex: none; align-items: center; gap: 4px; min-width: 32px; color: #6fb1ea; font: 500 11.5px/1 var(--font-ui); font-variant-numeric: tabular-nums; cursor: default; }
 .wc-score::after { content: attr(data-n); }
 .wc-score svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.wc-sees { display: inline-flex; flex: none; color: var(--mute); cursor: default; }
+.wc-sees svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .wc-copyable { min-width: 0; font: 450 12px/1.4 var(--font-mono); }
 .wc-copyable small { font: 450 12px/1.4 var(--font-ui); color: var(--gold); }
 .wc-copy { position: relative; max-width: 100%; padding: 0; border: 0; background: none; color: var(--mute); font: inherit; text-align: inherit; cursor: pointer; }
@@ -383,11 +387,44 @@ body { overflow: hidden; }
 #send[type=button]::before { width: 13px; height: 13px; background: currentColor; border-radius: 2px; }
 .wc-label { flex: none; margin: 0 auto max(14px, env(safe-area-inset-bottom)); max-width: 790px; padding: 0 18px; text-align: center; font-size: 12px; line-height: 1.5; color: var(--mute); }
 .wc-label a { color: var(--bone-2); text-decoration: underline; text-underline-offset: 2px; }
+
+/* Pictures a person sends (sight-view.js): in the box, the button, in a sent message */
+.wc-attached { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 5px; max-height: 190px; overflow-y: auto; } /* two rows, and a piece of the third: it goes on */
+.wc-attached[hidden] { display: none; }
+.wc-sight { position: relative; flex: none; width: 72px; height: 72px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--ink-800); }
+.wc-sight img { display: block; width: 100%; height: 100%; object-fit: cover; border-radius: 11px; }
+.wc-sight[data-reading] { animation: wc-reading 1.2s ease-in-out infinite alternate; }
+@keyframes wc-reading { to { background: var(--line-strong); } }
+.wc-sight button { position: absolute; top: 3px; right: 3px; display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: rgba(8, 11, 17, .78); color: var(--bone); cursor: pointer; }
+.wc-sight button::after { content: ''; position: absolute; inset: -3px -3px -10px -10px; } /* room for a finger */
+.wc-sight button:hover { background: var(--ink-900); }
+:is(.wc-sight, .wc-attach) svg { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.wc-sight svg { width: 13px; height: 13px; stroke-width: 2.4; }
+.wc-attach { flex: none; order: -3; }
+.wc-attach button { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--bone-2); cursor: pointer; }
+.wc-attach button:hover { background: var(--ink-800); }
+.wc-attach svg { width: 19px; height: 19px; }
+.wc-composer.is-drop { border-color: var(--gold); }
+#attach-note { display: grid; gap: 2px; margin: 0; padding: 0 5px; font-size: 13px; overflow-wrap: anywhere; max-height: min(110px, 20dvh); overflow-y: auto; }
+#attach-note[hidden] { display: none; }
+#sight.is-quiet { color: var(--mute); font-size: 12px; }
+#sight { display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.wc-shown { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.wc-shown + .chat-text { margin-top: 8px; }
+.wc-shown figure { position: relative; margin: 0; }
+.wc-shown img { display: block; width: auto; height: auto; max-width: 100%; max-height: min(320px, 45dvh); border-radius: 10px; }
+.wc-shown.is-many img { width: 112px; height: 112px; object-fit: cover; }
+.wc-shown .is-out img { opacity: .5; }
+.wc-shown figcaption { position: absolute; left: 6px; bottom: 6px; padding: 2px 7px; border-radius: 99px; background: rgba(8, 11, 17, .82); color: var(--bone-2); font-size: 11px; line-height: 1.5; cursor: default; }
+.wc-shown-none { margin: 0; color: var(--mute); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { .wc-sight[data-reading] { animation: none; } }
 @container (max-width: 700px) {
   .wc-thread { padding-block: 18px 24px; gap: 16px; }
   .wc-controls { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 4px; }
   .wc-sel:first-child { grid-area: 1 / 1 / auto / 3; margin: 0; justify-self: end; max-width: 100%; }
   .wc-sel:has(#cap) { grid-area: 2 / 1; }
+  .wc-attach { grid-area: 2 / 1; } /* in the cap's cell, before it */
+  .wc-controls:has(.wc-attach:not([hidden])) .wc-sel:has(#cap) { margin-left: 36px; }
   #effort-wrap { grid-area: 1 / 3; justify-self: end; }
   .wc-spent { grid-area: 2 / 2; font-size: 11px; }
   .wc-controls:has(#effort-wrap[hidden]) .wc-sel:first-child { grid-column-end: -1; }
@@ -396,6 +433,8 @@ body { overflow: hidden; }
   .wc-sel select { font-size: 12px; height: 32px; width: 100%; max-width: 100%; }
   .wc-sel:has(#cap)::before { top: 8px; }
   .wc-composer { gap: 4px; padding: 10px 8px 8px; }
+  .wc-attached { max-height: 110px; } /* one row, and a piece of the next */
+  #attach-note { max-height: 84px; }
   .wc-label { font-size: 11px; margin-bottom: max(8px, env(safe-area-inset-bottom)); }
   .wc-empty-title { font-size: clamp(29px, 8cqw, 38px); }
   .wc-empty p { font-size: 13px; }

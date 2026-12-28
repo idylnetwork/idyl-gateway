@@ -23,6 +23,7 @@ import crypto from 'node:crypto';
 import { pqGet, pqRequest, readBody, pqFetch, BEFORE_WRITE_CODES } from '../pq-transport.js';
 import { CheckFailed, ProviderError } from '../errors.js';
 import { attestGpus } from '../nras.js';
+import { sightMessages } from '../sight.js';
 import { upstreamBody, readChatStream, httpError, unreachableError, reportResponse } from '../openai-stream.js';
 import { PROOF, TRANSPORT } from '../constants.js';
 import { speechAt } from '../speech.js';
@@ -134,14 +135,15 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
       return { machines: results };
     },
 
-    chat(handle, req, signal, { key, onResponse, cacheSalt }) {
+    chat(handle, req, signal, { key, route, onResponse, cacheSalt }) {
       return (async function* () {
         // Policy 2026-12-15 (11): Tinfoil is used for model question and answer only; a paid extra (web search,
         // documents, any non-function tool) is refused before any POST, so Tinfoil's export covers all it bills.
         if (paidExtra(req)) throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 }, 'paid_extra');
         const effort = req?.reasoning_effort;
         if (effort !== undefined && !EFFORTS.includes(effort)) throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 }, 'effort');
-        const body = Buffer.from(JSON.stringify(upstreamBody(req, handle.upstream, { ...(effort === undefined ? {} : { reasoning_effort: effort }), ...(cacheSalt ? { cache_salt: cacheSalt } : {}) })));
+        const messages = sightMessages(req, route); // pictures only on a route that sees; without any, the same list
+        const body = Buffer.from(JSON.stringify(upstreamBody({ ...req, messages }, handle.upstream, { ...(effort === undefined ? {} : { reasoning_effort: effort }), ...(cacheSalt ? { cache_salt: cacheSalt } : {}) })));
         let res;
         try {
           res = await request(`https://${handle.host}/v1/chat/completions`, {

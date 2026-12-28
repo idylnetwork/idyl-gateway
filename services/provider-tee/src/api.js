@@ -17,7 +17,7 @@
 //   rateLimited(route, account_id?) → whether new requests should take another route now (R-P7); no account: the open catalog
 //   countInput(route, request)    → integer upper bound (R-B1)
 //   countInputAtLeast(request, enough) → integer lower bound, counted up to `enough` (synchronous)
-//   countInputAbout(request)      → integer, about the tokens the input is, a little high, never above the upper bound (synchronous)
+//   countInputAbout(route, request) → integer, about the tokens the input is, a little high, never above the upper bound (synchronous)
 //   supportsTools(route)          → boolean: native tools (R-A4); toolsMode(route) → 'native'|'text'|'none'
 //   acceptedList()                → signed AcceptedList in force (served at /v1/accepted-list) | null
 //   acceptedListVersion(), tcbPolicyVersion()
@@ -49,6 +49,7 @@ import { countInputUpperBound, countInputAtLeast, countInputAbout } from './coun
 import { createKeyPool, keyIdOf } from './key-pool.js';
 import { createSlowRoutes, PROBE_SOURCE, SLOW_COOLDOWN_MS } from './slow-routes.js';
 import { createOwnFailures } from './own-failures.js';
+import { seesOk, sightMessages } from './sight.js';
 import { createKeyLimits } from './rate-limits.js';
 import { createCacheSalts } from './cache-salt.js';
 import { createBalances } from './balance.js';
@@ -100,6 +101,7 @@ export function loadRoutes(list) {
       (r.reasoning_efforts === undefined || (r.reasoning_effort === undefined && Array.isArray(r.reasoning_efforts) && r.reasoning_efforts.length > 0 && EFFORTS.filter((x) => r.reasoning_efforts.includes(x)).join() === r.reasoning_efforts.join())) &&
       (r.context_window === undefined || (Number.isSafeInteger(r.context_window) && r.context_window >= 1 && r.context_window <= 16_777_216)) &&
       kindOk(r) &&
+      seesOk(r) &&
       (!isOpenRoute(r) || r.project === undefined) &&
       // the provider goes on writing, and bills it, after its connection was closed: the gateway reads such an answer to its end
       (r.abort_bills_all === undefined || (r.abort_bills_all === true && isOpenRoute(r) && r.max_tps === undefined && r.abort_delay_ms === undefined)) &&
@@ -262,6 +264,13 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       alert('route_probe_ok', { route: id });
     },
   });
+  // R-V16: requests with pictures have a counter of their own, with the same numbers. It pauses pictures on the route, never text.
+  // Memory only: after a restart they are simply tried again.
+  const slowSight = createSlowRoutes({
+    now,
+    onDown: (id, { cooldown_ms, cause }) => alert('sight_paused', { route: id, cooldown_ms, cause }),
+    onClose: (id) => alert('sight_resumed', { route: id }),
+  });
   for (const [id, v] of Object.entries(persisted.slow)) slow.restore(id, v);
   if (Object.keys(persisted.slow).length > 0 && JSON.stringify(slow.exportTripped()) !== JSON.stringify(persisted.slow)) persistSlow(); // clamped ends written back
   function persistSlow() {
@@ -301,6 +310,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
 
   const keyLimits = createKeyLimits({ now, onAlert: alert }); // R-P7 per key (rate-limits.js)
   const own = createOwnFailures({ now });
+  const ownSight = createOwnFailures({ now }); // R-V16: with pictures
   const cacheSalt = createCacheSalts({ now });
   const keyPools = new Map();
   // The gateway's validateEnv names the NEAR pool after its secret (IDYL_PROVIDER_KEYS_NEARAI → 'nearai'); the route prefix is 'near'.
@@ -784,7 +794,9 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     return (async function* () {
       // I2: forwarded ⇒ G4 for the enclave key used, result age ≤ 1 h. Re-checked here, right before the one POST.
       const ownTry = opts.probe === true && opts.balance === true; // balance.js
-      const slowly = ownTry ? NO_COUNT : slow;
+      const sight = !textOnly(request);
+      const slowly = ownTry ? NO_COUNT : sight ? slowSight : slow;
+      const mine = sight ? ownSight : own;
       if (!route || statusOf(route.id, ownTry) !== 'up') throw new ProviderError('rejected', NOTHING_BILLED, 'route_down');
       const entries = validEntries(route);
       const entry = entries.find((e) => e.enclave_key === enclave?.enclave_key);
@@ -792,7 +804,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       // R-B1/I4: the input bound counts text only, so a non-text content part (image, audio, file) is refused before
       // any POST. R-A4: tools are forwarded only on a route measured to pass them.
       if (route.kind !== (request?.kind ?? undefined)) throw new ProviderError('rejected', NOTHING_BILLED, 'field');
-      if (!textOnly(request)) throw new ProviderError('rejected', NOTHING_BILLED, 'not_text');
+      if (sight) sightMessages(request, route); // R-V1: pictures only on a route that sees; what is neither text nor a picture on none
+      if (sight && slow.mode(route.id)) throw new ProviderError('rejected', NOTHING_BILLED, 'probe_slot'); // R-V16: a route that was down is tried out with text
       // On a 'text' or 'none' route every native tool field is refused (the app carries tool calls in the message text there).
       if (route.tools !== 'native' && usesNativeTools(request)) throw new ProviderError('rejected', NOTHING_BILLED, 'tools_mode');
       if (request?.tools !== undefined && !Array.isArray(request.tools)) throw new ProviderError('rejected', NOTHING_BILLED, 'tools'); // R-B1 counts arrays
@@ -836,7 +849,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         slowly.release(claim, { forwarded: false });
         throw Object.assign(new ProviderError('unavailable', NOTHING_BILLED), { key_id: key.id });
       }
-      const rec = { claim, settled: false }; // the gateway reports a first-token timeout by this request's signal
+      const rec = { claim, slowly, own: mine, settled: false }; // the gateway reports a first-token timeout by this request's signal
       const verdict = () => {
         if (rec.settled) return;
         rec.settled = rec.answered = true;
@@ -926,7 +939,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
             rec.settled = true;
             slowly.failed(claim);
           }
-          if (payer !== undefined && (failing || (e?.unreachable === true && !signal?.aborted))) own.failed(route.id, claim.source);
+          if (payer !== undefined && (failing || (e?.unreachable === true && !signal?.aborted))) mine.failed(route.id, claim.source);
           // E5: no verdict. Refused before any write (unreachable, a local refusal) → the probe slot is freed with no bar. First, so
           // nothing below can leave the slot held.
           if (!rec.settled) {
@@ -939,7 +952,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           if (e?.binding === true) dropRoute(route.id, 'binding_failed_at_request');
           // Provider down (section 7): see routeFailed. One request, one route: never retried here (section 5.4); the
           // gateway's next route choice skips a route the fresh check marks down (G3, R-C2).
-          if (opts.probe !== true && (e?.unreachable === true || (Number.isInteger(e?.http) && e.http >= 500))) routeFailed(route.id, e, opts.account_id);
+          if (opts.probe !== true && (e?.unreachable === true || (Number.isInteger(e?.http) && e.http >= 500))) routeFailed(route.id, e, opts.account_id, sight);
           // A key the provider no longer accepts (R-P4): see keyAuthFailed.
           if (e?.http === 401 && opts.probe !== true) keyAuthFailed(route.provider, key.id, opts.account_id);
           // R-P7: a 429 from a module that did not hand over its headers still starts the key's back-off
@@ -953,7 +966,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           if (signal?.aborted) slowly.release(claim, { forwarded: true });
           else {
             slowly.failed(claim); // the stream ended with no final event: a cut answer
-            if (payer !== undefined) own.failed(route.id, claim.source);
+            if (payer !== undefined) mine.failed(route.id, claim.source);
           }
           throw Object.assign(new ProviderError('error'), { key_id: key.id });
         }
@@ -963,11 +976,11 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         }
         if (!signal?.aborted) {
           slowly.answered(route.id);
-          if (payer !== undefined) own.answered(route.id, claim.source);
+          if (payer !== undefined) mine.answered(route.id, claim.source);
         }
         if (opts.probe !== true) {
           keyAnswered(route.provider, key.id, sent);
-          fails5xx.delete(route.id);
+          if (!sight) fails5xx.delete(route.id);
         }
         let proof = isOpenRoute(route) ? PROOF.NONE : PROOFS.has(final.proof) && final.proof !== PROOF.NONE ? final.proof : PROOF.MISSING; // R-O7
         if (signal?.aborted) proof = PROOF.NONE_PARTIAL;
@@ -1047,7 +1060,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
   const fails5xx = new Map(); // route id → { n, accounts: Set }
   const lastForced = new Map(); // route id → time
   const recheckDue = new Set(); // route ids
-  function routeFailed(routeId, e, accountId) {
+  function routeFailed(routeId, e, accountId, sight = false) {
+    if (sight && e.unreachable !== true) return; // R-V16: an error with pictures says nothing about the route's text
     let force = false;
     if (e.unreachable === true) force = true;
     else {
@@ -1177,6 +1191,9 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         reasoning_efforts: r.reasoning_efforts, // the levels it takes; [] when none
         ...(REFUSED_PARAMS[r.provider] ? { refused_params: REFUSED_PARAMS[r.provider] } : {}), // request fields it refuses
         ...(r.abort_bills_all ? { abort_bills_all: true } : {}),
+        ...(r.sees ? { sees: r.sees } : {}), // takes pictures: the bound of one (sight.js)
+        ...(r.sees_max_side ? { sees_max_side: r.sees_max_side } : {}), // and only up to this side
+        ...(r.sees && slowSight.status(r.id) === 'down' ? { sight_paused: true } : {}), // R-V16: not now, or its one try is running
         ...(r.context_window !== undefined ? { context_window: r.context_window } : {}), // tokens, from the route config (provider's figure)
         ...(r.availability !== undefined ? { availability: r.availability } : {}),
         ...(r.cost !== undefined ? { cost: r.cost } : {}),
@@ -1194,10 +1211,10 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       return ids.length > 0 && ids.every((id) => id && balances.keyState(r.provider, id));
     },
     async countInput(routeArg, request) {
-      return countInputUpperBound(request);
+      return countInputUpperBound(request, routes.get(routeArg?.id)?.sees);
     },
     countInputAtLeast,
-    countInputAbout,
+    countInputAbout: (routeArg, request) => countInputAbout(request, routes.get(routeArg?.id)?.sees),
     /**
      * R-P7: whether new requests of this account should take another route now, because its key for this one backs off
      * after a 429, or it waits there for its own ones (rate-limits.js; nobody else is moved). No account (the open catalog): whether any key in use does, so nobody pays more than it shows.
@@ -1211,7 +1228,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       return ids.some((id) => id && (keyLimits.blockedUntil(r.provider, id, r.id) > 0 || (typeof accountId === 'string' && keyLimits.ownWaitUntil(r.provider, id, r.id, accountId) > 0)));
     },
     /** Whether this account's own requests keep failing on this route (own-failures.js): it takes another one, if one passes. */
-    ownFailures: (routeArg, accountId) => typeof accountId === 'string' && routes.has(routeArg?.id) && own.away(routeArg.id, sourceOf(accountId)),
+    ownFailures: (routeArg, accountId, { sight = false } = {}) => typeof accountId === 'string' && routes.has(routeArg?.id) && (sight ? ownSight : own).away(routeArg.id, sourceOf(accountId)),
     supportsTools(routeArg) {
       return routes.get(routeArg?.id)?.tools === 'native';
     },
@@ -1303,8 +1320,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         if (rec.reported || rec.answered) return { counted: false, down: false }; // once per request; a first token came
         rec.reported = true;
         rec.settled = true; // a first token after this is too late to be a verdict
-        if (rec.claim.source !== PROBE_SOURCE) own.failed(id, rec.claim.source);
-        return slow.firstTokenTimeout(rec.claim);
+        if (rec.claim.source !== PROBE_SOURCE) rec.own.failed(id, rec.claim.source);
+        return (rec.slowly === slowSight ? slowSight : slow).firstTokenTimeout(rec.claim);
       }
       if (rec || typeof source !== 'string' || source.length === 0 || source.length > 256 || source === PROBE_SOURCE) return { counted: false, down: false };
       return slow.firstTokenTimeout({ id, probe: 0, gen: 0, source: 'b:' + source });
@@ -1334,6 +1351,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         quarantined_machines: quarantine.size,
         admitted_by_rule: [...ruleAdmitted.values()].map((x) => ({ ...x })), // R-P3: accepted by a release rule, not listed
         slow_routes: slow.describe(),
+        ...(slowSight.describe().length > 0 ? { sight_paused: slowSight.describe() } : {}),
         no_balance: balances.describe(),
         // R-P7: what each provider last said about each key (B sets its per-account limits below these), and back-offs
         key_pools: PROVIDERS.map((p) => {

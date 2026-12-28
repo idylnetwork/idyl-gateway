@@ -38,6 +38,7 @@ import { attestGpus, fetchJwks } from '../nras.js';
 import { readChatStream, httpError, unreachableError, reportResponse } from '../openai-stream.js';
 import { createRecordGate, drainAfterDone, splitAtDone } from '../sse.js';
 import { PROOF, PROOF_FETCH, TRANSPORT } from '../constants.js';
+import { isShown, sightMessages } from '../sight.js';
 import { fetchCollateral } from './phala-collateral.js';
 import { createOsImageVerifier, OsImageError } from './dstack-os.js';
 import { loadQvl } from '../../../../packages/idyl-provider-verify/src/dcap-qvl.js';
@@ -76,8 +77,9 @@ export const normalizeRequest = (req, upstream, sessionId) => clearRequest(req, 
  * the request history and in the answer); tool definitions, tool names and tool_choice stay readable inside the
  * hybrid TLS channel pinned to the attested gateway enclave (§10.8: covered by the body digest), the same enclave the
  * E2EE layer ends in. Other readable fields (stop, response_format, names...) are refused.
+ * A message with pictures keeps its list of parts, in order, on a `route` that sees: the list is encrypted as one value (§10.5).
  */
-export function clearRequest(req, upstream, sessionId) {
+export function clearRequest(req, upstream, sessionId, route = null) {
   const no = (why) => ({ why });
   if (!req || typeof req !== 'object') return no('messages');
   for (const [k, v] of Object.entries(req)) {
@@ -111,14 +113,20 @@ export function clearRequest(req, upstream, sessionId) {
   const messages = [];
   const open = new Set(); // calls of the last assistant message not yet answered: each answered once, right after it
   const ID = /^[A-Za-z0-9_.:-]{1,64}$/; // call ids travel readable (E2EE v2.1 seals arguments, not ids): bounded
-  for (const [i, m] of req.messages.entries()) {
+  let given;
+  try {
+    given = sightMessages(req, route); // the same list when there are no pictures
+  } catch {
+    return no('content');
+  }
+  for (const [i, m] of given.entries()) {
     if (!isObj(m)) return no('messages');
     if (m.function_call !== undefined) return no('message_field');
     if (Object.keys(m).some((k) => !['role', 'content', 'reasoning', 'reasoning_content', 'tool_calls', 'tool_call_id'].includes(k))) return no('message_field');
     const role = m.role === 'developer' ? 'system' : m.role;
     if (!['system', 'user', 'assistant', 'tool'].includes(role) || (role === 'system' && i !== 0)) return no('role');
     if (role !== 'tool' && open.size > 0) return no('call_unanswered'); // a call left unanswered
-    const content = textOf(m.content ?? '');
+    const content = isShown(m.content) ? m.content : textOf(m.content ?? '');
     if (content === null) return no('content');
     const out = { role, content };
     for (const k of ['reasoning_content', 'reasoning']) {
@@ -147,7 +155,7 @@ export function clearRequest(req, upstream, sessionId) {
       open.delete(m.tool_call_id);
       out.tool_call_id = m.tool_call_id;
     } else if (m.tool_call_id !== undefined) return no('message_field');
-    if (!content.trim() && (role === 'user' || role === 'system')) return no('empty_message');
+    if (typeof content === 'string' && !content.trim() && (role === 'user' || role === 'system')) return no('empty_message');
     messages.push(out);
   }
   if (open.size > 0) return no('call_unanswered');
@@ -289,9 +297,9 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
       }
     },
 
-    chat(handle, req, signal, { key, now = Date.now, onResponse, onSend, cacheSalt } = {}) {
+    chat(handle, req, signal, { key, route, now = Date.now, onResponse, onSend, cacheSalt } = {}) {
       return (async function* () {
-        const { body: clear, why } = clearRequest(req, handle.upstream, handle.session_id);
+        const { body: clear, why } = clearRequest(req, handle.upstream, handle.session_id, route);
         if (!clear) throw new ProviderError('rejected', NOTHING_BILLED, why); // refused before any network or key use
         if (cacheSalt) clear.cache_salt = cacheSalt; // cache-salt.js: covered by the receipt's request digest like the rest
         const clearText = JSON.stringify(clear);

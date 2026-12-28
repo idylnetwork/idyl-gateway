@@ -3,7 +3,7 @@
 //        report_data v2 (a handler without a code hash, i.e. a test gateway whose compose names no code, ignores code=1)
 //   GET  /v1/release-list, /v1/accepted-list → the signed documents ({ body, sigs }) as published
 //   POST /v1/sealed (application/vnd.idyl.sealed) → 200 application/vnd.idyl.frames, or a plain JSON { code } only
-//        for reverify (421), bad_envelope (400), draining (503)
+//        for reverify (421), bad_envelope (400), draining (503), busy (503: no room for a body over 1 MiB, body-budget.js)
 //   POST /v1/admin → operator actions on the ledger (admin.js), bearer token from a CVM secret; 404 when none is set
 //   GET /v1/acme-account → { account_url, directory }: the in-enclave ACME account (for a CAA accounturi record), once known
 //   GET|HEAD /, /apps/web-chat/…, /packages/…, /v1/web-manifest → the web chat's files from the image (web.js), when on
@@ -28,6 +28,7 @@ import { keyExchangeOf } from './key-exchange.js';
 import { ADMIN_PATH } from './admin.js';
 import { GOOGLE_RETURN_PATH, googleReturn } from './google-return.js';
 import { versionParam } from './accepted-archive.js';
+import { createBodyBudget } from './body-budget.js';
 
 const NONCE_RE = /^[0-9a-f]{64}$/; // hex32 (idyl-protocol: AttestationResponse.nonce)
 
@@ -120,11 +121,12 @@ export const STATUS_PATH = '/v1/status';
  *   (public values: what a CAA `accounturi` names, RFC 8657); null until known → 404
  * @param {{ name, hybridOnly, handle }} [o.plainApi] the OpenAI-compatible API (plain-api.js), answered only on connections
  *   to its name; a name that accepts more than hybrid TLS serves nothing else but the public GET documents
+ * @param {object} [o.bodies]  the budget of all large request bodies (body-budget.js), one for sealed and plain requests
  * @param {string} [o.codeSha256]  the running code's hash (code-hash.js, main.js at boot; always set there): GET
  *   /v1/attestation?code=1. Without it code=1 is ignored and the answer is v1, which is what G0 expects from a compose
  *   without a code label; a labelled compose then fails G0 (g0_code) and the release check (code_sha256 missing).
  */
-export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acceptedList, acceptedVersion = () => null, admin = null, codeSha256: given = null, web = null, acmeAccount = () => null, plainApi = null }) {
+export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acceptedList, acceptedVersion = () => null, admin = null, codeSha256: given = null, web = null, acmeAccount = () => null, plainApi = null, bodies = createBodyBudget({ refused: (why) => gateway.bodyRefused(why) }) }) {
   // A simulated quoter (tests, dev) without a given hash: the code hash its compose names. Never for a real quoter:
   // production (main.js) always passes the hash of its own /app.
   const codeSha256 = given ?? (quoter?.simulated === true ? quoter.simulatedCodeSha256 ?? null : null);
@@ -153,7 +155,7 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
         const kx = (req.socket.idylKeyExchange ??= keyExchangeOf(req.socket));
         if (kx) res.setHeader('x-idyl-key-exchange', kx);
       }
-      if (onPlain && (await plainApi.handle(req, res, url))) return;
+      if (onPlain && (await plainApi.handle(req, res, url, { enter: (limit) => bodies.enter(req, peerOf(req.socket), limit), lastWord: bodies.lastWord }))) return;
       const publicOnly = onPlain && !plainApi.hybridOnly;
       if (publicOnly && req.method !== 'GET') return json(res, 404, { code: 'not_found' });
       if (req.method === 'GET' && url.pathname === P.HTTP.ATTESTATION) {
@@ -180,14 +182,19 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
       }
       if (publicOnly) return json(res, 404, { code: 'not_found' });
       if (req.method === 'POST' && url.pathname === P.HTTP.SEALED) {
-        const body = await readBody(req, MAX_ENVELOPE_BYTES);
-        if (!body) {
-          const e = plainError(ERR.BAD_ENVELOPE);
-          return json(res, e.status, e.body);
+        const place = bodies.enter(req, peerOf(req.socket), MAX_ENVELOPE_BYTES);
+        try {
+          const body = place.refuse ?? (await place.read());
+          if (typeof body === 'string') {
+            const e = plainError(body === 'busy' || body === 'late' ? ERR.BUSY : ERR.BAD_ENVELOPE); // late: it may well arrive the next time
+            return bodies.lastWord(req, res, e.status, e.body);
+          }
+          const sink = responseSink(res);
+          sink.peer = peerOf(req.socket); // login.* rate limits only (login.js); never logged or stored
+          return await gateway.handleSealed(body, sink);
+        } finally {
+          place.leave();
         }
-        const sink = responseSink(res);
-        sink.peer = peerOf(req.socket); // login.* rate limits only (login.js); never logged or stored
-        return await gateway.handleSealed(body, sink);
       }
       if (req.method === 'POST' && url.pathname === ADMIN_PATH && admin) {
         const body = admin.mayReadBody?.(req) === false ? null : await readBody(req, admin.maxBody);

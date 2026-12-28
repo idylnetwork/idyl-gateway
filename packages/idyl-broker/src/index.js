@@ -9,6 +9,7 @@
 import http from 'node:http';
 import { createClient, fileStore, memoryStore, KEYS, isActivityKey } from '../../idyl-verify/src/index.js';
 import { ProtocolError, ERROR_CODES } from '../../idyl-verify/src/protocol.js';
+import { checkSight } from '../../idyl-protocol/src/sight.js';
 import { createApi, sendJson, modelNotFound, errorOf, ApiError, ROUTE_NAMES, VERIFIED, refusedByModel } from '../../idyl-openai/src/index.js';
 
 const LASTING = new Set([KEYS.HIGHEST_LIST_VERSION, KEYS.HIGHEST_ACCEPTED_VERSION]);
@@ -73,14 +74,15 @@ export function createBroker({ gatewayUrl, releaseKeys, threshold = 1, minListVe
   const api = createApi({
     models,
     authorize: async () => {}, // the gateway checks the key, inside the sealed request
-    async chat({ key, payload, stream, res, responder, idempotencyKey, toolsFromHistory }) {
+    async chat({ key, payload, stream, res, responder, idempotencyKey, toolsFromHistory, picture, placeOf }) {
       if (idempotencyKey !== null) throw new ApiError(400, 'unsupported_parameter', 'Idempotency-Key works in the direct API only.', { param: 'Idempotency-Key', retry: false });
+      try { checkSight(payload.messages); } catch (e) { throw errorOf('picture_refused', { param: placeOf(e.param), why: e.why }); } // the gateway's sealed refusal does not say why
       if (!known.ids.has(payload.offering) && Date.now() - known.at > CATALOG_MS / 60) await models(null);
       if (!known.ids.has(payload.offering)) throw modelNotFound();
       // what a model supports changes with its routes: an old list neither refuses these fields nor lets them be dropped
       const { tools, reasoning_effort } = payload.params ?? {};
-      if ((tools || reasoning_effort !== undefined) && Date.now() - known.at >= catalogMs) await models(null);
-      refusedByModel(known.ids.get(payload.offering), payload, { toolsFromHistory });
+      if ((tools || reasoning_effort !== undefined || picture) && Date.now() - known.at >= catalogMs) await models(null);
+      refusedByModel(known.ids.get(payload.offering), payload, { toolsFromHistory, picture });
       const stop = new AbortController();
       res.on('close', () => { if (!res.writableFinished) stop.abort(); });
       const frames = client.call('chat', payload, { credential: credential(key), signal: stop.signal });
@@ -92,7 +94,7 @@ export function createBroker({ gatewayUrl, releaseKeys, threshold = 1, minListVe
       let out = null;
       const answer = () => (out ??= responder({
         requestId: () => frames.requestId,
-        info: () => ({ ...(refused === 'bad_request' && asked ? { param: asked } : {}), evidence: !record ? 'none' : VERIFIED.has(proof) ? 'verified' : 'unverified', ...(ROUTE_NAMES[grade] ? { route: ROUTE_NAMES[grade] } : {}) }),
+        info: () => ({ ...(refused === 'bad_request' && asked ? { param: asked } : ['no_sight', 'picture_refused'].includes(refused) ? { param: picture } : {}), evidence: !record ? 'none' : VERIFIED.has(proof) ? 'verified' : 'unverified', ...(ROUTE_NAMES[grade] ? { route: ROUTE_NAMES[grade] } : {}) }),
       }));
       let late = false;
       const timer = stream ? null : setTimeout(() => { late = true; stop.abort(); answer().fail('total_timeout'); }, totalMs);

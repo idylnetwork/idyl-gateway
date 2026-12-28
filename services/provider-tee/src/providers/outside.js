@@ -81,6 +81,8 @@ function bodyOf(req, upstream) {
     const thought = m.reasoning_content ?? m.reasoning;
     const calls = m.tool_calls ?? undefined;
     if (calls !== undefined && !Array.isArray(calls)) throw no('tool_call');
+    const texts = Array.isArray(m.content) && m.content.every((p) => p?.type === 'text' && typeof p.text === 'string');
+    if (m.content != null && typeof m.content !== 'string' && !texts) throw no('not_text'); // R-V1: never a picture to a provider that reads it
     return {
       role: m.role,
       content: Array.isArray(m.content) ? m.content.map((p) => ({ type: 'text', text: p.text })) : m.content,

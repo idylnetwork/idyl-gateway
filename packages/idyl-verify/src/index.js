@@ -10,9 +10,9 @@
 //   for await (const f of frames) { /* f.t: 'data' | 'error' | 'settlement' | 'evidence' | 'result' (frames.js) */ }
 //   Every frame is yielded as protocol v0 defines it; gateway error frames are yielded, not thrown; the evidence
 //   frame is yielded only after its bundle verified (I17). Client-side failures throw ProtocolError with a code of
-//   @idyl/protocol errors.js: g0_* (nothing was sent), 'reverify' (the one re-verify retry failed), 'draining',
-//   'bad_envelope', 'cut' (mark the answer cut), 'bad_frame', 'bad_evidence' (mark it unverified), and the
-//   client-side 'g0_store' (not a protocol code): the store cannot be trusted (corrupt highest list version, lock
+//   @idyl/protocol errors.js: g0_* (`sent`: false = nothing of this request was sent, true = it may have been
+//   carried out), 'reverify' (the one re-verify retry failed), 'draining', 'busy' (no room
+//   for a large request now: free, try again), 'bad_envelope', 'cut' (mark the answer cut), 'bad_frame', 'bad_evidence' (mark it unverified), and the client-side 'g0_store' (not a protocol code): the store cannot be trusted (corrupt highest list version, lock
 //   busy); fails closed with nothing sent. A corrupt verified-gateway record is just re-verified.
 //   store: memoryStore() or fileStore(dir), or any { get, set, transaction, raiseTo } (store.js).
 //   client.result(requestId, { credential }) re-fetches a recorded outcome; client.recheckEvidence(entry, { credential, signal, fetch = true })

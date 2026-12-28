@@ -22,6 +22,7 @@ import { NO_CHARGES, addTotals, chargedOf, countCharge, heldOf, proveTotals, rec
 import { canonicalWithParts, changedAccounts, sealNote } from './snapshots.js';
 import { LedgerError, SimulatedCrash } from './errors.js';
 import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, plausibleUsage, isCount, isAmount, inputBound, answerLength } from './money.js';
+import { isSightCount, setSightIn, sightAsAllIn, sightCharge, sightOffIn, switchOffAfterLoss } from './sight.js';
 import * as B from './bonus.js';
 import * as C from './constants.js';
 import * as A from './accounts.js';
@@ -113,13 +114,13 @@ export function emptyState() {
     reservations: {}, // request_id → Reservation (state 'held' only; ended ones become records)
     records: {}, // request_id → RequestRecord
     tasks: {}, // task_id → AgentTask
-    payment_events: {}, // event_id → { account_id, amount, applied_at, before_final?: true, asked_back?: { at, by }, taken_back?: [{ amount, at, by }] }   (R-B8); beside it topups_paused_at?: ms, topups_clock_doubt?: true, topup_token?: { mint, program, decimals, logo, state, … } (setTopupToken), pictures?: { on, … } (setPictures); own_token?: true, and `bonus:<event_id>` beside it with bonus: { bps, promo_bps, promo_paid }
+    payment_events: {}, // event_id → { account_id, amount, applied_at, before_final?: true, asked_back?: { at, by }, taken_back?: [{ amount, at, by }] }   (R-B8); beside it topups_paused_at?: ms, topups_clock_doubt?: true, topup_token?: { mint, program, decimals, logo, state, … } (setTopupToken), pictures?: { on, … } (setPictures), sight?: { routes, accounts } (sight.js: pictures as input that are switched off); own_token?: true, and `bonus:<event_id>` beside it with bonus: { bps, promo_bps, promo_paid }
     recoveries: {}, // request_id → pending R-B4 (b) recovery
     margins: {}, // offering_id → input margin permille, raised after a loss (I4)
     tail_factors: {}, // route_id → R-B4 (c) tail factor permille, raised by R-B6
     refusals: {}, // request_id → refused-at-reserve record (R-B7), kept for the replay window only
     usage_totals: { n: 0, done: true, accounts: Object.create(null) }, // totals of the charged requests (usage-totals.js)
-    losses: [], // { request_id, offering_id, amount, out_of_range?, amount_exact? (decimal string), at }   (I4)
+    losses: [], // { request_id, offering_id, amount, out_of_range?, amount_exact? (decimal string), at }   (I4); of a request with pictures also { sight: true, route_id, account_id, seen? }
   };
 }
 
@@ -502,10 +503,11 @@ export class Ledger {
   /** R-B6 over the anchored records of the state plus the archive, [from, to), one per request_id. */
   async reconcile({ from, to, bills } = {}) {
     const live = Object.values(this.committed.records); // taken before the archive is read: a record moved meanwhile is in both
-    if (!this.archive || !Number.isFinite(from) || !Number.isFinite(to) || from >= to) return reconcileRecords(live, bills, { from, to });
+    const { losses } = this.committed;
+    if (!this.archive || !Number.isFinite(from) || !Number.isFinite(to) || from >= to) return reconcileRecords(live, bills, { from, to, losses });
     const seen = new Set(live.map((r) => r.request_id));
     const old = (await this.archive.between(from, to)).filter((r) => !seen.has(r.request_id));
-    return reconcileRecords([...live, ...old], bills, { from, to });
+    return reconcileRecords([...live, ...old], bills, { from, to, losses });
   }
 
   /** I6: a serving ledger still holds the epoch, also with no traffic; lost → fenced. Unreachable → R-G3.5. */
@@ -835,12 +837,14 @@ export class Ledger {
     return { status: 'in_progress' };
   }
 
-  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null, fit = null } = {}) {
+  /** `sight`: the request has pictures as input (R-V6): one yes, and nothing about them. `fit`: the answer may be shorter where the money ends (R-B3). */
+  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null, sight = false, fit = null } = {}) {
     if (typeof request_id !== 'string' || !REQUEST_ID.test(request_id)) throw new LedgerError('bad_request', 'request_id');
     id32(account_id, 'account_id');
     if (api_key_id !== null) id32(api_key_id, 'api_key_id');
     if (task_id !== null) id32(task_id, 'task_id');
     safeKey(offering_id, 'offering_id');
+    if (typeof sight !== 'boolean') throw new LedgerError('bad_request', 'sight');
     const known = this.#known(request_id, account_id); // R-G8: known id → in progress or the recorded outcome, nothing reserved
     if (known?.status === 'conflict') throw new LedgerError('request_id_conflict'); // never a second reservation (I14)
     if (known) return known;
@@ -928,6 +932,7 @@ export class Ledger {
         ...cachedPriceField(prices),
         margin_permille: margin,
         ...(Object.hasOwn(PIECES, offering.kind ?? '') ? { [PIECES[offering.kind]]: 1 } : {}), // one picture or recording: 1M output units at price_out; all of it or nothing is charged
+        ...(sight ? { sight: true } : {}),
         started_at: this.now(),
         state: 'held',
       };
@@ -984,9 +989,15 @@ export class Ledger {
    * I4: record a loss and raise the offering's margin so that the input part alone would have covered it
    * (the margin multiplies only input, R-B1): + ceil(loss / price_in / input_tokens), in permille. Capped.
    */
-  #recordLoss(s, { request_id, offering_id, loss, loss_exact = null, margin_permille, price_in, input_tokens }) {
+  #recordLoss(s, { request_id, offering_id, loss, loss_exact = null, margin_permille, price_in, input_tokens, sight = false, route_id, account_id }) {
     // loss_exact (decimal string): the loss left the safe range; `amount` is then a lower bound, flagged
-    s.losses.push({ request_id, offering_id, amount: loss, ...(loss_exact !== null ? { out_of_range: true, amount_exact: loss_exact } : {}), at: this.now() });
+    const beyond = loss_exact !== null ? { out_of_range: true, amount_exact: loss_exact } : {};
+    s.losses.push({ request_id, offering_id, amount: loss, ...beyond, ...(sight ? { sight: true, route_id, account_id } : {}), at: this.now() });
+    if (sight) { // R-V6: the margin is for text and stays; R-V6a: losses switch pictures off
+      this.#emit({ type: 'sight_loss', offering_id, route_id, amount: loss, ...beyond });
+      for (const off of switchOffAfterLoss(s, { route_id, account_id }, this.now())) this.#emit({ type: 'sight_off', ...off });
+      return;
+    }
     const o = this.catalog.offering(offering_id);
     const cur = Math.max(o ? this.#marginOf(s, o) : 0, margin_permille ?? C.INPUT_MARGIN_PERMILLE);
     let want = C.MAX_INPUT_MARGIN_PERMILLE + 1; // no input or free input, or out of range: a margin cannot cover it → cap + alert
@@ -1050,6 +1061,7 @@ export class Ledger {
 
   /** Pick the usage to charge by R-B2 and the charge by R-B0/I4. Returns { usage, usage_source, charge, loss }. */
   #chargeFor(res, usage, estimate, journalOut = 0) {
+    if (res.sight && isSightCount(usage)) return { ...sightCharge(res, res, usage), usage_source: 'provider' };
     let used = null;
     let usage_source;
     if (usage != null && !plausibleUsage(usage, { max_tokens: res.max_tokens, input_tokens: res.input_tokens, margin_permille: res.margin_permille ?? C.INPUT_MARGIN_PERMILLE })) {
@@ -1094,7 +1106,7 @@ export class Ledger {
         task.spent += c.charge;
       }
       keyCharge(apiKeyOf(s, res.account_id, res.api_key_id), c.charge, this.now());
-      if (c.loss > 0) this.#recordLoss(s, { request_id, offering_id: res.offering_id, loss: c.loss, loss_exact: c.loss_exact, margin_permille: res.margin_permille, price_in: res.price_in, input_tokens: res.input_tokens });
+      if (c.loss > 0) this.#recordLoss(s, { request_id, offering_id: res.offering_id, loss: c.loss, loss_exact: c.loss_exact, margin_permille: res.margin_permille, price_in: res.price_in, input_tokens: res.input_tokens, sight: res.sight, route_id: j?.route_id ?? null, account_id: res.account_id });
       const prid = provider_request_id ?? j?.provider_request_id ?? null;
       const rec = {
         request_id,
@@ -1121,6 +1133,7 @@ export class Ledger {
         outcome,
         reason,
         proof: PROOFS.has(proof) ? proof : outcome === 'settled' ? 'none_partial' : null,
+        ...(res.sight ? { sight: true } : {}),
       };
       if (task) rec.task_after = taskSnapshot(task);
       delete s.reservations[request_id];
@@ -1383,6 +1396,7 @@ export class Ledger {
         provider_request_id: j?.provider_request_id ?? f?.provider_request_id ?? null,
         input_tokens: res.input_tokens,
         max_tokens: res.max_tokens,
+        ...(res.sight ? { sight: true } : {}),
         out_tokens: j?.out_tokens ?? 0,
         vm_lived: j ? this.vmBootId !== null && j.boot_id === this.vmBootId : !!restoreCtx, // unknown VM boot id → (d)
         forwarded_at: j?.forwarded_at ?? f?.at ?? null,
@@ -1440,6 +1454,7 @@ export class Ledger {
           reason: null,
           proof: info.forwarded ? 'none_partial' : null,
           refund_rule: 'd',
+          ...(res.sight ? { sight: true } : {}),
         };
         if (info.estimate === 'restored_unknown') rec.forward_unknown = true; // Policy (14): may be on any route
         delete s.reservations[res.request_id];
@@ -1448,7 +1463,7 @@ export class Ledger {
         const rule = info.rule;
         if (rule.rule === 'pending') {
           rec.refund_rule = 'pending';
-          s.recoveries[res.request_id] = { price_in: res.price_in, price_out: res.price_out, ...cachedPriceField(res), margin_permille: res.margin_permille, route_id: info.route_id, provider: info.provider, provider_key_id: info.provider_key_id, forwarded_at: info.forwarded_at, provider_request_id: info.provider_request_id, input_tokens: info.input_tokens, max_tokens: info.max_tokens, out_tokens: info.out_tokens, vm_lived: info.vm_lived, deadline: info.deadline, ...(info.restored ? { estimate: info.estimate, offering_id: info.offering_id, started_at: info.started_at, restored: info.restored } : {}) };
+          s.recoveries[res.request_id] = { price_in: res.price_in, price_out: res.price_out, ...cachedPriceField(res), margin_permille: res.margin_permille, route_id: info.route_id, provider: info.provider, provider_key_id: info.provider_key_id, forwarded_at: info.forwarded_at, provider_request_id: info.provider_request_id, input_tokens: info.input_tokens, max_tokens: info.max_tokens, out_tokens: info.out_tokens, vm_lived: info.vm_lived, deadline: info.deadline, ...(info.sight ? { sight: true } : {}), ...(info.restored ? { estimate: info.estimate, offering_id: info.offering_id, started_at: info.started_at, restored: info.restored } : {}) };
         } else this.#applyRefund(s, rec, rule);
         this.#count(s, rec, 0); // a pending one in full, as the balance lost it
         if (task) rec.task_after = taskSnapshot(task);
@@ -1466,6 +1481,7 @@ export class Ledger {
     let implausible = false;
     if (info.record && typeof info.record === 'object') {
       const u = info.record;
+      if (info.sight && isSightCount(u)) return { rule: 'b', source: 'provider_record', ...sightCharge(prices, info, u) }; // R-V6
       const bounds = { max_tokens: info.max_tokens, input_tokens: info.input_tokens, margin_permille: prices.margin_permille ?? C.INPUT_MARGIN_PERMILLE };
       if (plausibleUsage(u, bounds)) {
         const p = providerCost(prices, u);
@@ -1502,6 +1518,7 @@ export class Ledger {
     const full = rec.amount;
     if (rule.rule === 'd' && rule.charge >= full) return;
     const charge = Math.min(rule.charge, full);
+    if (rec.sight && rule.loss > 0) this.#recordLoss(s, { request_id: rec.request_id, offering_id: rec.offering_id, loss: rule.loss, loss_exact: rule.loss_exact, sight: true, route_id: rec.route_id, account_id: rec.account_id });
     if (rule.source === 'provider_record' && rule.charge > full) this.#recordLoss(s, { request_id: rec.request_id, offering_id: rec.offering_id, loss: rule.charge - full, loss_exact: rule.exact ? (BigInt(rule.exact) - BigInt(full)).toString() : null, margin_permille: rule.margin_permille, price_in: rule.price_in, input_tokens: rule.input_tokens });
     const refund = full - charge;
     const acct = s.accounts[rec.account_id];
@@ -1886,6 +1903,37 @@ export class Ledger {
     const { seq } = this.#mutate((s) => { s.pictures = structuredClone(setting); });
     await this.#anchored(seq);
     return this.pictures();
+  }
+
+  /**
+   * R-V6a, R-V15: null while this account (none: everybody) may send pictures on this route, else { at, why } (why: 'closed', never
+   * opened; 'operator'; 'losses'). Read from both views: a loss or an `off` counts at once, an `on` only when it is anchored.
+   */
+  sightOff({ route_id, account_id = null } = {}) {
+    return structuredClone(sightOffIn(this.working, { route_id, account_id }) ?? sightOffIn(this.committed, { route_id, account_id }));
+  }
+  /** The switch as it stands: { routes, accounts } (sight.js). */
+  sight() {
+    return structuredClone(this.committed.sight ?? { routes: {}, accounts: {} });
+  }
+  /** How many requests with pictures are not settled: held, or waiting for what the provider says of them after a restart. */
+  sightUnsettled() {
+    const open = (s) => [...Object.values(s.reservations ?? {}), ...Object.values(s.recoveries ?? {})].filter((r) => r?.sight === true).length;
+    return Math.max(open(this.working), open(this.committed));
+  }
+  /**
+   * { on, route_id?, account_id?, routes? } or { as_all: true, account_id }: this account as everybody again (sight.js setSightIn, sightAsAllIn).
+   * `routes`: every route that sees now, needed for `on` without a route.
+   */
+  async setSight({ route_id = null, account_id = null, on, as_all, routes = [] } = {}) {
+    if (as_all === undefined ? typeof on !== 'boolean' : as_all !== true || on !== undefined || route_id !== null || account_id === null) throw new LedgerError('bad_request', 'sight');
+    if (!Array.isArray(routes) || (on && route_id === null && routes.length === 0)) throw new LedgerError('bad_request', 'sight');
+    for (const id of [...routes, ...(route_id === null ? [] : [route_id])]) if (safeKey(id, 'route_id') === '*') throw new LedgerError('bad_request', 'route_id');
+    if (account_id !== null) id32(account_id, 'account_id');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const { seq } = this.#mutate((s) => (as_all ? sightAsAllIn(s, account_id) : setSightIn(s, { route_id, account_id, on, routes }, this.now())));
+    await this.#anchored(seq);
+    return this.sight();
   }
 
   /** The operator's switch for dictation (gateway, dictation.js), or null while never set (then it is off). */

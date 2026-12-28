@@ -25,6 +25,8 @@ export const ERROR_CODES = Object.freeze({
   reverify: { where: 'gateway-plain', http: 421, retry: 'reverify', rule: 'R-G2/G7' },
   bad_envelope: { where: 'gateway-plain', http: 400, retry: 'no', rule: 'G7' },
   draining: { where: 'gateway-plain', http: 503, retry: 'later', rule: 'section 4 Draining' },
+  // v0.25: too many large requests at once; an older client takes every 503 for `draining`, which asks the same of it
+  busy: { where: 'gateway-plain', http: 503, retry: 'later', rule: 'R-V4a (before the envelope is read; free)' },
   // Sealed error frames.
   envelope_expired: { where: 'gateway', retry: 'new_id', rule: 'G7/R-G8' },
   wrong_release: { where: 'gateway', retry: 'reverify', rule: 'G7/R-G8' },
@@ -70,6 +72,10 @@ export const ERROR_CODES = Object.freeze({
   // before admission, nothing sent. consent_not_current: the yes named another version of the text than the one in force.
   consent_required: { where: 'gateway', retry: 'ask', rule: 'R-O4 (show the warning, then open.consent)' },
   consent_not_current: { where: 'gateway', retry: 'ask', rule: 'R-O4 (read `account` again for the version in force)' },
+  // v0.25 (pictures as input), both before admission, nothing held or sent. The frame has only the code: a client that wants to
+  // say which picture and why runs checkSight itself before it sends.
+  no_sight: { where: 'gateway', retry: 'ask', rule: 'R-V7 (this model takes no pictures, or not now; another one, or without them)' },
+  picture_refused: { where: 'gateway', retry: 'no', rule: 'R-V7 (a picture cannot be used: checkSight)' },
   // v0.19: IDYL's own check before sending: this model's route cannot carry the request as it is. Nothing was sent, charge 0.
   request_not_sent: { where: 'gateway', retry: 'no', rule: 'section 4 (after admission; the same request is refused again, another model may take it)' },
   // v0.19: the messages, with the longest answer asked for, are longer than the model's context window. Charge 0.
@@ -113,6 +119,8 @@ export const ERROR_CODES_SINCE = Object.freeze({
   consent_not_current: { since: 23, fallback: 'bad_request' },
   provider_silent: { since: 24, fallback: 'provider_error' }, // what older clients were sent for it
   gateway_update: { since: 24, fallback: 'internal' }, // the 10-minute limit older clients would name is not what ended it
+  no_sight: { since: 25, fallback: 'bad_request' },
+  picture_refused: { since: 25, fallback: 'bad_request' },
 });
 /** The code a client of protocol minor version `proto` is sent for `code` (itself, or the fallback it knows). */
 export const errorCodeFor = (code, proto) => {

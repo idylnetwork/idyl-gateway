@@ -92,7 +92,7 @@ export const CUT_CODES = Object.freeze(['total_timeout', 'provider_error', 'prov
  * Refusals before admission: nothing reserved, no settlement. 'internal' is in neither list: as a FINAL frame it is a
  * pre-admission fault; after admission the gateway must send it non-final and settle (R-B7).
  */
-export const PRE_ADMISSION_CODES = Object.freeze(['auth_failed', 'suspended', 'envelope_expired', 'wrong_release', 'in_progress', 'bad_request', 'unknown_op', 'unknown_request', 'anchor_unavailable', 'unknown_task', 'task_closed', 'price_changed', 'consent_required']);
+export const PRE_ADMISSION_CODES = Object.freeze(['auth_failed', 'suspended', 'envelope_expired', 'wrong_release', 'in_progress', 'bad_request', 'unknown_op', 'unknown_request', 'anchor_unavailable', 'unknown_task', 'task_closed', 'price_changed', 'consent_required', 'no_sight', 'picture_refused']);
 
 /**
  * request_id: the request the frames name (for op 'result': payload.request_id). task_id: the task the request
