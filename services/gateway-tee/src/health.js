@@ -4,7 +4,8 @@ import { X509Certificate } from 'node:crypto';
 
 /**
  * healthOf({ gateway, ledger, providers, releaseList, certPem, now }) → {
- *   started_at, state: serving | draining | fenced, inflight, anchor: up | down, ledger_fenced,
+ *   started_at, state: serving | draining (also behind a closed door) | fenced, inflight, answers (chats, pictures and dictations among
+ *   them), anchor: up | down, ledger_fenced,
  *   routes: [{ id, status, entries, last_failure? { term, reason, at }, last_refusal? { reason, at }, failing_since? (no check passed since) }], accepted_list: { version, expires_at } | null,
  *   release_list: { version, expires_at } | null, tls: { ca_issued, expires_at, also? } | null, alerts: { name: count } }
  */
@@ -76,6 +77,7 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     started_at: startedAt, // this process's start: counters below restart from 0 with it
     state: ledger.fenced ? 'fenced' : gateway.draining ? 'draining' : 'serving',
     inflight: gateway.inflight,
+    ...(gateway.answers === undefined ? {} : { answers: gateway.answers }),
     anchor: ledger.anchorDown ? 'down' : 'up',
     ledger_fenced: !!ledger.fenced,
     routes: (d?.routes ?? []).map((r) => {
@@ -126,11 +128,11 @@ export const WARN_ALERTS = new Set([
   'measurement_admitted_by_rule', // R-P3: a provider release nobody at IDYL signed for is in use; said in full below
   'picture_route', 'picture_proof', 'pictures_off', // pictures inform, they never page; the models go on
   'dictation_route', 'dictation_off', // the same for dictation
-  'sight_loss', 'sight_off', 'sight_paused', 'sight_left_uncounted', // pictures as input: text goes on
+  'sight_loss', 'sight_off', 'sight_paused', 'sight_left_uncounted', 'sight_marks_out', // pictures as input: text goes on
   'body_busy', 'body_slow', // large requests found no room: small ones go on
 ]);
 /** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
-export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'sight_off', 'sight_left_uncounted', 'body_busy', 'body_slow', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
+export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'sight_off', 'sight_left_uncounted', 'sight_marks_out', 'body_busy', 'body_slow', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
 /** Told to a person at every rise, once each: something to look at now, which may well be fine (alert-causes.mjs: CHECK NOW). */
 export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_token_day_high']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */

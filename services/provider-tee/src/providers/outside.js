@@ -7,7 +7,7 @@
 // chat(): one POST on a connection of its own; no redirect is followed; streaming; the count is the provider's own.
 //
 // What is sent (R-O5): the messages (roles, texts, pictures where the route sees, thinking, tool calls and their results), the tools' definitions, the settings and IDYL's key. No account, no salt of the account (cache-salt.js),
-// no `user`, no header of the client. Known limit (decided 2026-12-26): so the provider's prompt cache is one for all of our users
+// no `user`, no header of the client. With a picture, for a model whose machines lose some: one mark of a few (sight-marks.js). Known limit (decided 2026-12-26): so the provider's prompt cache is one for all of our users
 // on a key, and a cached count can tell one that another sent the same beginning. A salt per account would let the provider put
 // one account's messages together, which is worse here.
 import tls from 'node:tls';
@@ -16,6 +16,7 @@ import { CheckFailed, ProviderError, TransportError } from '../errors.js';
 import { upstreamBody, readChatStream, httpError, unreachableError, reportResponse } from '../openai-stream.js';
 import { refusalCode } from '../balance.js';
 import { sightMessages } from '../sight.js';
+import { OWN_QUESTION } from '../sight-marks.js';
 import { EFFORTS, PROOF, TRANSPORT } from '../constants.js';
 
 const NOTHING_BILLED = { input_tokens: 0, output_tokens: 0 };
@@ -72,7 +73,7 @@ export function connectPublic(u, { signal, timeoutMs = TRANSPORT.CONNECT_TIMEOUT
 const pick = (o, names) => Object.fromEntries(names.filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
 
 /** Only what R-O5 names. A picture only on a route that sees, checked once more, and never in a tool's result (sightMessages). */
-function bodyOf(req, upstream, route) {
+function bodyOf(req, upstream, route, mark) {
   const no = (why) => new ProviderError('rejected', NOTHING_BILLED, why);
   const withFunction = (x, names, own, why) => {
     if (x === null || typeof x !== 'object' || x.function === null || typeof x.function !== 'object') throw no(why);
@@ -98,7 +99,7 @@ function bodyOf(req, upstream, route) {
     ...(req.tools ? { tools: req.tools.map((t) => withFunction(t, ['type'], ['name', 'description', 'parameters', 'strict'], 'tools')) } : {}),
     ...pick(req, SETTINGS),
   };
-  return Buffer.from(JSON.stringify(upstreamBody(only, upstream, { ...pick(req, ['parallel_tool_calls']), ...(effort === undefined ? {} : { reasoning_effort: effort }) })));
+  return Buffer.from(JSON.stringify(upstreamBody(only, upstream, { ...pick(req, ['parallel_tool_calls']), ...(effort === undefined ? {} : { reasoning_effort: effort }), ...(mark ? { prompt_cache_key: mark } : {}) })));
 }
 
 /** Its stream sends several tokens in one piece: about four bytes are one. Only for an answer the provider gave no count for (R-B2). */
@@ -125,9 +126,22 @@ export function createModule({ host, connect = connectPublic } = {}) {
       return { handle: { upstream: route.upstream_model } };
     },
 
-    chat(handle, req, signal, { key, onResponse, onSend, route }) {
+    /** Our own small picture with one mark (sight-marks.js) → the tokens the provider counts for it. Nothing of a person is in it. */
+    async countOwnPicture(handle, mark, { key, signal }) {
+      const res = await pqRequest(`${origin}${PATH}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', accept: 'application/json', 'accept-encoding': 'identity' },
+        body: Buffer.from(JSON.stringify({ model: handle.upstream, max_tokens: 1, reasoning_effort: 'none', prompt_cache_key: mark, messages: OWN_QUESTION })),
+        signal,
+        connect,
+      });
+      const said = await readBody(res.body, 1 << 16);
+      return res.status === 200 ? JSON.parse(said).usage?.prompt_tokens : undefined;
+    },
+
+    chat(handle, req, signal, { key, onResponse, onSend, route, mark }) {
       return (async function* () {
-        const body = bodyOf(req, handle.upstream, route);
+        const body = bodyOf(req, handle.upstream, route, mark);
         let res;
         const writeMs = () => {
           try {

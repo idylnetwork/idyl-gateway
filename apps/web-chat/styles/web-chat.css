@@ -354,6 +354,13 @@ body { overflow: hidden; }
 .wc-copy-end { white-space: nowrap; }
 .wc-copy-icon { display: inline-block; width: 13px; height: 13px; margin-left: 6px; vertical-align: -2px; }
 .wc-copy-icon svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.wc-copy-answer { position: relative; display: inline-grid; place-items: center; width: 28px; height: 26px; margin: -3px -4px -3px -6px; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--mute); cursor: pointer; }
+.wc-copy-answer::after { content: ''; position: absolute; inset: -7px -4px; } /* room for a finger, without a higher row */
+.wc-copy-answer > .wc-copy-icon, .wc-copy-answer svg { width: 16px; height: 16px; margin: 0; }
+.wc-copy-answer svg { display: block; stroke-width: 1.8; }
+.wc-copy-answer:hover { background: var(--ink-800); color: var(--bone); }
+.wc-copy-answer.is-copied { color: var(--meadow); }
+.wc-copy-answer:focus-visible { outline-offset: -2px; }
 .wc-copy:hover { color: var(--bone-2); }
 .wc-copy.is-copied .wc-copy-icon { color: var(--meadow); }
 
@@ -548,6 +555,8 @@ body { overflow: hidden; }
 .chat-text.is-md .md-link:focus-visible { outline: 1px solid var(--gold); outline-offset: 2px; }
 .chat-text.is-md .md-code { border-radius: 12px; background: var(--ink-900); border: 1px solid var(--line); overflow: hidden; }
 .chat-text.is-md .md-code-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--line); font-size: 11.5px; color: var(--mute); }
+/* An answer that is selected with the mouse and copied: without the words of the code blocks' heads. */
+.chat-text.is-md .md-code-head { -webkit-user-select: none; user-select: none; }
 .chat-text.is-md .md-code-lang { font-family: var(--font-mono); }
 .chat-text.is-md .md-copy { flex: none; font: inherit; color: var(--bone-2); background: none; border: 1px solid var(--line); border-radius: 4px; padding: 1px 8px; cursor: pointer; }
 .chat-text.is-md .md-copy:hover { color: var(--bone); border-color: var(--line-strong); }

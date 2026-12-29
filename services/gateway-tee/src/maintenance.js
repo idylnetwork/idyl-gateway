@@ -74,7 +74,7 @@ export function maintenanceApp({ reason, recovery, counters, tokenSha256, log = 
     tokenSha256,
     log,
     now,
-    extra: { reconcile: refuse, publishReleaseList: publishReleaseList ?? refuse, publishAcceptedList: refuse, ...recovery, health: () => ({ at: now(), started_at: startedAt, state: 'maintenance', reason, action: REASON_ACTION[reason] ?? REASON_ACTION.other, alerts: alerts() }) },
+    extra: { reconcile: refuse, door: refuse, publishReleaseList: publishReleaseList ?? refuse, publishAcceptedList: refuse, ...recovery, health: () => ({ at: now(), started_at: startedAt, state: 'maintenance', reason, action: REASON_ACTION[reason] ?? REASON_ACTION.other, alerts: alerts() }) },
   });
   const gateway = { handleSealed: async (_body, sink) => sink.plain({ status: 503, body: { code: 'no_service' } }) };
   return { admin, gateway };

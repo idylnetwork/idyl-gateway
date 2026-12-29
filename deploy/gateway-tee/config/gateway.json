@@ -855,6 +855,10 @@
       ],
       "context_window": 1048576,
       "abort_bills_all": true,
+      "picture_marks": {
+        "marks": 8,
+        "seen": 164
+      },
       "sees": {
         "cell": 4096,
         "least": 1024,

@@ -47,6 +47,8 @@
 //                  persists the ban (its state store) and alerts key_banned. key_id is provider-tee's id (sha256(key)
 //                  hex, first 16), never the key.
 //   health         section 10: content-free state for the operator's alert script (health.js)
+//   door           before an update: { closed: true } refuses new questions ("draining", free) while what runs goes on, false opens,
+//                  {} asks → { closed, answers: how many still run }. It opens by itself after DOOR_OPENS_MS and at every start
 //   publishAcceptedList  G4/R-G7: { document } a signed AcceptedList, loaded by provider-tee (same checks there) and
 //                  kept on the encrypted volume for the next boot; GET /v1/accepted-list serves it
 //   recoveryInfo, snapshotList, snapshotExport, snapshotImportPart, moveStateAside, restoreFromSink, prepareRollback
@@ -76,7 +78,7 @@ import { dictationPayloadOk } from './dictation.js';
 import { PROVIDERS } from '../../provider-tee/src/constants.js';
 
 export const ADMIN_PATH = '/v1/admin';
-export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'pictures', 'dictation', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'door', 'pictures', 'dictation', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
 /** Ledger refusal codes passed back to the operator (anything else is `internal`). */
 export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_key', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
 /** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
@@ -225,6 +227,9 @@ function plan(op, p) {
     case 'health':
       if (Object.keys(p).length) return null;
       return (_l, x) => x.health();
+    case 'door':
+      if (!only('closed') || (p.closed !== undefined && typeof p.closed !== 'boolean')) return null;
+      return (_l, x) => x.door(p);
     case 'publishReleaseList':
     case 'publishAcceptedList':
       if (!only('document') || !p.document || typeof p.document !== 'object') return null;

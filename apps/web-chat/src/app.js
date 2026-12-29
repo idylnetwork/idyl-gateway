@@ -9,7 +9,7 @@ import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
-import { h, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
+import { h, copyAnswer, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
 import { createStage, stageOf } from './picture-motion.js';
 import { groupModels, isOpen, modelName, scoreOf, SECTIONS as PARTS, OPEN_WARNING, OPEN_WARNING_VERSION, OPEN_TAG } from './model-info.js';
 import { createAccountApi } from './account-api.js';
@@ -1167,6 +1167,7 @@ function messageEl(m, open = false) {
   const { view } = folded(m); // what it wrote between its looks into files stands folded with them
   const body = pieces(view).map(({ text, picture }) => [text.trim() ? markdownEl(document, text) : picture ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : null]);
   const foot = [];
+  if (!m.pending && view.content.trim()) foot.push(copyAnswer(view.content));
   if (m.pending && state.elsewhere.has(m.id)) foot.push(h('span', { class: 'muted', text: T.OTHER_TAB }));
   else if (m.pending && !making(m)) foot.push(pendingEl(view)); // a picture's own row says it
   if (m.label === 'open' && !m.pending) foot.push(h('span', { class: 'wc-badge is-open', dataset: { tip: T.LABEL_TITLE.open }, text: T.LABEL_TEXT.open }));

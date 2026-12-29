@@ -85,7 +85,7 @@ export const ERROR_CODES = Object.freeze({
   nothing_heard: { where: 'gateway', retry: 'no', rule: 'section 4 (after admission)' },
   // v0.24: what ended an answer that had begun (none_partial). gateway_update can also come before its first token.
   provider_silent: { where: 'gateway', retry: 'new_id', rule: 'R-B3 (nothing came from the provider for 5 minutes; answer cut)' },
-  gateway_update: { where: 'gateway', retry: 'new_id', rule: 'section 4 Draining (the gateway is replaced; an answer still running 10 minutes later is cut)' },
+  gateway_update: { where: 'gateway', retry: 'new_id', rule: 'section 4 Draining (the gateway is replaced; an answer still running at the end of the time for it is cut)' },
   internal: { where: 'gateway', retry: 'new_id', rule: 'protocol' },
   // Client-side stream checks.
   cut: { where: 'client', retry: 'new_id', rule: 'R-G8' },

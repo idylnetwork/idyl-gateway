@@ -27,7 +27,7 @@ export const DICTATION_ALERTS = Object.freeze(['dictation_route', 'dictation_off
  * Pictures as input: a request with one cost more than was held; switched off for that (the ledger's); paused on a route after
  * failures, and back (provider-tee); left before the first word with no count from the provider, so free (R-B0). They never page.
  */
-export const SIGHT_ALERTS = Object.freeze(['sight_loss', 'sight_off', 'sight_paused', 'sight_resumed', 'sight_left_uncounted']);
+export const SIGHT_ALERTS = Object.freeze(['sight_loss', 'sight_off', 'sight_paused', 'sight_resumed', 'sight_left_uncounted', 'sight_marks_out']);
 /** Large request bodies (body-budget.js): no room for one, or it came too slowly. A few addresses can fill the budget for everybody. */
 export const BODY_ALERTS = Object.freeze(['body_busy', 'body_slow']);
 /** Crypto top-ups (topup/topup.js, main.js); health.js says which of them page. */
@@ -175,6 +175,8 @@ const EVENTS = new Set([
   'request_end',
   'draining',
   'drained',
+  'door_closed', // the operator's door before an update (gateway.js door)
+  'door_opened',
   'boot_refused',
   'alert',
   'internal_error',

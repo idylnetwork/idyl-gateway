@@ -52,6 +52,7 @@ import { createOwnFailures } from './own-failures.js';
 import { seesOk, sightMessages } from './sight.js';
 import { createKeyLimits } from './rate-limits.js';
 import { createCacheSalts } from './cache-salt.js';
+import { createSightMarks, marksOk } from './sight-marks.js';
 import { createBalances } from './balance.js';
 import { createHash } from 'node:crypto';
 
@@ -102,6 +103,8 @@ export function loadRoutes(list) {
       (r.context_window === undefined || (Number.isSafeInteger(r.context_window) && r.context_window >= 1 && r.context_window <= 16_777_216)) &&
       kindOk(r) &&
       seesOk(r) &&
+      marksOk(r) &&
+      (r.picture_marks === undefined || (isOpenRoute(r) && r.sees !== undefined)) &&
       (!isOpenRoute(r) || r.project === undefined) &&
       // the provider goes on writing, and bills it, after its connection was closed: the gateway reads such an answer to its end
       (r.abort_bills_all === undefined || (r.abort_bills_all === true && isOpenRoute(r) && r.max_tps === undefined && r.abort_delay_ms === undefined)) &&
@@ -312,6 +315,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
   const own = createOwnFailures({ now });
   const ownSight = createOwnFailures({ now }); // R-V16: with pictures
   const cacheSalt = createCacheSalts({ now });
+  const sightMarks = createSightMarks({ now, alert });
   const keyPools = new Map();
   // The gateway's validateEnv names the NEAR pool after its secret (IDYL_PROVIDER_KEYS_NEARAI → 'nearai'); the route prefix is 'near'.
   const poolOf = (p) => (Array.isArray(pools[p]) ? pools[p] : p === 'near' && Array.isArray(pools.nearai) ? pools.nearai : []);
@@ -857,8 +861,9 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       };
       // E5: an abort before any verdict frees the probe slot at once (a later timeout report still counts, gen path);
       // and the finally frees it on every other exit (a consumer that stops iterating, a module that never ends)
+      let choosing = false; // our own checks before the person's request: nothing of it has left
       const onAbort = () => {
-        if (!rec.settled) ((rec.settled = true), slowly.release(claim, { forwarded: true }));
+        if (!rec.settled) ((rec.settled = true), slowly.release(claim, { forwarded: !choosing }));
       };
       try {
         try {
@@ -908,12 +913,16 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
             yield* ask(next.handle, request, signal, how);
           }
         };
+        const who = cacheSalt(route.provider, opts.probe === true ? PROBE_SOURCE : `a:${opts.account_id}`);
+        choosing = Boolean(sight && route.picture_marks);
+        const mark = choosing ? await sightMarks.choose(route, who, (m, s) => mod.countOwnPicture(entry.handle, m, { key: key.key, signal: s }), signal, key.id) : null; // R-O5
+        choosing = false;
         const onResponse = (res) => {
           responded = true;
           keyLimits.observe(route.provider, key.id, res, { route: route.id, sentAt: sent.at });
         };
         try {
-          for await (const ev of sendOn(entry, { route, key: key.key, now, onResponse, onSend: opts.onSend, ...(isOpenRoute(route) ? {} : { cacheSalt: cacheSalt(route.provider, opts.probe === true ? PROBE_SOURCE : `a:${opts.account_id}`) }) })) {
+          for await (const ev of sendOn(entry, { route, key: key.key, now, onResponse, onSend: opts.onSend, ...(isOpenRoute(route) ? { mark } : { cacheSalt: who }) })) {
             if (ev?.type === 'enclave' || ev?.type === 'waiting') {
               yield ev;
               continue;

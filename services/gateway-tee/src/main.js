@@ -405,6 +405,7 @@ async function boot() {
       sight: sightOp(ledger, providers), // pictures as input (R-V15)
       ...providerOps(providers, pics?.spec ? pics : null, speech?.spec ? speech : null), // R-K1 clearReview, E6/R-P4 banKey: provider-tee's calls (admin.js)
       ...recovery(null, () => ({ n: ledger.n, hash: ledger.committedHash })), // export default: the anchored head; recoveryInfo, snapshotList, snapshotExport (the rest refuse: not_in_maintenance)
+      door: (p) => gateway.door(p.closed),
       health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: speech?.providers ?? null }),
       publishAcceptedList: (doc) => {
         // a failed write answers internal and the next boot loads the previous stored list (a lower version than

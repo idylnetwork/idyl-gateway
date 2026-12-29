@@ -42,6 +42,8 @@ import {
   OPS_SEEN_PER_ACCOUNT,
   EVIDENCE_STORE_MAX_BYTES,
   DRAIN_PAUSE_MS,
+  DOOR_CUT_MS,
+  DOOR_OPENS_MS,
   OPEN_ADDED_INPUT,
   PROVIDER_EVIDENCE_MAX_B64,
   EVIDENCE_GETS_PER_MINUTE,
@@ -185,6 +187,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     journal: JOURNAL_INTERVAL_MS,
     batch: FRAME_BATCH_MS,
     drainPause: DRAIN_PAUSE_MS,
+    doorCut: DOOR_CUT_MS,
+    doorOpens: DOOR_OPENS_MS,
     opsSeenMax: OPS_SEEN_MAX,
     loginSeenMax: LOGIN_SEEN_MAX,
     ownRefusalsMax: OWN_REFUSALS_MAX,
@@ -227,7 +231,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     n[how] = (n[how] ?? 0) + 1;
     answerEnds.set(id, n);
   };
-  const cutters = new Set(); // abort(reason) of each running chat (Draining bound)
+  const cutters = new Map(); // abort(reason) of each running answer (Draining bound) → may the closed door cut it: () => boolean
   // alert is defined below; the all-addresses day cap is the one email cap worth a look
   let newAccountsFullAt = -Infinity; // said once an hour
   const login = createLogin({ ledger, mailer, google, now, webSigninDomain, termsVersion, timing: { mailer: timing.mailer }, onMailCap: () => alert('mail_day_cap'), onNewAccountsFull: () => { if (now() - newAccountsFullAt >= 3_600_000) { newAccountsFullAt = now(); alert('new_accounts_full'); } } }); // once per 24 h at most (login.js)
@@ -255,6 +259,10 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   const chatInFlight = new Map(); // request_id → account, chats between lookup and their end (R-G8 "in progress")
   let draining = false;
   let fenced = false;
+  let doorClosed = false; // by the operator, before an update; opens by itself
+  let doorTimers = [];
+  let answers = 0; // chats, pictures and dictations among `inflight`: what a person would lose
+  const shut = () => draining || fenced || doorClosed;
   const alert = (what) => {
     counters.inc('alert', what);
     log('alert', { alert: what });
@@ -505,7 +513,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const { fsm, sink } = ctx;
     // Draining (section 4): no new chat is admitted; it is answered before it joins the requests the drain
     // waits for, so steady traffic cannot keep a drain from ending. Other ops (result, account...) still answer.
-    if ((draining || fenced) && P.ANSWER_OPS.includes(ctx.request.op)) {
+    const answer = P.ANSWER_OPS.includes(ctx.request.op);
+    if (shut() && answer) {
       counters.inc('draining_refused');
       fsm.to(S.Refused);
       counters.inc('ended', S.Refused);
@@ -514,10 +523,12 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
     const p = handle(ctx).catch(() => internalEnd(ctx));
     inflight.add(p);
+    if (answer) answers++;
     try {
       await p;
     } finally {
       inflight.delete(p);
+      if (answer) answers--;
       onEnd(ctx.requestId, fsm.state, fsm.path, sink);
     }
   }
@@ -566,7 +577,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
 
     // Checked again after the awaits above (and once more right before the reservation): a drain that began
     // meanwhile admits nothing new.
-    if (draining || fenced) {
+    if (shut()) {
       counters.inc('draining_refused');
       return refuseEarly(ctx, ERR.ANCHOR);
     }
@@ -655,7 +666,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       ac.abort();
     };
     const wholeTimer = ctx.whole ? setTimeout(() => abort(ERR.TOTAL_TIMEOUT), t.plainTotal) : null; // else no limit of time in all (R-B3)
-    cutters.add(abort);
+    cutters.set(abort, () => !(ctx.forwarded && ctx.route.abort_bills_all === true));
     /**
      * Nothing more can go to the person: gone (Stop, or a lost connection), or a piece fits no frame. A provider that goes on
      * writing, and bills it, after its connection was closed (route field abort_bills_all) is read to its end instead, within the
@@ -783,7 +794,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       } catch (e) {
         return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
       }
-      if (draining || fenced) {
+      if (shut()) {
         counters.inc('draining_refused');
         return refuseEarly(ctx, ERR.ANCHOR);
       }
@@ -1225,7 +1236,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const totalTimer = setTimeout(() => abort(ERR.TOTAL_TIMEOUT), t.total);
     let firstTimer = null;
     let broken = false;
-    cutters.add(abort);
+    cutters.set(abort, () => false);
     sink.onClose(onClose);
     out.onBroken = (why) => (why === 'internal' ? (broken = true) : abort('client_disconnected'));
     const leave = ownBlocked(account, request.issued_at) ? null : pictures.place(account.id);
@@ -1246,7 +1257,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       } catch (e) {
         return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
       }
-      if (draining || fenced) {
+      if (shut()) {
         counters.inc('draining_refused');
         return refuseEarly(ctx, ERR.ANCHOR);
       }
@@ -1356,7 +1367,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const onClose = () => abort('client_disconnected');
     const totalTimer = setTimeout(() => abort(ERR.TOTAL_TIMEOUT), t.dictationTotal);
     let broken = false;
-    cutters.add(abort);
+    cutters.set(abort, () => false); // it ends by itself in DICTATION_TOTAL_MS
     sink.onClose(onClose);
     out.onBroken = (why) => (why === 'internal' ? (broken = true) : abort('client_disconnected'));
     out.onFirstData = () => fsm.to(S.Streaming);
@@ -1386,7 +1397,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       } catch (e) {
         return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
       }
-      if (draining || fenced) {
+      if (shut()) {
         counters.inc('draining_refused');
         return refuseEarly(ctx, ERR.ANCHOR);
       }
@@ -2230,7 +2241,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     // Policy (2026-12-15): a release pauses service for at most 10 min. Requests still running when that bound
     // nears (less the bounded read to close and a settle margin) are cut, and told why.
     const cutAt = setTimeout(() => {
-      for (const abort of cutters) abort(ERR.GATEWAY_UPDATE);
+      for (const abort of cutters.keys()) abort(ERR.GATEWAY_UPDATE);
     }, Math.max(0, t.drainPause - t.abortRead - 60_000));
     let timer;
     const timedOut = await Promise.race([
@@ -2246,6 +2257,27 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     await ledger.drain();
     log('drained', { inflight: inflight.size });
     return { orphaned };
+  }
+
+  /**
+   * The operator's door (admin op `door`): closed, new questions are refused as in a drain ("draining", free) and what runs goes on.
+   * At DOOR_CUT_MS a text answer that still runs is cut and told why, but never one whose cut would leave a bill with IDYL (R-B0):
+   * a route with abort_bills_all, and a picture, which costs the person nothing when we cut it. Those are counted on in `answers`, and
+   * the release tool waits. It opens by itself at DOOR_OPENS_MS and at every start. Closed twice: the times start again.
+   */
+  function door(closed) {
+    if (closed !== undefined) {
+      for (const timer of doorTimers) clearTimeout(timer);
+      doorTimers = [];
+      if (closed !== doorClosed) log(closed ? 'door_closed' : 'door_opened', { inflight: answers });
+      doorClosed = closed;
+      if (closed) {
+        const cut = () => { for (const [abort, may] of cutters) if (may()) abort(ERR.GATEWAY_UPDATE); };
+        doorTimers = [setTimeout(cut, t.doorCut), setTimeout(() => door(false), t.doorOpens)];
+        for (const timer of doorTimers) timer.unref?.();
+      }
+    }
+    return { closed: doorClosed, answers };
   }
 
   /** Providers that refuse for lack of our balance (provider-tee balance.js): for the operator only. */
@@ -2284,9 +2316,13 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     /** R-P7: the per-account request limit, for the OpenAI-compatible API's x-ratelimit headers. */
     rateLimit: { perMinute: API_KEYS_REQUESTS_PER_MINUTE, burst: keysLimiter.capacity, refillPerSec: keysLimiter.refillPerSec },
     drain,
+    door,
     counters,
     get draining() {
-      return draining;
+      return draining || doorClosed;
+    },
+    get answers() {
+      return answers;
     },
     get inflight() {
       return inflight.size;

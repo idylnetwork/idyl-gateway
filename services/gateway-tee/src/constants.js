@@ -39,6 +39,15 @@ export const DRAIN_PAUSE_MS = 10 * 60_000;
  * until no reservation is held. The compose's stop_grace_period must exceed this by the ledger's final checkpoint.
  */
 export const DRAIN_MAX_MS = DRAIN_PAUSE_MS + ABORT_READ_MAX_MS + 60_000;
+/**
+ * Before an update the operator closes the door for new questions (admin op `door`), because the connection to a person lives 3 minutes
+ * at most after the machine is told to stop, whatever a drain would still allow (tried 2026-12-28). What runs has this long: installed
+ * agents wait 5 minutes in all for a server that refuses, and the update itself takes about two. The first word of an answer comes
+ * inside it, also at a second provider.
+ */
+export const DOOR_CUT_MS = 150_000;
+/** A closed door opens by itself then: a release tool that dies never leaves the server closed. After the cut above and the read to its close. */
+export const DOOR_OPENS_MS = 240_000;
 
 /**
  * Input tokens held for an open offering on top of our own bound (R-B1): that provider puts text of its own before a question,

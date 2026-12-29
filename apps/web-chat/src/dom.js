@@ -54,16 +54,10 @@ function outline(name) {
   return svg;
 }
 
-/**
- * A short value that a click copies, with a small icon right after its end; the end of the value and the icon stay
- * together when it wraps. A check mark confirms it for two seconds.
- */
-export function copyValue(value) {
+/** A click on `b` copies `value`: a check mark in `icon` confirms it for two seconds, or a word says that it did not work. Gives what stands beside the button. */
+function copies(b, icon, value) {
   const said = h('span', { class: 'sr', role: 'status' });
-  const icon = h('span', { class: 'wc-copy-icon' }, outline('copy'));
   const failed = h('small', { hidden: true, text: 'Select and copy by hand' });
-  const b = h('button', { type: 'button', class: 'wc-copy', 'aria-label': `Copy ${value}`, title: 'Copy' },
-    h('code', {}, value.slice(0, -4), h('span', { class: 'wc-copy-end' }, value.slice(-4), icon)));
   let timer = null;
   b.addEventListener('click', async () => {
     let ok = true;
@@ -75,7 +69,25 @@ export function copyValue(value) {
     said.textContent = ok ? 'Copied' : failed.textContent;
     timer = setTimeout(() => { icon.replaceChildren(outline('copy')); b.classList.remove('is-copied'); failed.hidden = true; said.textContent = ''; }, 2000);
   });
-  return h('span', { class: 'wc-copyable' }, b, failed, said);
+  return [failed, said];
+}
+
+/**
+ * A short value that a click copies, with a small icon right after its end; the end of the value and the icon stay
+ * together when it wraps. A check mark confirms it for two seconds.
+ */
+export function copyValue(value) {
+  const icon = h('span', { class: 'wc-copy-icon' }, outline('copy'));
+  const b = h('button', { type: 'button', class: 'wc-copy', 'aria-label': `Copy ${value}`, title: 'Copy' },
+    h('code', {}, value.slice(0, -4), h('span', { class: 'wc-copy-end' }, value.slice(-4), icon)));
+  return h('span', { class: 'wc-copyable' }, b, copies(b, icon, value));
+}
+
+/** The small icon under an answer: a click copies all of it, as the model wrote it. */
+export function copyAnswer(text) {
+  const icon = h('span', { class: 'wc-copy-icon' }, outline('copy'));
+  const b = h('button', { type: 'button', class: 'wc-copy-answer', title: 'Copy', 'aria-label': 'Copy' }, icon);
+  return h('span', { class: 'wc-copyable' }, b, copies(b, icon, text));
 }
 
 /** The padlock of a kind of models: closed, or open where the provider itself reads the text. */
