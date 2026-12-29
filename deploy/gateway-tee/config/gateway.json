@@ -150,19 +150,6 @@
       ]
     },
     {
-      "id": "deepseek-v4.1-flash-1017-standard",
-      "model": "deepseek-v4.1-flash-1017",
-      "tier": "standard",
-      "price_in": 700000,
-      "price_cached": 12000,
-      "price_out": 1750000,
-      "default_max_tokens": 32768,
-      "min_grade": "relay",
-      "routes": [
-        "tinfoil:deepseek-v4-1-flash"
-      ]
-    },
-    {
       "id": "gpt-oss-120b-standard",
       "model": "gpt-oss-120b",
       "tier": "standard",
@@ -466,24 +453,6 @@
       "project": "tinfoil-inference/deepseek-v4-1-flash-1214",
       "reasoning_efforts": [
         "none",
-        "low",
-        "high",
-        "max"
-      ],
-      "context_window": 1048576,
-      "sees": {
-        "cell": 4096,
-        "least": 1024,
-        "most": 1024,
-        "extra": 0
-      }
-    },
-    {
-      "id": "tinfoil:deepseek-v4-1-flash",
-      "provider": "tinfoil",
-      "upstream_model": "deepseek-v4-1-flash",
-      "project": "tinfoil-inference/deepseek-v4-1-flash",
-      "reasoning_efforts": [
         "low",
         "high",
         "max"
@@ -914,6 +883,23 @@
       }
     ],
     "price": 12000
+  },
+  "_comment_captcha": "Captchas for the agent (services/gateway-tee/src/captcha.js), apart from the routes and the catalog. On by default (2026-12-29): the operator turns them off with ops.mjs captcha --off. The service is called by the gateway with the IDYL_CAPTCHA_KEY secret: the app never holds a captcha key. host: 2captcha.com or rucaptcha.com (one API, two hosts). price: micro-USD for one captcha of each kind - ours, never the service's: image, recaptcha-v2, recaptcha-v3, hcaptcha, turnstile. tiers: the offerings that may get the tool (2026-12-28: every unrestricted one). per_task: at most this many captchas in one task. wait_seconds: how long the gateway waits for the service within one call.",
+  "captcha": {
+    "offering": "captcha",
+    "host": "api.2captcha.com",
+    "price": {
+      "image": 2000,
+      "recaptcha-v2": 15000,
+      "recaptcha-v3": 15000,
+      "hcaptcha": 15000,
+      "turnstile": 8000
+    },
+    "tiers": [
+      "unrestricted"
+    ],
+    "per_task": 10,
+    "wait_seconds": 60
   },
   "_comment_route_costs": "R-C1: the gateway prices each offering against the IDYL_PROVIDER_PRICES CVM secret (JSON: route id -> { in_usd_micro_per_m, out_usd_micro_per_m, cached_in_usd_micro_per_m? }); any price the provider module's routes() still returns is ignored. Missing or malformed secret, or a catalog route without a price, refuses boot. cached_in_usd_micro_per_m absent: the provider bills cached input as input, and a lower price_cached is then not sold (alert cached_price_below_cost). At boot a route sold below its cost is taken out of its offering (alert offering_price_below_cost). The old route_costs key is refused at boot.",
   "_comment_ledger": "anchor_url: the anchor's address (ledger); ledger_genesis: true only in the first release (the ledger creates the writer on a fresh anchor), false in every later release.",

@@ -49,7 +49,10 @@ export const MAIL_SECRET_NAME = 'IDYL_MAIL_KEY';
 /** Crypto top-ups: the payment service's API secret (topup/client.js); unset or '' → top-ups are off, whatever the config says. */
 export const TOPUP_SECRET_NAME = 'IDYL_TOPUP_KEY';
 
-export const SECRET_NAMES = Object.freeze([...PROVIDER_SECRET_NAMES, ADMIN_SECRET_NAME, ...PROBE_SECRET_NAMES, ...BILLING_SECRET_NAMES, ALERT_SECRET_NAME, PRICES_SECRET_NAME, MAIL_SECRET_NAME, TOPUP_SECRET_NAME]);
+/** The captcha service's API key (captcha.js): one key of ours for every customer. Unset or '' → captchas are off, whatever the config says. */
+export const CAPTCHA_SECRET_NAME = 'IDYL_CAPTCHA_KEY';
+
+export const SECRET_NAMES = Object.freeze([...PROVIDER_SECRET_NAMES, ADMIN_SECRET_NAME, ...PROBE_SECRET_NAMES, ...BILLING_SECRET_NAMES, ALERT_SECRET_NAME, PRICES_SECRET_NAME, MAIL_SECRET_NAME, TOPUP_SECRET_NAME, CAPTCHA_SECRET_NAME]);
 
 /**
  * The one non-secret env value, set LITERALLY in the measured compose (`- IDYL_ENV=production`, never `${IDYL_ENV}`: a
@@ -187,7 +190,7 @@ export function validateEnv(env) {
     const keys = String(env[name]).split(',');
     if (!keys.every((k) => KEY_RE.test(k)) || new Set(keys).size !== keys.length || keys.some((k) => poolKeys.has(k))) bad.push(name); // never a pool key (provider-tee)
   }
-  for (const name of [...BILLING_SECRET_NAMES, MAIL_SECRET_NAME, TOPUP_SECRET_NAME]) if (name in env && env[name] !== '' && !KEY_RE.test(String(env[name]))) bad.push(name);
+  for (const name of [...BILLING_SECRET_NAMES, MAIL_SECRET_NAME, TOPUP_SECRET_NAME, CAPTCHA_SECRET_NAME]) if (name in env && env[name] !== '' && !KEY_RE.test(String(env[name]))) bad.push(name);
   if (!alertWebhookOk(env[ALERT_SECRET_NAME])) bad.push(ALERT_SECRET_NAME);
   if (bad.length) throw new BootRefused('bad secret', bad);
   return pools;

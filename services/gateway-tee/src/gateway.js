@@ -172,7 +172,7 @@ function bounded(promiseFn, ms, signal) {
  * @param {string|null} [o.openConsentOldest] a yes to a warning before this one counts no more; null → every yes counts
  * @param {object} [o.topup]     topup/topup.js: crypto top-ups (protocol v0.12); none → topup.networks says enabled false
  */
-export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
+export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, captcha = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
     total: TOTAL_TIMEOUT_MS, // pictures only
@@ -547,7 +547,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       const who = await catalogAccount(request.cred);
       const images = pictures ? await bounded(() => pictures.catalog(who.account), t.providerCall).catch(() => undefined) : undefined; // whatever is wrong with pictures: the models stay
       const speech = dictation ? await bounded(() => dictation.catalog(who.account), t.providerCall).catch(() => undefined) : undefined;
-      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}), ...(speech ? { dictation: speech } : {}) });
+      const puzzles = captcha ? captcha.catalog(who.account) : undefined;
+      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}), ...(speech ? { dictation: speech } : {}), ...(puzzles ? { captcha: puzzles } : {}) });
     }
     if (request.op.startsWith('login.')) return loginOnce(ctx);
 
@@ -563,7 +564,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const account = { id: auth.account_id, api_key_id: auth.api_key_id ?? null, via: request.cred?.kind, ...routingOf(auth) };
 
     // a picture or a recording: { of: its module, run }, only in our own apps, never with an API key
-    const piece = { image: { of: pictures, run: runPicture }, transcribe: { of: dictation, run: runDictation } }[request.op] ?? null;
+    const piece = { image: { of: pictures, run: runPicture }, transcribe: { of: dictation, run: runDictation }, captcha: { of: captcha, run: runCaptcha } }[request.op] ?? null;
     if (piece && account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
     if (piece && !piece.of) return refuseEarly(ctx, ERR.UNKNOWN_OP);
     if (!piece && request.op !== 'chat') return opOnce(ctx, account);
@@ -1527,6 +1528,95 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
   }
 
+  /**
+   * One captcha (protocol v0.27 op `captcha`): as a picture's admission, reservation and settlement, with these
+   * differences.
+   *   - No provider route and no enclave: the captcha service is called by the gateway itself (captcha.js). The
+   *     evidence is the gateway's own (grade open: nothing of a provider is proven here).
+   *   - The gateway waits for the service within this call (5 to `wait_seconds`): the answer carries the value in one
+   *     data frame. A Stop that ends the connection before a value is here leaves it finished and paid for one that
+   *     comes (as a picture); a value that came is always charged.
+   *   - A captcha the service could not solve (ERROR_CAPTCHA_UNSOLVABLE) or a fault of the service: refused after
+   *     admission, charge 0 (R-CP7).
+   */
+  async function runCaptcha(ctx, account) {
+    const { fsm, out, sink, request, requestId } = ctx;
+    const { payload } = request;
+    ctx.refusals = 'captcha_refused';
+    const ac = new AbortController();
+    let cut = null;
+    const abort = (why) => {
+      if (why === 'client_disconnected' && ctx.forwarded) return;
+      cut ??= why;
+      ac.abort();
+    };
+    const onClose = () => abort('client_disconnected');
+    const totalTimer = setTimeout(() => abort(ERR.TOTAL_TIMEOUT), captcha.spec.wait_seconds * 1000 + 30_000);
+    let broken = false;
+    cutters.set(abort, () => false); // as a picture: a cut could leave a paid solve on our bill
+    sink.onClose(onClose);
+    out.onBroken = (why) => (why === 'internal' ? (broken = true) : abort('client_disconnected'));
+    const leave = ownBlocked(account, request.issued_at) ? null : captcha.place(account.id);
+    try {
+      if (!leave) return await refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
+      if (!captcha.ready()) return await refuseUnreserved(ctx, account, ERR.NO_ROUTE); // switched off, or no key: as pictures
+      const price = captcha.priceFor(payload.kind);
+      if (price === undefined) return refuseEarly(ctx, ERR.BAD_REQUEST);
+      if (payload.max_price !== undefined && price > payload.max_price) return refuseEarly(ctx, ERR.PRICE_CHANGED);
+      try {
+        const again = ledger.authenticate(request.cred); // G1 again, in the tick of the reservation (as a chat)
+        if (typeof again?.then === 'function') await again;
+      } catch (e) {
+        return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
+      }
+      if (draining || fenced) {
+        counters.inc('draining_refused');
+        return refuseEarly(ctx, ERR.ANCHOR);
+      }
+      const res = await reserve(ctx, account, { offering_id: captcha.spec.offering.id, input_tokens: 0, max_tokens: P.CAPTCHA.UNITS, prices: { price_in: 0, price_out: price } });
+      if (!res) return;
+      fsm.to(S.RouteCheck);
+      fsm.to(S.Forwarding);
+      ctx.forwarded = true;
+      ctx.billed = NOTHING_BILLED; // until a value is here: what internalEnd charges
+      ctx.route = { id: 'captcha', provider: 'captcha', grade: 'open' };
+      ctx.routeAlias = 'captcha';
+      ctx.accountId = account.id;
+      ledger.markForwarded(requestId, { route_id: 'captcha', provider: 'captcha' });
+      let solved;
+      let why = null;
+      try {
+        solved = await bounded(() => captcha.solve(payload, ac.signal), captcha.spec.wait_seconds * 1000 + 5_000, ac.signal);
+      } catch (e) {
+        solved = null;
+        why = e?.code ?? 'captcha_service';
+      }
+      if (!solved) {
+        captcha.noteFailed?.();
+        const code = cut ? (OWN_CUTS.has(cut) ? cut : ERR.INTERNAL) : why === 'captcha_unsolvable' ? ERR.CAPTCHA_UNSOLVABLE : why === 'captcha_out' ? ERR.PROVIDER_REFUSED : ERR.PROVIDER_REFUSED;
+        if (why === 'captcha_out') alert('captcha_out');
+        fsm.to(S.Refused);
+        const s = await ledger.refuse({ request_id: requestId, reason: code, usage: NOTHING_BILLED });
+        ctx.ledgerEnded = true;
+        return refusedAfterAdmission(ctx, code, s);
+      }
+      out.onFirstData = () => fsm.to(S.Streaming);
+      out.data({ captcha: { value: solved.value } });
+      if (broken) throw new Error('captcha frame'); // not delivered: internalEnd, no charge
+      ctx.billed = { input_tokens: 0, output_tokens: P.CAPTCHA.UNITS };
+      fsm.to(S.Settled);
+      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, proof: 'none', outcome: 'settled', provider_request_id: null });
+      ctx.ledgerEnded = true;
+      counters.inc('captchas_made');
+      return answered(ctx, s, 'none', buildEvidence(ctx, 'none'), null);
+    } finally {
+      leave?.();
+      clearTimeout(totalTimer);
+      cutters.delete(abort);
+      sink.offClose?.(onClose);
+    }
+  }
+
   /** R-K1 for pictures: provider-tee's bookkeeping, and an alert that only informs. */
   function pictureProof(route, proof) {
     try {
@@ -2355,6 +2445,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         offerings_cost_unknown: catalog.costUnknown?.length ?? 0,
         ...(pictures ? { pictures: pictures.health() } : {}),
         ...(dictation ? { dictation: dictation.health() } : {}),
+        ...(captcha ? { captcha: captcha.health() } : {}),
         answer_ends: Object.fromEntries([...answerEnds].map(([id, n]) => [id, { ...n }])),
         fast_withdrawn: [...fastWas].filter(([, is]) => !is).map(([id]) => id),
       };

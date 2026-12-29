@@ -31,6 +31,7 @@ services:
       - IDYL_PROVIDER_PRICES=${IDYL_PROVIDER_PRICES}
       - IDYL_MAIL_KEY=${IDYL_MAIL_KEY}
       - IDYL_TOPUP_KEY=${IDYL_TOPUP_KEY}
+      - IDYL_CAPTCHA_KEY=${IDYL_CAPTCHA_KEY}
     ulimits:
       core: 0
     mem_limit: 3g

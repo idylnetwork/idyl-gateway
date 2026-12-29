@@ -12,7 +12,7 @@
 
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { validateEnv, providerPricesOf, adminTokenSha256, BootRefused, probePoolsOf, probeKeyMissing, billingKeyOf, tinfoilBilling, checkTeeMode, checkTeeProxy, checkDataWritable, adminListenOf } from './env.js';
+import { validateEnv, providerPricesOf, adminTokenSha256, BootRefused, probePoolsOf, probeKeyMissing, billingKeyOf, tinfoilBilling, checkTeeMode, checkTeeProxy, checkDataWritable, adminListenOf, CAPTCHA_SECRET_NAME } from './env.js';
 import { providerStateStore } from './provider-state.js';
 import { acceptedArchive } from './accepted-archive.js';
 import { recoveryOps, readVmBootId, SNAPSHOT_SINK_DIR } from './recovery.js';
@@ -34,6 +34,7 @@ import { routeSpeedsOf } from './fast.js';
 import { createGateway } from './gateway.js';
 import { bootPictures, createPictures } from './pictures.js';
 import { bootDictation, createDictation } from './dictation.js';
+import { captchaOf, createCaptcha } from './captcha.js';
 import { mailerOf } from './mailer.js';
 import { googleVerifierOf } from './google.js';
 import { topupOf } from './topup/index.js';
@@ -308,6 +309,9 @@ async function boot() {
     counters.inc('alert', 'vm_boot_id_missing'); // R-B4 (c) never applies on this VM
     log('alert', { alert: 'vm_boot_id_missing' });
   }
+  // Captcha (captcha.js): no provider, no check; the service is called by the gateway with the key of the CVM secret.
+  // Its offering is known here, so the ledger prices a captcha with the kind's price (R-CP7) as it does a picture.
+  const puzzleSpec = captchaOf(config, routePrices);
   const recovery = (reason, head) => recoveryOps({ dir: ledgerDir, sink, key: snapshotKey, anchor, C, reason, ...(head ? { head } : {}) });
   // The ledger refuses to serve (`no_service`): transient reasons are retried (maintenance.js), the others (empty or
   // lost state dir, a disk the anchor does not know, a rollback not approved yet) start maintenance mode: the admin
@@ -319,7 +323,7 @@ async function boot() {
         anchor,
         snapshots: { sink, key: snapshotKey },
         vmBootId,
-        catalog: { get: (id) => [pics, speech].find((x) => x?.spec?.offering.id === id)?.spec.offering ?? catalog.get(id) },
+        catalog: { get: (id) => [pics, speech, { spec: puzzleSpec }].find((x) => x?.spec?.offering.id === id)?.spec.offering ?? catalog.get(id) },
         providers: fetchStreak.wrap(providers), // The ledger's R-B4 (b) usageRecord calls end a fetch-failure streak
         bootId: keys.bootId,
         // Measured config: true only in the first release, so the ledger creates the writer on a fresh anchor (n = 0,
@@ -364,7 +368,12 @@ async function boot() {
   });
   const pictures = pics?.spec ? createPictures({ ...pics, ledger }) : null;
   const dictation = speech?.spec ? createDictation({ ...speech, ledger }) : null;
-  const gateway = createGateway({ topup, pictures, dictation, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
+  if (puzzleSpec?.off) {
+    counters.inc('alert', 'captcha_off');
+    log('alert', { alert: 'captcha_off' }); // as dictation_off, pictures_off: said once at boot, never pages
+  }
+  const captcha = puzzleSpec && !puzzleSpec.off ? createCaptcha({ spec: puzzleSpec, ledger, key: process.env[CAPTCHA_SECRET_NAME] || null }) : null;
+  const gateway = createGateway({ topup, pictures, dictation, captcha, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
   // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
   const probeTimer = setInterval(() => {
     try {
@@ -402,11 +411,15 @@ async function boot() {
         if (!dictation) throw Object.assign(new Error('no dictation'), { code: 'no_dictation' });
         return dictation.admin(p);
       },
+      captcha: (p) => {
+        if (!captcha) throw Object.assign(new Error('no captcha'), { code: 'no_captcha' });
+        return captcha.admin(p);
+      },
       sight: sightOp(ledger, providers), // pictures as input (R-V15)
       ...providerOps(providers, pics?.spec ? pics : null, speech?.spec ? speech : null), // R-K1 clearReview, E6/R-P4 banKey: provider-tee's calls (admin.js)
       ...recovery(null, () => ({ n: ledger.n, hash: ledger.committedHash })), // export default: the anchored head; recoveryInfo, snapshotList, snapshotExport (the rest refuse: not_in_maintenance)
       door: (p) => gateway.door(p.closed),
-      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: speech?.providers ?? null }),
+      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: speech?.providers ?? null, captchaOff: puzzleSpec?.off ?? null }),
       publishAcceptedList: (doc) => {
         // a failed write answers internal and the next boot loads the previous stored list (a lower version than
         // the one in memory now): republish after a write error

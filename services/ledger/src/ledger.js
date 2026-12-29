@@ -125,12 +125,12 @@ export function emptyState() {
 }
 
 /** What is sold by the piece and not by tokens: kind of offering → the field that counts it. */
-const PIECES = Object.freeze({ image: 'images', speech: 'dictations' });
-const pieceOf = (r) => (r.images ? 'images' : r.dictations ? 'dictations' : null);
+const PIECES = Object.freeze({ image: 'images', speech: 'dictations', captcha: 'captchas' });
+const pieceOf = (r) => (r.images ? 'images' : r.dictations ? 'dictations' : r.captchas ? 'captchas' : null);
 
 /** R-B7 settlement content; shape of idyl-protocol v0 frames.js SETTLEMENT_FIELDS. */
 function settlementOf(rec) {
-  const out = { request_id: rec.request_id, charge: rec.amount, quota_after: 0, balance_after: rec.balance_after, proof: rec.proof, usage: { tokens_in: rec.tokens_in, tokens_out: rec.tokens_out, source: rec.usage_source, ...(rec.tokens_cached > 0 ? { tokens_cached: rec.tokens_cached } : {}), ...(rec.images > 0 ? { images: rec.images } : {}), ...(rec.dictations > 0 ? { dictations: rec.dictations } : {}) } };
+  const out = { request_id: rec.request_id, charge: rec.amount, quota_after: 0, balance_after: rec.balance_after, proof: rec.proof, usage: { tokens_in: rec.tokens_in, tokens_out: rec.tokens_out, source: rec.usage_source, ...(rec.tokens_cached > 0 ? { tokens_cached: rec.tokens_cached } : {}), ...(rec.images > 0 ? { images: rec.images } : {}), ...(rec.dictations > 0 ? { dictations: rec.dictations } : {}), ...(rec.captchas > 0 ? { captchas: rec.captchas } : {}) } };
   if (rec.task_after) out.task = { ...rec.task_after }; // the agent task after this charge (R-A2)
   return out;
 }
@@ -1991,6 +1991,18 @@ export class Ledger {
     return this.dictation();
   }
 
+  /** The operator's switch for captchas (gateway, captcha.js), or null while never set (then they are on). */
+  captcha() {
+    return structuredClone(this.committed.captcha ?? null);
+  }
+  async setCaptcha(setting) {
+    if (typeof setting?.on !== 'boolean') throw new LedgerError('bad_request', 'captcha');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const { seq } = this.#mutate((s) => { s.captcha = { on: setting.on }; });
+    await this.#anchored(seq);
+    return this.captcha();
+  }
+
   /**
    * Notes that a take-back of this event was asked for in time, by the event `by`. The day's limit may let it wait beyond
    * TAKE_BACK_MAX_AGE_MS; it is then still allowed. No money moves here.
@@ -2524,7 +2536,7 @@ export class Ledger {
     return {
       entries: page.map((r) => ({
         request_id: r.request_id, offering_id: r.offering_id ?? null, started_at: r.started_at, finished_at: r.finished_at,
-        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, ...(r.images > 0 ? { images: r.images } : {}), ...(r.dictations > 0 ? { dictations: r.dictations } : {}), amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
+        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, ...(r.images > 0 ? { images: r.images } : {}), ...(r.dictations > 0 ? { dictations: r.dictations } : {}), ...(r.captchas > 0 ? { captchas: r.captchas } : {}), amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
         refund_pending: r.refund_rule === 'pending',
       })),
       next,

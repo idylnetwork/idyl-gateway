@@ -71,7 +71,7 @@ export const REFUSAL_TEXT = Object.freeze({
   first_token_timeout: 'The model did not start answering in time.',
   anchor_unavailable: 'IDYL cannot take new requests right now. Try again shortly.',
   draining: 'IDYL is restarting its gateway. Try again in a few minutes.',
-  busy: 'IDYL could not take in a message this large right now. You were not charged. Send it again in a moment.', // v0.25: no room for it, or it came in too slowly; not yet approved
+  busy: 'Your message did not get through, because the connection is slow or IDYL is very busy. You were not charged. Send it again in a moment.', // v0.25: no room for it, or it came in too slowly; not yet approved
   // pictures as input (v0.25, R-V7); not yet approved
   no_sight: 'This model can’t read pictures at the moment, so your message was not passed on to it. You were not charged.',
   files_unread: 'An attached file could not be read in this browser, so your message was not sent. You were not charged.',

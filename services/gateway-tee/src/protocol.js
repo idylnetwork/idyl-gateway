@@ -54,6 +54,7 @@ export const ERR = Object.freeze({
   KEY_LIMIT_REACHED: 'key_limit_reached', // v0.14: the key's own monthly spending limit
   AUDIO_UNREADABLE: 'audio_unreadable', // v0.22, dictation only: no provider can read the recording
   NOTHING_HEARD: 'nothing_heard', // v0.22: no word was understood in it
+  CAPTCHA_UNSOLVABLE: 'captcha_unsolvable', // v0.27, captcha only: the captcha service could not solve it (free)
   NO_SIGHT: 'no_sight', // v0.25, R-V7: this model takes no pictures, or not now
   PICTURE_REFUSED: 'picture_refused', // v0.25, R-V7: a picture that cannot be used
   BUSY: 'busy', // v0.25, R-V4a: plain 503, no room for a body over 1 MiB now
@@ -131,7 +132,7 @@ export function settlementFields(s) {
     quota_after: s.quota_after ?? 0,
     balance_after: Math.max(0, s.balance_after), // the ledger's may be below zero (a top-up taken back); the frame has no sign
     proof: s.proof ?? null,
-    usage: { tokens_in: s.usage?.tokens_in ?? 0, tokens_out: s.usage?.tokens_out ?? 0, source: s.usage?.source ?? null, ...(s.usage?.tokens_cached > 0 ? { tokens_cached: s.usage.tokens_cached } : {}), ...(s.usage?.images > 0 ? { images: s.usage.images } : {}), ...(s.usage?.dictations > 0 ? { dictations: s.usage.dictations } : {}) },
+    usage: { tokens_in: s.usage?.tokens_in ?? 0, tokens_out: s.usage?.tokens_out ?? 0, source: s.usage?.source ?? null, ...(s.usage?.tokens_cached > 0 ? { tokens_cached: s.usage.tokens_cached } : {}), ...(s.usage?.images > 0 ? { images: s.usage.images } : {}), ...(s.usage?.dictations > 0 ? { dictations: s.usage.dictations } : {}), ...(s.usage?.captchas > 0 ? { captchas: s.usage.captchas } : {}) },
   };
   if (s.task) out.task = { task_id: s.task.task_id, budget_cap: s.task.budget_cap, spent: s.task.spent, held: s.task.held };
   return out;

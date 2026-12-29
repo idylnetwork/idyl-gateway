@@ -253,6 +253,14 @@ export async function checkGatewayConfig(config, { rehearsal = false, prices = n
     if (off) problems.push(`dictation_price: ${off} (every route; one recording as 1M output units)`);
     for (const { id, why } of unused) problems.push(`dictation_price: ${why} (${id}; one recording as 1M output units)`);
   }
+  const { captchaConfigProblem, captchaOf } = await import('../../services/gateway-tee/src/captcha.js');
+  const puzzle = captchaConfigProblem(config); // captcha_bad
+  if (puzzle) problems.push(puzzle);
+  else if (config.captcha && prices) {
+    const { off, unused = [] } = captchaOf(config, prices);
+    if (off) problems.push(`captcha_price: ${off} (every kind; one captcha as 1M output units)`);
+    for (const { kind, why } of unused) problems.push(`captcha_price: ${why} (${kind}; one captcha as 1M output units)`);
+  }
   try {
     (await import('../../services/gateway-tee/src/routing.js')).routePreferenceOf(config);
   } catch (e) {

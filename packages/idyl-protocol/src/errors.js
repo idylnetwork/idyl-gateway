@@ -83,6 +83,9 @@ export const ERROR_CODES = Object.freeze({
   // v0.22, dictation only, charge 0: the provider cannot read the recording; no word was understood in it.
   audio_unreadable: { where: 'gateway', retry: 'no', rule: 'section 4 (after admission)' },
   nothing_heard: { where: 'gateway', retry: 'no', rule: 'section 4 (after admission)' },
+  // v0.27, captcha only, charge 0: the captcha service could not solve it (2captcha's ERROR_CAPTCHA_UNSOLVABLE, refunded
+  // to us). The person may try again; nothing was charged.
+  captcha_unsolvable: { where: 'gateway', retry: 'ask', rule: 'R-CP7 (a failed captcha is free)' },
   // v0.24: what ended an answer that had begun (none_partial). gateway_update can also come before its first token.
   provider_silent: { where: 'gateway', retry: 'new_id', rule: 'R-B3 (nothing came from the provider for 5 minutes; answer cut)' },
   gateway_update: { where: 'gateway', retry: 'new_id', rule: 'section 4 Draining (the gateway is replaced; an answer still running at the end of the time for it is cut)' },
@@ -115,6 +118,7 @@ export const ERROR_CODES_SINCE = Object.freeze({
   too_long: { since: 19, fallback: 'provider_refused' }, // the same
   audio_unreadable: { since: 22, fallback: 'provider_refused' }, // only op transcribe answers these two, which v0.22 brought
   nothing_heard: { since: 22, fallback: 'provider_refused' },
+  captcha_unsolvable: { since: 27, fallback: 'provider_refused' }, // only op captcha answers it (v0.27)
   consent_required: { since: 23, fallback: 'bad_request' }, // an older client cannot name such an offering at all
   consent_not_current: { since: 23, fallback: 'bad_request' },
   provider_silent: { since: 24, fallback: 'provider_error' }, // what older clients were sent for it

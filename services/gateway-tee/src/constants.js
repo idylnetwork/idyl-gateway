@@ -180,3 +180,9 @@ export const DICTATION_TOTAL_MS = 30_000;
 /** After a failure the main route waits this long, twice as long after each further one, up to the most. */
 export const DICTATION_PAUSE_MS = 60_000;
 export const DICTATION_PAUSE_MAX_MS = 16 * 60_000;
+/** Captcha (captcha.js): the same apart limits; a captcha takes 6 to 60 seconds at the service, the gateway waits that long. */
+export const CAPTCHAS_PER_MINUTE = 10;
+export const CAPTCHAS_CONCURRENT = 2;
+export const CAPTCHAS_AT_ONCE = 16;
+/** How often the service is asked whether a task is ready: its own least is 5 s. */
+export const CAPTCHA_POLL_MS = 5_000;

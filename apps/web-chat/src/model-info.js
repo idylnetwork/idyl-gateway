@@ -14,7 +14,6 @@ const SCORES = Object.freeze({
   'kimi-k3.1-pro': 47,
   'glm-5.4': 41.7,
   'deepseek-v4.1-flash-1214': 41,
-  'deepseek-v4.1-flash-1017': 32.4,
   'glm-5.3': 31.6,
   'inkling-2-small': 31,
   'qwen4-35b': 25,

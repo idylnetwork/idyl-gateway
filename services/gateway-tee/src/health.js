@@ -47,6 +47,14 @@ function picturesHealth({ pictures: p, ...rest }, off) {
 }
 
 /** Dictation (dictation.js): { on, available, out_since, reserve_since, in_flight, switched, routes: [{ id, up, cause?, paused, done, last_failure? }] }, or { off: why }. Same rules. */
+/** Captcha (captcha.js): { on, available, host, key_set, in_flight, solved, failed, out_since }, or { off: why } when off since boot. Same rules. */
+function captchaHealth({ captcha: c, ...rest }, off) {
+  if (off) return { ...rest, captcha: { off: enumOr(off) } };
+  if (!c) return rest;
+  const at = (v) => (Number.isSafeInteger(v) ? v : null);
+  return { ...rest, captcha: { on: c.on === true, available: c.available === true, host: enumOr(c.host), key_set: c.key_set === true, in_flight: at(c.in_flight) ?? 0, solved: at(c.solved) ?? 0, failed: at(c.failed) ?? 0, out_since: at(c.out_since) } };
+}
+
 function dictationHealth({ dictation: d, ...rest }, off) {
   if (off) return { ...rest, dictation: { off: enumOr(off) } };
   if (!d) return rest;
@@ -58,7 +66,7 @@ function dictationHealth({ dictation: d, ...rest }, off) {
   return { ...rest, dictation: { on: d.on === true, available: d.available === true, out_since: at(d.out_since), reserve_since: at(d.reserve_since), in_flight: at(d.in_flight) ?? 0, switched: at(d.switched) ?? 0, routes } };
 }
 
-export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, dictationOff = null, alsoByRule = null, startedAt = null, now = Date.now }) {
+export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, dictationOff = null, alsoByRule = null, captchaOff = null, startedAt = null, now = Date.now }) {
   const d = providers?.describe?.() ?? null;
   const admitted = [...(d?.admitted_by_rule ?? []), ...(alsoByRule?.describe?.()?.admitted_by_rule ?? [])]; // alsoByRule: dictation's own provider-tee
   let tls = null;
@@ -95,7 +103,7 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     tls,
     // E5 routes down for slowness (provider-tee's describe().slow_routes), R-G6 last answer from a machine in TCB
     // grace, R-C1 offerings with a route left out by the boot price check, or with a route of unknown cost
-    ...dictationHealth(picturesHealth(gateway.healthState?.() ?? {}, picturesOff), dictationOff),
+    ...dictationHealth(picturesHealth(gateway.healthState?.() ?? {}, picturesOff), dictationOff), ...captchaHealth(gateway.healthState?.() ?? {}, captchaOff),
     ...(topup ? { topup } : {}), // crypto top-ups: { state, since, last_ok_at, full_since, credited_hour, credited_day, largest_day, taken_back_day, day_limit (null: none), take_back_limit, holds, queued, rechecks, paused } (topup.js health)
     ...(ledger.load ? { ledger_load: ledger.load() } : {}), // { accounts, state_kb, checkpoints, checkpoint_ms, checkpoint_max_ms } (ledger.js load)
     memory: { heap_mb: Math.round(process.memoryUsage().heapUsed / 2 ** 20), tables: gateway.memory?.() ?? null },
@@ -128,11 +136,12 @@ export const WARN_ALERTS = new Set([
   'measurement_admitted_by_rule', // R-P3: a provider release nobody at IDYL signed for is in use; said in full below
   'picture_route', 'picture_proof', 'pictures_off', // pictures inform, they never page; the models go on
   'dictation_route', 'dictation_off', // the same for dictation
+  'captcha_off', 'captcha_out', // captcha: off since boot (bad config, no key, or no kind above its cost); the service has no balance or a bad key
   'sight_loss', 'sight_off', 'sight_paused', 'sight_left_uncounted', 'sight_marks_out', // pictures as input: text goes on
   'body_busy', 'body_slow', // large requests found no room: small ones go on
 ]);
 /** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
-export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'sight_off', 'sight_left_uncounted', 'sight_marks_out', 'body_busy', 'body_slow', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
+export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'captcha_off', 'captcha_out', 'sight_off', 'sight_left_uncounted', 'sight_marks_out', 'body_busy', 'body_slow', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
 /** Told to a person at every rise, once each: something to look at now, which may well be fine (alert-causes.mjs: CHECK NOW). */
 export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_token_day_high']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */

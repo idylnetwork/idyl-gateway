@@ -30,6 +30,8 @@ export const DICTATION_ALERTS = Object.freeze(['dictation_route', 'dictation_off
 export const SIGHT_ALERTS = Object.freeze(['sight_loss', 'sight_off', 'sight_paused', 'sight_resumed', 'sight_left_uncounted', 'sight_marks_out']);
 /** Large request bodies (body-budget.js): no room for one, or it came too slowly. A few addresses can fill the budget for everybody. */
 export const BODY_ALERTS = Object.freeze(['body_busy', 'body_slow']);
+/** Captcha (captcha.js): off since boot (bad config, no key, or no kind above its cost), or the service has no balance or a bad key. They inform, never page. */
+export const CAPTCHA_ALERTS = Object.freeze(['captcha_off', 'captcha_out']);
 /** Crypto top-ups (topup/topup.js, main.js); health.js says which of them page. */
 export const TOPUP_ALERTS = Object.freeze([
   'topup_held', 'topup_holds_full', 'topup_duplicate', 'topup_unknown_token', 'topup_taken_back', 'topup_correction_unmatched', 'topup_dismissals_dropped', 'topup_clock', 'topup_queue_long', 'topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_sums_differ', 'topup_sum_unanswered', 'topup_small_credits_full', 'topup_early_full', 'topup_early_not_final', 'topup_address_half', 'topup_addresses_low', 'topup_paused', 'topup_resumed', 'topup_token_day_high', 'topup_token_price_high', 'topup_token_live', 'topup_token_off', 'topup_bonus_corrected', 'topup_bad_answer', 'topup_unsigned_answer', 'topup_service_down', 'topup_poll_failed', 'topup_events_gap', 'topup_events_changed', 'topup_ledger_unknown',
@@ -73,6 +75,8 @@ const COUNTERS = Object.freeze({
   dictation_refused: REASONS, // dictation (dictation.js), apart too; a failure is one of an attempt: the reserve may have answered
   dictation_failure: new Set([...CHAT_REFUSALS, 'late', 'length', 'long_text']),
   dictations_made: null,
+  captcha_refused: REASONS, // captcha (captcha.js), apart too
+  captchas_made: null,
   chat_refusal: new Set(CHAT_REFUSALS), // why a provider call failed before any answer: our own rule, or the provider's HTTP status
   ended: STATES, // end state reached
   proof: PROOFS, // proof by value
@@ -117,6 +121,7 @@ const COUNTERS = Object.freeze({
     ...PICTURE_ALERTS,
     ...DICTATION_ALERTS,
     ...SIGHT_ALERTS,
+    ...CAPTCHA_ALERTS,
     ...BODY_ALERTS,
     'web_chat_off', // web.js: the image's web chat files were refused at boot (main.js webOf); the API serves without it
     // provider-tee, stack outage drill: were counted as dropped_field

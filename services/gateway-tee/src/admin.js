@@ -18,6 +18,7 @@
 //   pictures       pictures in our apps (pictures.js): {} shows what is set and whether they are available; { on, tiers, per_answer, per_task }
 //                  sets what is given, within the measured config's `pictures`. Off until switched on; kept in the ledger
 //   dictation      dictation in our apps (dictation.js): {} shows, { on } switches. Off until switched on; kept in the ledger
+//   captcha        captchas in our apps (captcha.js): {} shows, { on } switches. Off until switched on; kept in the ledger
 //   sight          pictures as input (R-V6a, R-V15): {} shows for each route that sees who can send some and why not everybody, and how many
 //                  requests with pictures are not settled; { on, route_id, account_id } switches, for a route, an account, both or
 //                  everybody; { as_all: true, account_id }: that account as everybody again. Closed until switched on; kept in the ledger
@@ -75,10 +76,11 @@ import { HOLD_REASONS } from './topup/topup.js';
 import { tokenPayloadOk } from './topup/own-token.js';
 import { picturesPayloadOk } from './pictures.js';
 import { dictationPayloadOk } from './dictation.js';
+import { captchaPayloadOk } from './captcha.js';
 import { PROVIDERS } from '../../provider-tee/src/constants.js';
 
 export const ADMIN_PATH = '/v1/admin';
-export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'door', 'pictures', 'dictation', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'door', 'pictures', 'dictation', 'captcha', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
 /** Ledger refusal codes passed back to the operator (anything else is `internal`). */
 export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_key', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
 /** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
@@ -93,6 +95,8 @@ export const ADMIN_TOPUP_CODES = Object.freeze(['topup_off', 'topup_unavailable'
 export const ADMIN_PICTURE_CODES = Object.freeze(['no_pictures', 'pictures_tiers']);
 /** dictation: none in the measured config, or off since boot (health says why). */
 export const ADMIN_DICTATION_CODES = Object.freeze(['no_dictation']);
+/** captcha: none in the measured config, or off since boot (health says why). */
+export const ADMIN_CAPTCHA_CODES = Object.freeze(['no_captcha']);
 /** sight: a route that takes no pictures cannot be switched; with none that does, nothing can be switched on. */
 export const ADMIN_SIGHT_CODES = Object.freeze(['no_such_route']);
 /** grant: a new event id must say whether the credit was paid for. */
@@ -184,6 +188,9 @@ function plan(op, p) {
     case 'dictation':
       if (!dictationPayloadOk(p)) return null;
       return (_l, x) => x.dictation(p);
+    case 'captcha':
+      if (!captchaPayloadOk(p)) return null;
+      return (_l, x) => x.captcha(p);
     case 'sight': // a scope only with a switch; never a switch meant by leaving `on` out; `as_all` is for one account, everywhere
       if (p.as_all !== undefined ? !(only('as_all', 'account_id') && p.as_all === true && p.account_id !== undefined) : !only('on', 'route_id', 'account_id') || (p.on === undefined ? Object.keys(p).length > 0 : typeof p.on !== 'boolean')) return null;
       if ((p.route_id !== undefined && !routeId(p.route_id)) || (p.account_id !== undefined && !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)))) return null;

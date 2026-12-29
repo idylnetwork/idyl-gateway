@@ -13,8 +13,10 @@ export const BODY_BUDGET = Object.freeze({
   SENDER_BYTES: 48 * MIB, // of one sender (addressKey: an IPv4 address or an IPv6 /64): a quarter
   NET_BYTES: 96 * MIB, // of one IPv6 /48, which one customer may hold with all its 65,536 /64: half
   PACE_BYTES: 64 * 1024, // so much has to come within IDLE_MS, again and again: a trickle holds no place
-  IDLE_MS: 10_000,
-  WHOLE_MS: 120_000, // for the whole body
+  // Measured on 2026-12-29 over a far, uneven connection: 3 MiB in 13 s, 5 MiB in 23 s, with stops in between. Ten seconds and two
+  // minutes, as it was, refused honest requests. WHOLE_MS stays under the five minutes the server gives any request.
+  IDLE_MS: 60_000,
+  WHOLE_MS: 240_000, // for the whole body
 });
 
 /** The length a request announces; 0 when it has no body, null when it does not say (chunked). */

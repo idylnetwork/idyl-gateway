@@ -261,10 +261,14 @@ function agreeToPrice(id, price) {
 function takeOfferings(list) {
   state.offerings = list;
   for (const o of list) if (seesNow(o)) state.saw.add(o.id);
+  state.pref.offering = goesOnAs(state.pref.offering);
   const keep = state.pref.chosen || state.conv;
   if (keep && isPictureModel(state.pref.offering)) return;
   if (!list.some((o) => o.id === state.pref.offering && isOpen(o) === state.pref.open && (keep || o.available))) state.pref.offering = firstOf(state.pref.open);
 }
+/** Gone since release 26: its conversations go on with the newer one of the same group, which never costs more, instead of the first of the list. */
+const GONE = { 'deepseek-v4.1-flash-1017-standard': 'deepseek-v4.1-flash-1214-standard' };
+const goesOnAs = (id) => (GONE[id] && !state.offerings.some((o) => o.id === id) && state.offerings.some((o) => o.id === GONE[id]) ? GONE[id] : id);
 const firstOf = (open) => state.offerings.find((o) => o.available && isOpen(o) === open)?.id ?? null;
 /** The picture model is in the list while the operator has pictures switched on; grey while they are not available. */
 const isPictureModel = (id) => id === state.api.images()?.offering;
@@ -981,7 +985,8 @@ function takeConvModel(conv) {
   const { pref } = state;
   const open = conv.open === true;
   const own = pref.own ?? { offering: pref.offering, open: pref.open };
-  if (!state.catalogRead || isPictureModel(conv.offering) || state.offerings.some((o) => o.id === conv.offering && isOpen(o) === open)) pref.offering = conv.offering;
+  const id = goesOnAs(conv.offering);
+  if (!state.catalogRead || isPictureModel(id) || state.offerings.some((o) => o.id === id && isOpen(o) === open)) pref.offering = id;
   else if (pref.open !== open) pref.offering = firstOf(open);
   pref.open = open;
   pref.pickedIn = null;
