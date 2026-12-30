@@ -11,7 +11,8 @@ export const { REPLAY_WINDOW_MS, FIRST_TOKEN_TIMEOUT_MS, SILENCE_TIMEOUT_MS, TOT
 
 /**
  * An answer that has begun and waits for its model sends an empty data frame this often. The apps up to 0.6.3 give up after 90 s
- * without a byte (idyl-verify transport.js), and so may a proxy on the way; R-B3 gives the model 5 minutes.
+ * without a byte (idyl-verify transport.js), and so may a proxy on the way; R-B3 gives the model 5 minutes. A captcha that waits for its
+ * service shows it as often, without a frame (R-CP3).
  */
 export const ALIVE_INTERVAL_MS = 30_000;
 
@@ -67,16 +68,21 @@ export const ACCOUNT_OPS_PER_MINUTE = 60;
 export const OPS_SEEN_MAX = 200_000;
 export const OPS_SEEN_PER_ACCOUNT = 2 * ACCOUNT_OPS_PER_MINUTE * 12; // sign-ins and API keys (a limiter each), the replay window twice over, plus margin
 
-/** R-P7: IDYL's own per-account limits, below the providers' per-key limits. [to set] */
-export const ACCOUNT_REQUESTS_PER_MINUTE = 60;
-export const ACCOUNT_CONCURRENT_REQUESTS = 4;
+/** R-P7, R-N16 (2026-12-29): IDYL's own per-account limits: 100 sub-agents, the main agent and three more at once. */
+export const ACCOUNT_REQUESTS_PER_MINUTE = 1200;
+export const ACCOUNT_CONCURRENT_REQUESTS = 104;
+/**
+ * R-B3, R-N17: for so many requests at once an answer leaves money when the balance is small. More places make no answer shorter: with
+ * 104 counted here, a balance that held an answer of the usual length beside three others would hold only a short one.
+ */
+export const ANSWERS_SHARING_A_BALANCE = 4;
 /**
  * The most all API keys of an account together may take of the two limits above, so that a program (or a leaked key) never
  * leaves the owner without a chat: a quarter of the minute and one place always stay for sign-ins. Their account
  * operations and kept refusals are counted apart too.
  */
-export const API_KEYS_REQUESTS_PER_MINUTE = 45;
-export const API_KEYS_CONCURRENT_REQUESTS = 3;
+export const API_KEYS_REQUESTS_PER_MINUTE = 900;
+export const API_KEYS_CONCURRENT_REQUESTS = ACCOUNT_CONCURRENT_REQUESTS - 1;
 /**
  * The OpenAI libraries give up after 600 s without a byte and repeat the request twice, each a new charged one. An answer that is not
  * streamed sends none before it is whole, so it ends before that: this limit and then up to ABORT_READ_MAX_MS to read what the
@@ -152,9 +158,10 @@ export const ADMIN_AUTH_FAILURES_PER_MINUTE = 10;
 export const ADMIN_MAX_BODY = 65536;
 
 /** The gateway's own R-P7 refusals kept for R-G8/R-B7 replay (gateway.js keepOwnRefusal): overall and per account. One
- * entry is a code and a settlement (~0.5 KB on the heap): ≤ ~25 MB in all. */
-export const OWN_REFUSALS_MAX = 50_000;
-export const OWN_REFUSALS_PER_ACCOUNT = ACCOUNT_REQUESTS_PER_MINUTE * 12;
+ * entry is a code and a settlement (~0.5 KB on the heap): ≤ ~50 MB in all. An account: every place refused once in ten seconds
+ * (rate-limits.js BACKOFF_MIN_MS, the least an app is told to wait) through the replay window twice over. */
+export const OWN_REFUSALS_MAX = 100_000;
+export const OWN_REFUSALS_PER_ACCOUNT = ACCOUNT_CONCURRENT_REQUESTS * 60;
 /** Pictures (pictures.js), apart from the chat limits: one account's in a minute and at once, and everybody's at once. */
 export const PICTURES_PER_MINUTE = 10;
 export const PICTURES_CONCURRENT = 1;

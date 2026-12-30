@@ -126,7 +126,7 @@ export const STATUS_PATH = '/v1/status';
  *   /v1/attestation?code=1. Without it code=1 is ignored and the answer is v1, which is what G0 expects from a compose
  *   without a code label; a labelled compose then fails G0 (g0_code) and the release check (code_sha256 missing).
  */
-export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acceptedList, acceptedVersion = () => null, admin = null, codeSha256: given = null, web = null, acmeAccount = () => null, plainApi = null, bodies = createBodyBudget({ refused: (why) => gateway.bodyRefused(why) }) }) {
+export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acceptedList, acceptedVersion = () => null, admin = null, codeSha256: given = null, web = null, acmeAccount = () => null, plainApi = null, bodies = createBodyBudget({ refused: (why, where) => gateway.bodyRefused(why, where) }) }) {
   // A simulated quoter (tests, dev) without a given hash: the code hash its compose names. Never for a real quoter:
   // production (main.js) always passes the hash of its own /app.
   const codeSha256 = given ?? (quoter?.simulated === true ? quoter.simulatedCodeSha256 ?? null : null);
@@ -150,12 +150,14 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
       // By the name the TLS connection was made to, never by the Host header: a connection to another name cannot ask for
       // this API, and one to this name cannot reach the rest.
       const onPlain = plainApi !== null && req.socket?.idylName === plainApi.name;
+      // R-E1: a browser names the page's site by itself, a program does not
+      const where = onPlain ? 'api' : req.headers['sec-fetch-site'] !== undefined ? 'web' : 'app';
       if (onPlain) {
         // which key exchange this connection used, so that a customer can see whether it was post-quantum
         const kx = (req.socket.idylKeyExchange ??= keyExchangeOf(req.socket));
         if (kx) res.setHeader('x-idyl-key-exchange', kx);
       }
-      if (onPlain && (await plainApi.handle(req, res, url, { enter: (limit) => bodies.enter(req, peerOf(req.socket), limit), lastWord: bodies.lastWord }))) return;
+      if (onPlain && (await plainApi.handle(req, res, url, { enter: (limit) => bodies.enter(req, peerOf(req.socket), limit, where), lastWord: bodies.lastWord }))) return;
       const publicOnly = onPlain && !plainApi.hybridOnly;
       if (publicOnly && req.method !== 'GET') return json(res, 404, { code: 'not_found' });
       if (req.method === 'GET' && url.pathname === P.HTTP.ATTESTATION) {
@@ -182,7 +184,7 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
       }
       if (publicOnly) return json(res, 404, { code: 'not_found' });
       if (req.method === 'POST' && url.pathname === P.HTTP.SEALED) {
-        const place = bodies.enter(req, peerOf(req.socket), MAX_ENVELOPE_BYTES);
+        const place = bodies.enter(req, peerOf(req.socket), MAX_ENVELOPE_BYTES, where);
         try {
           const body = place.refuse ?? (await place.read());
           if (typeof body === 'string') {
@@ -191,6 +193,7 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
           }
           const sink = responseSink(res);
           sink.peer = peerOf(req.socket); // login.* rate limits only (login.js); never logged or stored
+          sink.where = where;
           return await gateway.handleSealed(body, sink);
         } finally {
           place.leave();

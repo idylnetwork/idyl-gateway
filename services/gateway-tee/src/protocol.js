@@ -95,7 +95,8 @@ const priv = (keys) => {
 
 /**
  * Open a sealed body with this boot's key. Returns one of
- *   { request, requestHash, writer }                a well-formed request; `writer` seals its answer frames
+ *   { request, requestHash, writer, nonce }         a well-formed request; `writer` seals its answer frames, `nonce` is what the first
+ *                                                   of them begins with (a part of it may go ahead: gateway.js frameWriter `waiting`)
  *   { refuse: code, writer }                         opened but malformed: answer sealed with one error frame
  *   { plain: code }                                  cannot be opened (reverify / bad_envelope)
  */
@@ -109,7 +110,8 @@ export function openEnvelope(keys, body) {
   if (kid !== keys.keyIdHex) return { plain: ERR.REVERIFY };
   try {
     const { request, answer, requestHash } = P.openRequest(body, { hpkeSecret: priv(keys).hpkeSecret });
-    return { request, requestHash, writer: P.createFrameWriter(answer) };
+    const nonce = randomBytes(P.RESPONSE_NONCE_BYTES);
+    return { request, requestHash, writer: P.createFrameWriter(answer, { responseNonce: nonce }), nonce };
   } catch (e) {
     if (e?.answer) return { refuse: e.code === ERR.UNKNOWN_OP ? ERR.UNKNOWN_OP : ERR.BAD_REQUEST, writer: P.createFrameWriter(e.answer) };
     return { plain: ERR.BAD_ENVELOPE };

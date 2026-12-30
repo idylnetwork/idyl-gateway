@@ -19,6 +19,8 @@
 //                  sets what is given, within the measured config's `pictures`. Off until switched on; kept in the ledger
 //   dictation      dictation in our apps (dictation.js): {} shows, { on } switches. Off until switched on; kept in the ledger
 //   captcha        captchas in our apps (captcha.js): {} shows, { on } switches. Off until switched on; kept in the ledger
+//   errors         how often people meet which error (error-counts.js, R-E1 to R-E6): {} fetches the counts of today and yesterday, { on }
+//                  switches the counting. Off until switched on; kept in the ledger
 //   sight          pictures as input (R-V6a, R-V15): {} shows for each route that sees who can send some and why not everybody, and how many
 //                  requests with pictures are not settled; { on, route_id, account_id } switches, for a route, an account, both or
 //                  everybody; { as_all: true, account_id }: that account as everybody again. Closed until switched on; kept in the ledger
@@ -80,7 +82,7 @@ import { captchaPayloadOk } from './captcha.js';
 import { PROVIDERS } from '../../provider-tee/src/constants.js';
 
 export const ADMIN_PATH = '/v1/admin';
-export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'door', 'pictures', 'dictation', 'captcha', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'door', 'pictures', 'dictation', 'captcha', 'errors', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
 /** Ledger refusal codes passed back to the operator (anything else is `internal`). */
 export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_key', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
 /** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
@@ -191,6 +193,9 @@ function plan(op, p) {
     case 'captcha':
       if (!captchaPayloadOk(p)) return null;
       return (_l, x) => x.captcha(p);
+    case 'errors':
+      if (!only('on') || (p.on !== undefined && typeof p.on !== 'boolean')) return null;
+      return (_l, x) => x.errors(p);
     case 'sight': // a scope only with a switch; never a switch meant by leaving `on` out; `as_all` is for one account, everywhere
       if (p.as_all !== undefined ? !(only('as_all', 'account_id') && p.as_all === true && p.account_id !== undefined) : !only('on', 'route_id', 'account_id') || (p.on === undefined ? Object.keys(p).length > 0 : typeof p.on !== 'boolean')) return null;
       if ((p.route_id !== undefined && !routeId(p.route_id)) || (p.account_id !== undefined && !(typeof p.account_id === 'string' && ACCOUNT_ID.test(p.account_id)))) return null;

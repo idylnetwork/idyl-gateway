@@ -21,6 +21,7 @@ export function createResponder({ out, requestId, model, stream, includeUsage, m
   let any = false; // the model said something
   let finish = null;
   let error = null; // a non-final error frame: its settlement follows
+  let wait = null; // ms, of a refusal that says how long to wait
   let settlement = null;
   let done = false;
   const indexes = new Map(); // tool call index → its place in `whole.calls`
@@ -89,7 +90,8 @@ export function createResponder({ out, requestId, model, stream, includeUsage, m
       return out.end();
     }
     const h = headers();
-    out.json(err.status, { 'x-request-id': requestId(), ...h, ...errorHeaders(err, { retryAfterSec: err.status === 429 ? h['retry-after'] ?? 5 : null }) }, body);
+    const after = h['retry-after'] ?? (wait ? Math.ceil(wait / 1000) : 5); // R-N18: the time the model's provider named
+    out.json(err.status, { 'x-request-id': requestId(), ...h, ...errorHeaders(err, { retryAfterSec: err.status === 429 ? after : null }) }, body);
   }
 
   function complete() {
@@ -124,7 +126,7 @@ export function createResponder({ out, requestId, model, stream, includeUsage, m
     frame(f) {
       if (done) return;
       if (f.t === 'data') return data(f.d);
-      if (f.t === 'error') { error = f.code; if (f.final) fail(f.code); return; }
+      if (f.t === 'error') { error = f.code; wait = f.retry_after_ms ?? null; if (f.final) fail(f.code); return; }
       if (f.t === 'settlement') settlement = f;
     },
     fail,

@@ -76,8 +76,9 @@ export function readJson(req, limit = MAX_BODY_BYTES, place = null) {
 /**
  * → handle(req, res, url, bodies?) → true when the path is part of the API (and is answered), else false.
  * bodies: { enter(limit) → place, lastWord } of the gateway's body-budget.js.
+ * refused(code): told of every error answered here, before `chat` took the request.
  */
-export function createApi({ models, authorize, chat, now = Date.now }) {
+export function createApi({ models, authorize, chat, refused = null, now = Date.now }) {
   return async function handle(req, res, url, bodies = null) {
     if (!url.pathname.startsWith(PREFIX)) return false;
     const path = url.pathname.slice(PREFIX.length).replace(/\/$/, '');
@@ -113,6 +114,7 @@ export function createApi({ models, authorize, chat, now = Date.now }) {
       });
     } catch (e) {
       const err = e instanceof ApiError ? e : errorOf('internal');
+      refused?.(err.code);
       if (res.headersSent) res.destroy();
       else if (place && !req.complete) bodies.lastWord(req, res, err.status, err.body(), errorHeaders(err)); // answered first, closed after
       else sendError(res, err, err.status === 413 ? { connection: 'close' } : {});

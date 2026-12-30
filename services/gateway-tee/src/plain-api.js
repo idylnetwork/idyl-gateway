@@ -40,6 +40,7 @@ export function createPlainApi({ gateway }) {
 
   return createApi({
     models: (key) => gateway.plainCatalog(key ? cred(key) : null),
+    refused: (code) => gateway.plainRefused?.(code),
     async authorize(key) {
       const code = await gateway.plainAuth(cred(key));
       if (code) throw errorOf(code, { topups: gateway.topupsNow() });

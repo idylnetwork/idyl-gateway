@@ -22,7 +22,7 @@ export const BODY_BUDGET = Object.freeze({
 /** The length a request announces; 0 when it has no body, null when it does not say (chunked). */
 const announced = (req) => (req.headers['transfer-encoding'] !== undefined ? null : Number(req.headers['content-length'] ?? 0));
 
-/** refused(why): told of every request that got `busy`: 'full' (the whole budget), 'sender' (its sender's or its /48's part), 'slow' (it came too slowly). */
+/** refused(why, where): told of every request that got `busy`, and the `where` it came with: 'full' (the whole budget), 'sender' (its sender's or its /48's part), 'slow' (it came too slowly). */
 export function createBodyBudget({ free = BODY_BUDGET.FREE_BYTES, total = BODY_BUDGET.TOTAL_BYTES, sender: most = BODY_BUDGET.SENDER_BYTES, net: netMost = BODY_BUDGET.NET_BYTES, paceBytes = BODY_BUDGET.PACE_BYTES, idleMs = BODY_BUDGET.IDLE_MS, wholeMs = BODY_BUDGET.WHOLE_MS, refused = () => {}, set = setTimeout, clear = clearTimeout } = {}) {
   let used = 0;
   const bySender = new Map();
@@ -60,14 +60,14 @@ export function createBodyBudget({ free = BODY_BUDGET.FREE_BYTES, total = BODY_B
    *   read()   the whole body (a Buffer), or a word: 'length' (no length announced, and over FREE_BYTES), 'large', 'late', 'gone'
    *   leave()  its bytes are gone: always called at the end, however it ended
    */
-  function enter(req, peer, limit) {
+  function enter(req, peer, limit, where = 'other') {
     const length = announced(req);
     if (length > limit) return { refuse: 'large', leave() {} };
     let place = length > free ? length : 0;
     const parts = place > 0 ? partsOf(peer) : null;
     const full = place > 0 && used + place > total;
     if (full || (place > 0 && [...parts].some(([key, max]) => (bySender.get(key) ?? 0) + place > max))) {
-      refused(full ? 'full' : 'sender');
+      refused(full ? 'full' : 'sender', where);
       return { refuse: 'busy', leave() {} };
     }
     if (place > 0) add(parts, place);
@@ -77,7 +77,7 @@ export function createBodyBudget({ free = BODY_BUDGET.FREE_BYTES, total = BODY_B
     let clock = null;
     const timed = place > 0;
     const late = () => {
-      refused('slow');
+      refused('slow', where);
       end('late');
     };
     const whole = timed ? set(late, wholeMs) : null;

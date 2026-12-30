@@ -17,7 +17,13 @@ export const CAPTCHA = Object.freeze({
   /** Longest value a service gives back (a reCAPTCHA token runs to a few thousand characters). */
   VALUE_MAX: 8192,
   /** The kinds of ours (R-CP2). */
-  KINDS: Object.freeze(['recaptcha-v2', 'recaptcha-v3', 'hcaptcha', 'turnstile', 'image']),
+  KINDS: Object.freeze(['recaptcha-v2', 'recaptcha-v3', 'hcaptcha', 'turnstile', 'geetest', 'funcaptcha', 'yandex', 'amazon', 'image', 'grid', 'click', 'rotate', 'drag']),
+  /** Those since v0.28: an older client's catalog is closed over the first five, so it gets no price of these. */
+  KINDS_28: Object.freeze(['geetest', 'funcaptcha', 'yandex', 'amazon', 'grid', 'click', 'rotate', 'drag']),
+  /** Kinds that are a picture alone, with no page and no sitekey (R-CP10): the service reads the picture it is given. */
+  PICTURE_KINDS: Object.freeze(['image', 'grid', 'click', 'rotate', 'drag']),
+  /** Fields a kind may need beside the sitekey, taken from the page (each a short string, or a small number). */
+  EXTRA_KEYS: Object.freeze(['invisible', 'version', 'challenge', 'apiServerSubdomain', 'apiSubdomain', 'data', 'apiDomain', 'iv', 'context', 'challengeScript', 'captchaScript', 'jsapiScript', 'rows', 'columns', 'comment', 'angle']),
 });
 
 const Image = (v, p) => {
@@ -25,16 +31,31 @@ const Image = (v, p) => {
   return T.b64()(v, p);
 };
 
+/** One extra field of a kind: a short string, a small number or a boolean, never enough room to smuggle a page in. */
+const Extra = (v, p) => {
+  if (typeof v === 'boolean' || (typeof v === 'string' ? v.length <= 512 : Number.isFinite(v))) return v;
+  throw new ProtocolError('bad_request', `${p}: a short string, a number or a boolean`);
+};
+
 /** The payload of op `captcha`. `kind` names what is being solved; the fields that go with it are checked by it. */
-export const CaptchaPayload = T.obj({
+const PayloadShape = T.obj({
   offering: T.nonEmpty(128),
   kind: T.oneOf(...CAPTCHA.KINDS),
-  websiteURL: T.nonEmpty(CAPTCHA.URL_MAX),
+  websiteURL: T.opt(T.nonEmpty(CAPTCHA.URL_MAX)), // a picture alone needs no page: it stands in no browser (R-CP10)
   websiteKey: T.opt(T.nonEmpty(CAPTCHA.SITEKEY_MAX)),
-  image: T.opt(Image),                 // kind 'image' only: the picture, base64
+  image: T.opt(Image),                 // a picture captcha's picture, base64 (a drag's background)
+  images: T.opt(T.arr(Image, 8)),      // kind 'drag' only: the pieces to carry, each a picture, in the order the service answers
   pageAction: T.opt(T.nonEmpty(128)),  // recaptcha-v3 only: the action the site named
+  extra: T.opt(T.obj(Object.fromEntries(CAPTCHA.EXTRA_KEYS.map((k) => [k, T.opt(Extra)])))), // what a kind needs beside the sitekey (geetest's challenge, amazon's iv and context…)
   max_price: T.opt(T.int(1)),
 });
+export const CaptchaPayload = (v, p) => {
+  PayloadShape(v, p);
+  const picture = CAPTCHA.PICTURE_KINDS.includes(v.kind);
+  if (!picture && v.websiteURL === undefined) throw new ProtocolError('bad_request', `${p}.websiteURL: needed for this kind`);
+  if (picture && v.image === undefined) throw new ProtocolError('bad_request', `${p}.image: needed for a picture`);
+  return v;
+};
 
 /** push(d) for the one data frame; end() → value. Throws bad_frame on anything else. */
 export function createCaptchaReader() {

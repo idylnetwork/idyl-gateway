@@ -41,6 +41,8 @@ export const Request = T.obj({
   op: T.oneOf(...Object.keys(OPS)),
   payload: T.any(),
   proto: T.opt(T.int(4, 1000)), // v0.4: the client's protocol minor version (absent: v0.3; no app below v0.3 is supported)
+  // v0.28 (R-E1): which app sent it, for the counts of errors. Only to a gateway that says `error_counts` in `limits`: an older one refuses the field.
+  client: T.opt(T.obj({ version: T.nonEmpty(16), system: T.nonEmpty(16) })),
 });
 /** The client's protocol minor version from a request (absent → PROTO_ASSUMED_WHEN_ABSENT). */
 export const requestProto = (r) => (Number.isSafeInteger(r?.proto) ? r.proto : PROTO_ASSUMED_WHEN_ABSENT);

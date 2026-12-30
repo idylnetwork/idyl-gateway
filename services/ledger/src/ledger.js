@@ -2003,6 +2003,18 @@ export class Ledger {
     return this.captcha();
   }
 
+  /** The operator's switch for the counts of errors (gateway, error-counts.js; R-E5a), or null while never set (then nothing is counted). */
+  errorCounts() {
+    return structuredClone(this.committed.error_counts ?? null);
+  }
+  async setErrorCounts(setting) {
+    if (typeof setting?.on !== 'boolean') throw new LedgerError('bad_request', 'error_counts');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const { seq } = this.#mutate((s) => { s.error_counts = { on: setting.on }; });
+    await this.#anchored(seq);
+    return this.errorCounts();
+  }
+
   /**
    * Notes that a take-back of this event was asked for in time, by the event `by`. The day's limit may let it wait beyond
    * TAKE_BACK_MAX_AGE_MS; it is then still allowed. No money moves here.

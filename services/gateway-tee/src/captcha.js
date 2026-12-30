@@ -29,7 +29,9 @@ export function captchaConfigProblem(config) {
   if ((Array.isArray(config.catalog) ? config.catalog : []).some((o) => o?.id === c.offering) || config.pictures?.offering === c.offering || config.dictation?.offering === c.offering) return bad('offering has the name of another one');
   if (typeof c.host !== 'string' || !HOST_RE.test(c.host)) return bad('host: a host name, such as api.2captcha.com');
   if (!only(c.price, [...CAPTCHA_PRICED_KINDS])) return bad(`price: { ${CAPTCHA_PRICED_KINDS.join(', ')} }, nothing else`);
-  if (!CAPTCHA_PRICED_KINDS.every((k) => Number.isSafeInteger(c.price[k]) && c.price[k] >= 1)) return bad('price: micro-USD for one captcha of each kind');
+  // a kind since v0.28 may be left out: it is not sold (R-C1). The first five stay: an older client reads no catalog without one of them.
+  const mayMiss = (k) => c.price[k] === undefined && P.CAPTCHA.KINDS_28.includes(k);
+  if (!CAPTCHA_PRICED_KINDS.every((k) => mayMiss(k) || (Number.isSafeInteger(c.price[k]) && c.price[k] >= 1))) return bad('price: micro-USD for one captcha of each kind');
   if (!tiersOk(c.tiers)) return bad('tiers: standard, fast or unrestricted, each once');
   if (!Number.isSafeInteger(c.per_task) || c.per_task < 1 || c.per_task > 64) return bad('per_task: 1 to 64');
   if (!Number.isSafeInteger(c.wait_seconds) || c.wait_seconds < 5 || c.wait_seconds > 300) return bad('wait_seconds: 5 to 300');
@@ -49,7 +51,7 @@ export function captchaOf(config, costPrices = null) {
   // sold below its cost is not sold; none left: off. No cost price of a kind: it is sold as asked (no check).
   const cost = (k) => (costPrices instanceof Map ? costPrices.get(`captcha:${k}`)?.price_out : costPrices?.[k]);
   const unused = CAPTCHA_PRICED_KINDS.filter((k) => { const c = cost(k); return Number.isSafeInteger(c) && asked[k] < c; }).map((k) => ({ kind: k, why: 'below_cost' }));
-  const price = Object.fromEntries(CAPTCHA_PRICED_KINDS.filter((k) => !unused.some((u) => u.kind === k)).map((k) => [k, asked[k]]));
+  const price = Object.fromEntries(CAPTCHA_PRICED_KINDS.filter((k) => asked[k] !== undefined && !unused.some((u) => u.kind === k)).map((k) => [k, asked[k]]));
   if (Object.keys(price).length === 0) return { off: 'below_cost', unused };
   // as pictures.js: the ledger's offering, kind 'captcha' (charged whole or not at all); price_out is the dearest
   // kind's price, the kind's own price goes with the reservation
@@ -63,26 +65,97 @@ export const captchaPayloadOk = (p) => only(p, ['on']) && (p.on === undefined ||
 /** The captcha service's task for a kind of ours. Our names, never the service's task types, leave the gateway. */
 export function captchaTask(payload) {
   const { kind, websiteURL, websiteKey, image, pageAction } = payload;
+  const extra = payload.extra && typeof payload.extra === 'object' ? payload.extra : {};
   switch (kind) {
     case 'recaptcha-v2':
-      return { type: 'RecaptchaV2TaskProxyless', websiteURL, websiteKey };
+      return { type: 'RecaptchaV2TaskProxyless', websiteURL, websiteKey, ...(extra.invisible === true ? { isInvisible: true } : {}) };
     case 'recaptcha-v3':
       return { type: 'RecaptchaV3TaskProxyless', websiteURL, websiteKey, minScore: 0.7, ...(pageAction ? { pageAction } : {}) };
     case 'hcaptcha':
       return { type: 'HCaptchaTaskProxyless', websiteURL, websiteKey };
     case 'turnstile':
       return { type: 'TurnstileTaskProxyless', websiteURL, websiteKey };
+    case 'geetest':
+      // GeeTest v4 carries its captcha_id instead of a gt/challenge pair (2captcha API v2, GeeTestTaskProxyless).
+      if (extra.version === 4) return { type: 'GeeTestTaskProxyless', websiteURL, version: 4, initParameters: { captcha_id: websiteKey } };
+      return {
+        type: 'GeeTestTaskProxyless',
+        websiteURL,
+        ...(websiteKey ? { gt: websiteKey } : {}),
+        ...(extra.challenge ? { challenge: extra.challenge } : {}),
+        ...(extra.apiServerSubdomain ? { geetestApiServerSubdomain: extra.apiServerSubdomain } : {}),
+      };
+    case 'funcaptcha':
+      return { type: 'FunCaptchaTaskProxyless', websiteURL, websitePublicKey: websiteKey, ...(extra.apiSubdomain ? { funcaptchaApiJSSubdomain: extra.apiSubdomain } : {}), ...(extra.data ? { data: extra.data } : {}) };
+    case 'yandex':
+      return { type: 'YandexSmartCaptchaTaskProxyless', websiteURL, websiteKey, ...(extra.apiDomain ? { apiDomain: extra.apiDomain } : {}) };
+    case 'amazon':
+      // Amazon WAF: key, iv and context come from the page itself; context is required for the challenge_script form.
+      if (extra.iv && extra.context) {
+        return { type: 'AmazonTaskProxyless', websiteURL, websiteKey, iv: extra.iv, context: extra.context, ...(extra.challengeScript ? { challengeScript: extra.challengeScript } : {}), ...(extra.captchaScript ? { captchaScript: extra.captchaScript } : {}) };
+      }
+      return { type: 'AmazonTaskProxyless', websiteURL, websiteKey, ...(extra.jsapiScript ? { jsapiScript: extra.jsapiScript } : {}) };
     case 'image':
       return { type: 'ImageToTextTask', body: image };
+    case 'grid':
+      // A picture cut into a grid (a reCAPTCHA quiz of 9 tiles, a FunCaptcha grid): the service names the cells, the app
+      // clicks them. comment is the instruction the page shows, which the service needs.
+      return {
+        type: 'GridTask',
+        body: image,
+        ...(Number.isInteger(extra.rows) && extra.rows > 0 ? { rows: extra.rows } : {}),
+        ...(Number.isInteger(extra.columns) && extra.columns > 0 ? { columns: extra.columns } : {}),
+        ...(typeof extra.comment === 'string' && extra.comment ? { comment: extra.comment } : {}),
+      };
+    case 'click':
+      // "Click where the … is": the service names the places on the picture (CoordinatesTask).
+      return { type: 'CoordinatesTask', body: image, ...(typeof extra.comment === 'string' && extra.comment ? { comment: extra.comment } : {}) };
+    case 'rotate':
+      // Turn a picture to where it belongs: the service answers the angle (RotateTask), in degrees, clockwise.
+      return { type: 'RotateTask', body: image, ...(Number.isFinite(extra.angle) && extra.angle > 0 ? { angle: extra.angle } : {}), ...(typeof extra.comment === 'string' && extra.comment ? { comment: extra.comment } : {}) };
+    case 'drag':
+      // Carry the pieces onto the background (DragAndDropTask): the background is the picture, the pieces travel with
+      // `images`, in the order the service answers for them.
+      return { type: 'DragAndDropTask', background: image, images: Array.isArray(payload.images) ? payload.images : [], ...(typeof extra.comment === 'string' && extra.comment ? { comment: extra.comment } : {}) };
     default:
       return null;
   }
 }
 
-/** The value a ready answer carries: a token (reCAPTCHA, hCaptcha, Turnstile), or the text of a picture. */
-export function captchaValueOf(solution) {
+/**
+ * The value a ready answer carries, and what a kind's answer may carry besides it: a token (reCAPTCHA, hCaptcha,
+ * Turnstile, Yandex, Amazon), the text of a picture, or GeeTest's own three strings, which the page's widget needs all of.
+ */
+export function captchaValueOf(solution, kind = null) {
+  if (solution && typeof solution === 'object') {
+    // GeeTest v3 answers with three strings, v4 with five (lot_number, captcha_output, pass_token, gen_time): the
+    // page's own script posts all of them, so all of them go on as JSON.
+    if (kind === 'geetest' || (solution.challenge && solution.validate && solution.seccode) || (solution.lot_number && solution.pass_token && solution.captcha_output)) {
+      const keys = ['challenge', 'validate', 'seccode', 'captcha_id', 'lot_number', 'pass_token', 'gen_time', 'captcha_output'];
+      const got = {};
+      for (const k of keys) if (typeof solution[k] === 'string' && solution[k].length > 0) got[k] = solution[k];
+      if (got.lot_number && got.pass_token && got.captcha_output) return JSON.stringify(got);
+      if (got.challenge && got.validate && got.seccode) return JSON.stringify({ challenge: got.challenge, validate: got.validate, seccode: got.seccode });
+    }
+  }
   const v = solution?.token ?? solution?.gRecaptchaResponse ?? solution?.text;
-  return typeof v === 'string' && v.length > 0 && v.length <= P.CAPTCHA.VALUE_MAX ? v : null;
+  if (typeof v === 'string' && v.length > 0 && v.length <= P.CAPTCHA.VALUE_MAX) return v;
+  // A grid's answer is the numbers of the cells (1 is the top left one, counting along each row), carried as JSON.
+  if (Array.isArray(solution?.click) && solution.click.length > 0 && solution.click.every((n) => Number.isInteger(n) && n > 0 && n <= 1000)) return JSON.stringify({ click: solution.click });
+  // A picture to turn (RotateTask): the angle the service names, in degrees, clockwise.
+  if (kind === 'rotate' && Number.isFinite(solution?.rotate)) return JSON.stringify({ angle: Math.round(((solution.rotate % 360) + 360) % 360) });
+  // Pieces carried onto a background (DragAndDropTask): one place for each piece, in the order they were sent; null is
+  // a piece that stays where it is (2captcha's own meaning: not moved, never the corner).
+  if (kind === 'drag' && Array.isArray(solution?.coordinates) && solution.coordinates.length > 0) {
+    const places = solution.coordinates.map((p) => (p && Number.isFinite(p.x) && Number.isFinite(p.y) ? { x: Math.round(p.x), y: Math.round(p.y) } : null));
+    if (places.some(Boolean)) return JSON.stringify({ drag: places });
+  }
+  // Places on a picture (CoordinatesTask): as they are, x and y in the picture's own points.
+  if (Array.isArray(solution?.coordinates) && solution.coordinates.length > 0) {
+    const pts = solution.coordinates.filter((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y)).map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
+    if (pts.length) return JSON.stringify({ points: pts });
+  }
+  return null;
 }
 
 const fail = (code, why = code) => Object.assign(new Error(why), { code });
@@ -145,7 +218,7 @@ export async function solveAtService({ host, key, payload, signal, waitMs, post 
       const got = await post(host, '/getTaskResult', { clientKey: key, taskId }, { signal });
       if (got?.errorId) throw fail(codeOf(got.errorCode), got.errorCode ?? 'getTaskResult');
       if (got?.status === 'ready') {
-        const value = captchaValueOf(got.solution);
+        const value = captchaValueOf(got.solution, payload.kind);
         if (!value) throw fail('captcha_service', 'no value');
         return { value, taskId: String(taskId) };
       }

@@ -16,13 +16,17 @@
 //   given time shorter than the step the run has reached gives way to it, so a price never moves every few seconds. A run
 //   ends after RUN_QUIET_MS without a back-off; an answer in between does not end it. Alert `provider_rate_limited`.
 // One account should not move a model's price for the others. On any 429, whoever received it, the key's use of that model
-//   in the last minute is looked at: an account with more than half of it (requests or input tokens, from HEAVY_REQUESTS
-//   or HEAVY_INPUT_TOKENS up) is heavy, and stays so for RUN_QUIET_MS after its last 429 whenever it sent anything in that
-//   minute. Then only that account waits: it takes the offering's next route at its
+//   in the last minute is looked at, and what still runs there (R-N18, 2026-12-29: a provider may limit either, and long requests
+//   run on for minutes): an account with more than half of the one (requests or input tokens, from HEAVY_REQUESTS or
+//   HEAVY_INPUT_TOKENS up) or of the other (from HEAVY_REQUESTS up) is heavy, and stays so for RUN_QUIET_MS after its last 429 whenever
+//   it sent anything in that minute. Then only that account waits: it takes the offering's next route at its
 //   shown price meanwhile (api.js rateLimited), and nobody else's price moves. While it waits, a 429 to a request sent before
-//   its wait began is part of the same burst; one to a later request means the limit holds without it, and the key backs
+//   its wait began is part of the same burst; one to a later request means that nobody gets through for now, and the key backs
 //   off. So this makes it harder for one account to move a price, not impossible. It sits under the gateway's own
 //   per-account limits (requests a minute, at once).
+// Sub-agents run into a limit per minute all day (R-N18): a time the provider named is then kept to and does not grow with the
+//   run, for the heavy account and, while that one waits, for the key. The heavy account goes OTHERS_FIRST_MS behind it, so that the
+//   others take their part of the new minute before it. retryAfterMs is that time for one account, as its app is told it.
 // remaining = 0   → the same: a heavy account waits until the given reset (capped likewise); with none, or when it comes
 //   again while that one waits, the key backs off for every model until the reset.
 // remaining ≤ 10 % of the limit → alert `provider_quota_low` {provider, key_id, kind, remaining, limit, reset_ms},
@@ -37,6 +41,7 @@ export const RUN_QUIET_MS = 10 * 60_000;
 export const HEAVY_WINDOW_MS = 60_000;
 export const HEAVY_REQUESTS = 10;
 export const HEAVY_INPUT_TOKENS = 500_000;
+export const OTHERS_FIRST_MS = 5_000;
 const SENT_MAX = 20_000; // requests remembered per key and model
 export const QUOTA_LOW_RATIO = 0.1;
 export const QUOTA_OK_RATIO = 0.2;
@@ -104,12 +109,12 @@ export function readLimits(headers, now = Date.now()) {
 }
 
 export function createKeyLimits({ now = Date.now, onAlert = () => {} } = {}) {
-  const keys = new Map(); // `${provider}|${keyId}` → { until, requests, tokens, low: Set(kind), routes: Map(route → run), sent: Map(route → [{ at, account, tokens }]) }
-  const newRun = () => ({ fails: 0, until: 0, alertedAt: null, own: new Map() }); // own: account → run (and `from`, when its wait began), for a heavy account
+  const keys = new Map(); // `${provider}|${keyId}` → { until, requests, tokens, low: Set(kind), routes: Map(route → run), sent: Map(route → [{ at, account, tokens }]), running: Map(route → Map(account → n)) }
+  const newRun = () => ({ fails: 0, until: 0, named: 0, alertedAt: null, own: new Map() }); // named: when the provider takes requests again; own: account → run (and `from`, when its wait began), for a heavy account
   const get = (p, k) => {
     const id = `${p}|${k}`;
     let s = keys.get(id);
-    if (!s) keys.set(id, (s = { until: 0, requests: null, tokens: null, low: new Set(), routes: new Map(), sent: new Map() }));
+    if (!s) keys.set(id, (s = { until: 0, requests: null, tokens: null, low: new Set(), routes: new Map(), sent: new Map(), running: new Map() }));
     return s;
   };
   const runOf = (map, id) => {
@@ -124,6 +129,14 @@ export function createKeyLimits({ now = Date.now, onAlert = () => {} } = {}) {
       /* monitoring never breaks a request */
     }
   };
+  /** The account more than half of what runs there now belongs to, or null. */
+  function mostRunning(s, route) {
+    const running = s.running.get(route) ?? new Map();
+    let all = 0;
+    for (const n of running.values()) all += n;
+    for (const [account, n] of running) if (n >= HEAVY_REQUESTS && n * 2 > all) return { account, n };
+    return null;
+  }
   /** The account that fills this key's use of the model now (see the header), or null. */
   function heavyOf(s, route, t) {
     const use = new Map(); // account → { n, tokens }
@@ -136,7 +149,9 @@ export function createKeyLimits({ now = Date.now, onAlert = () => {} } = {}) {
       n++;
       tokens += x.tokens;
     }
-    for (const [a, u] of use) if ((u.n >= HEAVY_REQUESTS && u.n * 2 > n) || (u.tokens >= HEAVY_INPUT_TOKENS && u.tokens * 2 > tokens)) return a;
+    const long = mostRunning(s, route);
+    for (const [a, u] of use) if ((u.n >= HEAVY_REQUESTS && u.n * 2 > n) || (u.tokens >= HEAVY_INPUT_TOKENS && u.tokens * 2 > tokens)) return long && long.n > u.n ? long.account : a;
+    if (long) return long.account;
     const own = s.routes.get(route)?.own ?? new Map();
     const known = [...own].filter(([a, r]) => use.has(a) && t - r.until <= RUN_QUIET_MS); // heavy a moment ago
     return known.sort((x, y) => use.get(y[0]).n - use.get(x[0]).n)[0]?.[0] ?? null;
@@ -152,21 +167,22 @@ export function createKeyLimits({ now = Date.now, onAlert = () => {} } = {}) {
     for (const [a, r] of run.own) if (t - r.until > RUN_QUIET_MS) run.own.delete(a);
     const own = runOf(run.own, account);
     own.from = t;
-    backOff(own, given, t);
+    backOff(own, given, t, { kept: true, behind: OTHERS_FIRST_MS });
     return true;
   }
-  /** One back-off of a run. → its length, or null when one was running already (concurrent 429s count once). */
-  function backOff(run, given, t) {
+  /** One back-off of a run. → its length, or null when one was running already (concurrent 429s count once). kept: a given time is not outgrown by the run. */
+  function backOff(run, given, t, { kept = false, behind = 0 } = {}) {
     const fresh = run.until <= t;
+    const exact = kept && given !== null;
     if (fresh && t - run.until > RUN_QUIET_MS) run.fails = 0;
-    if (fresh) run.fails++;
-    const step = Math.min(BACKOFF_MIN_MS * 2 ** Math.min(run.fails - 1, 20), BACKOFF_DEFAULT_MAX_MS);
-    const wait = given === null ? step : Math.min(Math.max(given, step), BACKOFF_MAX_MS);
+    if (fresh && !exact) run.fails++;
+    const step = exact ? BACKOFF_MIN_MS : Math.min(BACKOFF_MIN_MS * 2 ** Math.min(Math.max(run.fails, 1) - 1, 20), BACKOFF_DEFAULT_MAX_MS);
+    const wait = (given === null ? step : Math.min(Math.max(given, step), BACKOFF_MAX_MS)) + behind;
     run.until = Math.max(run.until, t + wait);
     return fresh ? wait : null;
   }
   return {
-    /** A request goes to the provider on this key. */
+    /** A request goes to the provider on this key. → to be called when it has ended, in whatever way (R-N18). */
     sent(provider, keyId, route, account, tokens = 0) {
       const s = get(provider, keyId);
       const t = now();
@@ -174,6 +190,17 @@ export function createKeyLimits({ now = Date.now, onAlert = () => {} } = {}) {
       if (!list) s.sent.set(route, (list = []));
       while (list.length > 0 && (t - list[0].at >= HEAVY_WINDOW_MS || list.length >= SENT_MAX)) list.shift();
       list.push({ at: t, account, tokens: Number.isSafeInteger(tokens) && tokens > 0 ? tokens : 0 });
+      let running = s.running.get(route);
+      if (!running) s.running.set(route, (running = new Map()));
+      running.set(account, (running.get(account) ?? 0) + 1);
+      let runs = true;
+      return () => {
+        if (!runs) return;
+        runs = false;
+        const n = running.get(account) - 1;
+        if (n > 0) running.set(account, n);
+        else running.delete(account);
+      };
     },
     /** The provider answered a request on this key (any status) with these headers. sentAt: when that request was sent. */
     observe(provider, keyId, { status, headers } = {}, { route = '', sentAt } = {}) {
@@ -195,9 +222,10 @@ export function createKeyLimits({ now = Date.now, onAlert = () => {} } = {}) {
       if (status === 429) {
         const resets = ['requests', 'tokens'].map((k) => lim[k]).filter((q) => q?.remaining === 0 && q.reset_ms != null).map((q) => q.reset_ms);
         const given = lim.retry_after_ms ?? (resets.length > 0 ? Math.max(...resets) : null);
-        if (putOnHeavy(s, route, given, t, sentAt)) return;
         const run = runOf(s.routes, route);
-        const wait = backOff(run, given, t);
+        run.named = Math.max(run.named, t + Math.min(Math.max(given ?? 0, BACKOFF_MIN_MS), BACKOFF_MAX_MS));
+        if (putOnHeavy(s, route, given, t, sentAt)) return;
+        const wait = backOff(run, given, t, { kept: [...run.own.values()].some((r) => r.until > t) });
         // once when a run starts, then at most once per BACKOFF_MAX_MS while it lasts
         if (wait !== null && (run.fails === 1 || t - (run.alertedAt ?? -Infinity) >= BACKOFF_MAX_MS)) {
           run.alertedAt = t;
@@ -219,6 +247,14 @@ export function createKeyLimits({ now = Date.now, onAlert = () => {} } = {}) {
     ownWaitUntil(provider, keyId, route, account) {
       const until = keys.get(`${provider}|${keyId}`)?.routes.get(route)?.own.get(account)?.until ?? 0;
       return until > now() ? until : 0;
+    },
+    /** How long this account's next request should wait (R-N18), or null when nothing is known that speaks against sending it now. */
+    retryAfterMs(provider, keyId, route, account) {
+      const s = keys.get(`${provider}|${keyId}`);
+      const run = s?.routes.get(route);
+      const t = now();
+      const until = Math.max(s?.until ?? 0, run?.until ?? 0, run?.own.get(account)?.until ?? 0);
+      return until > t ? until - t : run?.named > t ? run.named - t : null;
     },
     /** Health: what the provider last said about this key, and the longest back-off running on it. */
     describe(provider, keyId) {

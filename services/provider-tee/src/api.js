@@ -14,6 +14,7 @@
 //                                    rate_limited {0,0} before the POST while the key backs off (R-P7, rate-limits.js)
 //                                    key_id given and no longer the account's key → 'rejected' {0,0} before the POST
 //   ownFailures(route, account_id) → whether this account's own requests keep failing there: it takes another route, if one passes
+//   retryAfterMs(route, account_id) → how long that account's next request there should wait after a provider's limit, or null (R-N18)
 //   rateLimited(route, account_id?) → whether new requests should take another route now (R-P7); no account: the open catalog
 //   countInput(route, request)    → integer upper bound (R-B1)
 //   countInputAtLeast(request, enough) → integer lower bound, counted up to `enough` (synchronous)
@@ -853,6 +854,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         slowly.release(claim, { forwarded: false });
         throw Object.assign(new ProviderError('unavailable', NOTHING_BILLED), { key_id: key.id });
       }
+      let ended = null; // R-N18: says that this request runs no more
       const rec = { claim, slowly, own: mine, settled: false }; // the gateway reports a first-token timeout by this request's signal
       const verdict = () => {
         if (rec.settled) return;
@@ -877,7 +879,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         }
         const sent = { seq: ++authSeq, at: now() }; // an answer counts from when its request was sent (keyAuthFailed)
         let responded = false;
-        if (payer !== undefined) keyLimits.sent(route.provider, key.id, route.id, payer, opts.input_tokens);
+        if (payer !== undefined) ended = keyLimits.sent(route.provider, key.id, route.id, payer, opts.input_tokens);
         /**
          * The one POST, on this session, or on the next one when this one was over before a byte was sent (connecting took too long,
          * or a long request needs more time than was left). R-P1 holds: what was refused here never left.
@@ -1017,6 +1019,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         }
         if (!rec.settled) ((rec.settled = true), slowly.release(claim, { forwarded: true }));
         balances.release(pay);
+        ended?.();
       }
     })();
   }
@@ -1235,6 +1238,12 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       const ids = typeof accountId === 'string' ? [pool.keyIdFor(accountId)] : pool.describe().key_ids.filter((k) => k.in_use && !k.banned && !k.gone).map((k) => k.id);
       if (every) return ids.length > 0 && ids.every((id) => keyLimits.blockedUntil(r.provider, id, r.id) > 0); // the public status: is anybody served?
       return ids.some((id) => id && (keyLimits.blockedUntil(r.provider, id, r.id) > 0 || (typeof accountId === 'string' && keyLimits.ownWaitUntil(r.provider, id, r.id, accountId) > 0)));
+    },
+    /** R-N18: how long this account's next request to this route should wait after a provider's limit, ms, or null: nothing is known. */
+    retryAfterMs(routeArg, accountId) {
+      const r = routes.get(routeArg?.id);
+      const id = r && typeof accountId === 'string' ? keyPools.get(r.provider)?.keyIdFor(accountId) : null;
+      return id ? keyLimits.retryAfterMs(r.provider, id, r.id, accountId) : null;
     },
     /** Whether this account's own requests keep failing on this route (own-failures.js): it takes another one, if one passes. */
     ownFailures: (routeArg, accountId, { sight = false } = {}) => typeof accountId === 'string' && routes.has(routeArg?.id) && (sight ? ownSight : own).away(routeArg.id, sourceOf(accountId)),

@@ -415,6 +415,7 @@ async function boot() {
         if (!captcha) throw Object.assign(new Error('no captcha'), { code: 'no_captcha' });
         return captcha.admin(p);
       },
+      errors: (p) => gateway.errorCounts.admin(p), // R-E6
       sight: sightOp(ledger, providers), // pictures as input (R-V15)
       ...providerOps(providers, pics?.spec ? pics : null, speech?.spec ? speech : null), // R-K1 clearReview, E6/R-P4 banKey: provider-tee's calls (admin.js)
       ...recovery(null, () => ({ n: ledger.n, hash: ledger.committedHash })), // export default: the anchored head; recoveryInfo, snapshotList, snapshotExport (the rest refuse: not_in_maintenance)

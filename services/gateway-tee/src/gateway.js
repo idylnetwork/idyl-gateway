@@ -31,6 +31,7 @@ import {
   FRAME_BATCH_MS,
   ACCOUNT_REQUESTS_PER_MINUTE,
   ACCOUNT_CONCURRENT_REQUESTS,
+  ANSWERS_SHARING_A_BALANCE,
   DICTATION_LENGTH_MAX_S,
   REPLAY_CACHE_MAX,
   REPLAY_CACHE_MAX_BYTES,
@@ -65,6 +66,7 @@ import { createFastCheck } from './fast.js';
 import { blameOf, recordingOf } from './dictation.js';
 import { acceptedOf } from './terms.js';
 import { pictureIn } from './open.js';
+import { createErrorCounts } from './error-counts.js';
 
 const PROOFS = new Set(['valid', 'invalid', 'missing', 'channel_only']); // values a complete answer may carry (R-K1)
 const sha256hex = (b) => createHash('sha256').update(b).digest('hex');
@@ -192,16 +194,20 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     opsSeenMax: OPS_SEEN_MAX,
     loginSeenMax: LOGIN_SEEN_MAX,
     ownRefusalsMax: OWN_REFUSALS_MAX,
+    ownRefusalsPerAccount: OWN_REFUSALS_PER_ACCOUNT,
+    requestsPerMinute: ACCOUNT_REQUESTS_PER_MINUTE,
+    keysRequestsPerMinute: API_KEYS_REQUESTS_PER_MINUTE,
     replayCacheMax: REPLAY_CACHE_MAX,
     ...timing,
   };
   const counters = given ?? createCounters();
   const log = createLogger(logWrite, { offerings: [...catalog.keys()] });
-  const limiter = RateLimiter.perMinute(ACCOUNT_REQUESTS_PER_MINUTE, undefined, { now });
+  const errorCounts = createErrorCounts({ ledger, offers: (id) => catalog.has(id), now }); // R-E3
+  const limiter = RateLimiter.perMinute(t.requestsPerMinute, undefined, { now });
   const opsLimiter = RateLimiter.perMinute(ACCOUNT_OPS_PER_MINUTE, undefined, { now });
   const concurrent = new Map(); // account id → in-flight count (R-P7)
   // R-P7: what an account's API keys may take together of those two (constants.js), and their own share of the rest
-  const keysLimiter = RateLimiter.perMinute(API_KEYS_REQUESTS_PER_MINUTE, undefined, { now });
+  const keysLimiter = RateLimiter.perMinute(t.keysRequestsPerMinute, undefined, { now });
   const keysConcurrent = new Map();
   const shareOf = (account) => (account.via === 'api_key' ? `${account.id}/keys` : account.id);
   const count = (map, id, by) => {
@@ -397,12 +403,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       counters.inc('refused', opened.plain);
       if (opened.plain === ERR.REVERIFY) counters.inc('replays_refused', opened.plain);
       counters.inc('ended', S.Refused);
+      // R-E3; not REVERIFY: after every restart an app checks the gateway again and sends the same request, and nobody notices
+      if (opened.plain !== ERR.REVERIFY) errorCounts.saw({ kind: opened.plain, op: 'none', where: sink.where });
       onEnd(null, fsm.state, fsm.path, sink);
       return sink.plain(plainError(opened.plain));
     }
     const ctx = {
       fsm,
-      out: frameWriter(opened.writer, sink, t.batch),
+      out: frameWriter(opened.writer, sink, t.batch, opened.nonce),
       sink,
       request: opened.request,
       requestHash: opened.requestHash,
@@ -516,6 +524,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const answer = P.ANSWER_OPS.includes(ctx.request.op);
     if (shut() && answer) {
       counters.inc('draining_refused');
+      met(ctx, ERR.DRAINING);
       fsm.to(S.Refused);
       counters.inc('ended', S.Refused);
       sink.plain(plainError(ERR.DRAINING));
@@ -562,6 +571,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
     }
     const account = { id: auth.account_id, api_key_id: auth.api_key_id ?? null, via: request.cred?.kind, ...routingOf(auth) };
+    ctx.accountId = account.id;
 
     // a picture or a recording: { of: its module, run }, only in our own apps, never with an API key
     const piece = { image: { of: pictures, run: runPicture }, transcribe: { of: dictation, run: runDictation }, captcha: { of: captcha, run: runCaptcha } }[request.op] ?? null;
@@ -707,6 +717,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       };
       if (ctx.noPlace || ownBlocked(account, request.issued_at) || (concurrent.get(account.id) || 0) > ACCOUNT_CONCURRENT_REQUESTS || !(ctx.rate = take()).ok) {
         if (ctx.info) ctx.info.rate = ctx.rate ?? null;
+        if (ctx.rate?.ok === false) ctx.retryAfterMs = ctx.rate.retryAfterSec * 1000; // R-N18; no place free: nobody knows when
         return refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
       }
       if (ctx.info) ctx.info.rate = ctx.rate;
@@ -766,17 +777,31 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         if (ctx.info) Object.assign(ctx.info, { param: `messages[${large.message}].content[${large.part}]`, why: 'side', side });
         return refuseEarly(ctx, ERR.PICTURE_REFUSED);
       }
-      if (!route && sight && !pick({}) && pick({ blocked: null })) return refuseUnreserved(ctx, account, ERR.RATE_LIMITED); // it sees, and waits out a provider's limit (R-P7)
+      // R-N18: how long until this account's next request for this model has a provider again, at no more than `ceiling`: the least of its
+      // routes' waits; null when one of them would take it now, or nothing is known.
+      const waitOf = (ceiling, more = { params }) => {
+        const ways = offering.routes.map((id) => pick({ ...more, ceiling, blocked: (o, r, a) => { const why = r.id === id ? (choice.blocked?.(o, r, a) ?? null) : 'no'; return why === 'rate_limited' ? null : why; } })).filter(Boolean);
+        const waits = ways.map((r) => providers.retryAfterMs?.(r, account.id) ?? null);
+        return waits.length === 0 || waits.includes(null) ? null : Math.min(...waits);
+      };
+      const limited = (more) => {
+        ctx.retryAfterMs = waitOf(payload.max_price ?? null, more);
+        return refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
+      };
+      if (!route && sight && !pick({}) && pick({ blocked: null })) return limited({}); // it sees, and waits out a provider's limit (R-P7)
       // a field no route takes at this price (provider-tee: refused_params): said before anything is reserved
       if (!route && params.length > 0 && pick({})) {
-        if (pick({ params, blocked: null })) return refuseUnreserved(ctx, account, ERR.RATE_LIMITED); // the route that takes it waits out a provider's limit (R-P7)
+        if (pick({ params, blocked: null })) return limited(); // the route that takes it waits out a provider's limit (R-P7)
         if (ctx.info) ctx.info.param = params.find((p) => !pick({ params: [p] })) ?? params[0];
         return refuseEarly(ctx, ERR.BAD_REQUEST);
       }
       const price = route ? priceOf(offering, route.id) : shown;
+      ctx.waitMs = () => waitOf(payload.max_price ?? price);
       // v0.13 max_price: the highest price the client accepts, e.g. the one its page still shows. Above it: refused before
       // anything is reserved, at no charge.
       if (payload.max_price && dearer(price, payload.max_price)) return refuseEarly(ctx, ERR.PRICE_CHANGED);
+      // R-P7: a route is up, but each waits after a provider's 429: said before anything is held. R-N18: sub-agents meet this all day.
+      if (!route && rateLimitedOnly(offering, routes, account, choice)) return limited();
       // R-P7: where this request goes when `first` refuses it before a word and unbilled: a route that passes all `first` had to pass,
       // up to `ceiling`. max_price is the yes to its price; it never makes an answer of the first route dearer (`shown` above).
       const nextRoute = (first, ceiling) => pick({ params, ceiling, blocked: (o, r, a) => (r.id === first.id || tooLongFor(r) ? 'no' : (choice.blocked?.(o, r, a) ?? null)) });
@@ -803,7 +828,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       const added = isOpen ? OPEN_ADDED_INPUT : 0;
       const fitted = (r) => fitWindow(length, { window: r?.context_window ?? largest, bound: inputTokens + added, about: () => countAbout(r ?? offering.routes.map((id) => routes.get(id)).find(mayServe), probe, inputTokens) + added, atLeast: (enough) => atLeast(probe, enough) });
       const { first: max_tokens, then } = fitted(route);
-      const fitOf = (most) => ({ least: length.least, usual: Math.min(length.usual, most), shared: length.shared, places: ACCOUNT_CONCURRENT_REQUESTS });
+      const fitOf = (most) => ({ least: length.least, usual: Math.min(length.usual, most), shared: length.shared, places: ANSWERS_SHARING_A_BALANCE });
       const res = await reserve(ctx, account, {
         offering_id: offering.id,
         input_tokens: inputTokens + added, // held only: our own count of an answer has none of it (R-B2)
@@ -825,8 +850,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
 
       // RouteCheck: the route picked above, then G4 by provider-tee, bounded and raced with a client disconnect.
       fsm.to(S.RouteCheck);
-      // R-P7: a route is up, but each waits after a provider's 429
-      if (!route) return refuseReserved(ctx, rateLimitedOnly(offering, routes, account, choice) ? ERR.RATE_LIMITED : ERR.NO_ROUTE);
+      if (!route) return refuseReserved(ctx, ERR.NO_ROUTE);
       const upstream = upstreamOf(route, res.max_tokens);
       let enclaves = null;
       try {
@@ -1165,6 +1189,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
                 ? ERR.INTERNAL // no protocol code for "client gone"; nobody reads this frame
                 : refusedCode(refusal);
       if (refusal && !cutReason) counters.inc('chat_refusal', refusal);
+      if (refusal && code === refusedCode(refusal)) ctx.refusedFor = refusal; // R-E3: the more exact word, counted for this request
+      if (code === ERR.RATE_LIMITED) ctx.retryAfterMs = ctx.waitMs?.() ?? null; // R-N18
       fsm.to(S.Refused);
       // Section 4/7: "charge = what the provider billed (usually 0)"; R-B0. The provider's report; else, if it
       // generated tokens, our count (R-B2); else {0,0}.
@@ -1533,7 +1559,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
    * differences.
    *   - No provider route and no enclave: the captcha service is called by the gateway itself (captcha.js). The
    *     evidence is the gateway's own (grade open: nothing of a provider is proven here).
-   *   - The gateway waits for the service within this call (5 to `wait_seconds`): the answer carries the value in one
+   *   - The gateway waits for the service within this call (5 to `wait_seconds`) and shows every ALIVE_INTERVAL_MS that it does (R-CP3,
+   *     2026-12-29): the apps give up after 90 s without the headers of an answer. The answer carries the value in one
    *     data frame. A Stop that ends the connection before a value is here leaves it finished and paid for one that
    *     comes (as a picture); a value that came is always charged.
    *   - A captcha the service could not solve (ERROR_CAPTCHA_UNSOLVABLE) or a fault of the service: refused after
@@ -1585,11 +1612,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       ledger.markForwarded(requestId, { route_id: 'captcha', provider: 'captcha' });
       let solved;
       let why = null;
+      const aliveTimer = setInterval(out.waiting, t.alive);
       try {
         solved = await bounded(() => captcha.solve(payload, ac.signal), captcha.spec.wait_seconds * 1000 + 5_000, ac.signal);
       } catch (e) {
         solved = null;
         why = e?.code ?? 'captcha_service';
+      } finally {
+        clearInterval(aliveTimer);
       }
       if (!solved) {
         captcha.noteFailed?.();
@@ -1672,6 +1702,17 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   // ------------------------------------------------------------------------------------------------------
   // Ends. Frame sequences follow idyl-protocol frames.js (createSequenceChecker); tests check every answer.
 
+  /**
+   * R-E3: this request met an error; counted once, whatever follows. Not when the client is gone: somebody who presses Stop
+   * and a lost connection look the same here, and the app counts the second (R-E4).
+   */
+  function met(ctx, kind) {
+    if (ctx.met || ctx.sink?.closed) return;
+    ctx.met = true;
+    const { op, payload, client, cred } = ctx.request ?? {};
+    errorCounts.saw({ kind, op: op ?? 'none', offering: payload?.offering, client, account: ctx.accountId ?? null, where: ctx.plain || cred?.kind === 'api_key' ? 'api' : ctx.sink?.where });
+  }
+
   /** Before admission: one final error frame, nothing reserved. */
   function refuseEarly(ctx, code0, replay = false) {
     // Compatibility rule 5 (idyl-protocol): a code added after the client's version is sent as the fallback that version knows
@@ -1679,6 +1720,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     ctx.errorCode0 = code0; // opOnce records this one, so a replay is shaped for the resend's version
     ctx.fsm.to(S.Refused);
     counters.inc('refused', code);
+    if (code0 !== ERR.IN_PROGRESS) met(ctx, code0); // a request asked about while it runs is no error
     if (replay) counters.inc('replays_refused', code);
     counters.inc('ended', S.Refused);
     log('request_end', { state: S.Refused, reason: code });
@@ -1737,12 +1779,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   /** error (non-final) + settlement (final, proof null). Recorded for replays when the ledger holds it. */
   function refusedAfterAdmission(ctx, code, s, record = true) {
     if (record) remember(ctx.requestId, { code });
+    met(ctx, ctx.refusedFor ?? code);
+    const knows = (field) => P.requestProto(ctx.request) >= P.FRAME_FIELDS_SINCE[`error.${field}`];
     code = P.errorCodeFor(code, P.requestProto(ctx.request)); // recorded as it is, sent as the client's version knows it
     counters.inc(ctx.refusals ?? 'refused', code); // apart: a run of refused pictures is no outage of the models
     counters.inc('ended', ctx.fsm.state);
     log('request_end', { state: ctx.fsm.state, reason: code });
     return ctx.out.end([
-      { t: 'error', code, request_id: ctx.requestId, ...(ctx.spare && P.requestProto(ctx.request) >= P.FRAME_FIELDS_SINCE['error.spare'] ? { spare: ctx.spare } : {}) }, // v0.27, R-P7
+      { t: 'error', code, request_id: ctx.requestId, ...(ctx.spare && knows('spare') ? { spare: ctx.spare } : {}), ...(ctx.retryAfterMs > 0 && knows('retry_after_ms') ? { retry_after_ms: Math.max(1000, Math.ceil(ctx.retryAfterMs)) } : {}) }, // v0.27, R-P7; v0.28, R-N18
       { t: 'settlement', final: true, ...settlementOut(ctx, { ...s, proof: null }) },
     ]);
   }
@@ -1752,6 +1796,9 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const frames = [];
     if (cutCode) frames.push({ t: 'error', code: P.errorCodeFor(cutCode, P.requestProto(ctx.request)), request_id: ctx.requestId });
     counters.inc('ended', ctx.fsm.state);
+    if (cutCode) met(ctx, cutCode);
+    else if (!evidence) met(ctx, ERR.INTERNAL);
+    else if (proof === 'invalid' || proof === 'missing') met(ctx, `proof_${proof}`);
     if (!evidence) {
       // Evidence could not be signed (keys are in memory, so this should not happen). The grammar has no valid end
       // for an answer without evidence: the stream ends without a final frame and the client reports a cut. The
@@ -1799,6 +1846,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     }
     if (!fsm.ended) fsm.state = streamed ? S.Settled : S.Refused; // the failed edge is not retried
     counters.inc(ctx.refusals ?? 'refused', ERR.INTERNAL);
+    met(ctx, ERR.INTERNAL);
     if (!s) {
       counters.inc('ended', fsm.state);
       // No settlement to send. Before any data: one final error frame. After data the grammar has no end without a
@@ -1852,7 +1900,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   function keepOwnRefusal(requestId, account, code, settlement, issuedAt) {
     const t1 = pruneOwn();
     const a = ownKey(shareOf(account)); // counted per share: an API key's flood leaves the sign-ins theirs
-    if ((ownPerAccount.get(a) || 0) >= OWN_REFUSALS_PER_ACCOUNT || ownRefusals.size >= t.ownRefusalsMax) return raiseWatermark(a, issuedAt);
+    if ((ownPerAccount.get(a) || 0) >= t.ownRefusalsPerAccount || ownRefusals.size >= t.ownRefusalsMax) return raiseWatermark(a, issuedAt);
     ownRefusals.set(requestId, { account: a, at: t1, code, settlement });
     ownPerAccount.set(a, (ownPerAccount.get(a) || 0) + 1);
     if (ownStore) durably('own', () => ownStore.append(requestId, { own: { a, at: t1, code, s: settlement } }));
@@ -2026,7 +2074,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const keyOp = ctx.request.op.startsWith('keys.');
     const terms = ctx.request.op === 'terms.accept';
     const openYes = ctx.request.op === 'open.consent';
-    if (!endAll && !keyOp && !terms && !openYes && !ctx.request.op.startsWith('task.')) return refuseEarly(ctx, ERR.UNKNOWN_OP);
+    const errors = ctx.request.op === 'errors.report';
+    if (!endAll && !keyOp && !terms && !openYes && !errors && !ctx.request.op.startsWith('task.')) return refuseEarly(ctx, ERR.UNKNOWN_OP);
     // One clock reading for G7's window and for pruning: an envelope that passed G7 before the awaits above may
     // have expired since; checked again here with the same time the memory is pruned with.
     const t1 = (opsClock = Math.max(opsClock, now())); // never runs backward (a clock step back cannot reopen ids)
@@ -2082,6 +2131,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     if (!opsLimiter.take(shareOf(account)).ok) return refuseEarly(ctx, ERR.RATE_LIMITED); // recorded as its result
     if (terms) return opAcceptTerms(ctx, account);
     if (openYes) return opOpenConsent(ctx, account);
+    if (errors) return opResultFrame(ctx, errorCounts.report(account.id, ctx.request.payload));
     return keyOp ? opKey(ctx, account, entry) : endAll ? opEndSessions(ctx, account) : opTask(ctx, account);
   }
 
@@ -2147,10 +2197,11 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     'sessions.list': async (account, _p, cred) => ledger.sessions(account.id, cred.value, { limit: P.LIMITS.ACCOUNT_LIST_MAX }),
     // what this gateway enforces: the same constants its limiters use
     limits: async () => ({
-      requests_per_minute: ACCOUNT_REQUESTS_PER_MINUTE, concurrent_requests: ACCOUNT_CONCURRENT_REQUESTS, account_ops_per_minute: ACCOUNT_OPS_PER_MINUTE,
-      api_keys_requests_per_minute: API_KEYS_REQUESTS_PER_MINUTE, api_keys_concurrent_requests: API_KEYS_CONCURRENT_REQUESTS,
+      requests_per_minute: t.requestsPerMinute, concurrent_requests: ACCOUNT_CONCURRENT_REQUESTS, account_ops_per_minute: ACCOUNT_OPS_PER_MINUTE,
+      api_keys_requests_per_minute: t.keysRequestsPerMinute, api_keys_concurrent_requests: API_KEYS_CONCURRENT_REQUESTS,
       first_token_timeout_ms: t.firstToken, total_timeout_ms: 86_400_000 /* none (R-B3); the field is for older pages */, answer_max_tokens: P.LIMITS.ANSWER_MAX_TOKENS, silence_timeout_ms: t.silence, max_request_bytes: P.LIMITS.MAX_REQUEST_BYTES,
       session_ttl_ms: SESSION_TTL_MS, active_api_keys: API_KEYS_ACTIVE_MAX, ...(apiUrl() ? { api_url: apiUrl() } : {}),
+      ...(errorCounts.isOn() ? { error_counts: true } : {}),
     }),
   };
   // v0.12: crypto top-ups. Session only (SESSION_OPS). Without them the page says that adding funds is not available.
@@ -2397,14 +2448,20 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     plainAuth,
     offers: (id) => catalog.has(id),
     /** R-V4a: a large request was answered `busy` before anything of it was read (body-budget.js says why). */
-    bodyRefused(why) {
+    bodyRefused(why, where) {
       counters.inc('body_refused', why);
+      errorCounts.saw({ kind: ERR.BUSY, where }); // R-E3; nothing of the request was read, so its model is not known
       counters.inc('alert', why === 'slow' ? 'body_slow' : 'body_busy');
     },
+    /** R-E3: the OpenAI-compatible API answered an error before its request came this far (its own code). */
+    plainRefused(code) {
+      if (code !== 'service_unavailable') errorCounts.saw({ kind: PLAIN_KINDS[code] ?? ERR.BAD_REQUEST, op: 'none', where: 'api' }); // no room for a large body: bodyRefused has it
+    },
+    errorCounts,
     /** Whether somebody could top up right now: what a refusal for a low balance tells to do. */
     topupsNow: () => topup?.takes() ?? false,
     /** R-P7: the per-account request limit, for the OpenAI-compatible API's x-ratelimit headers. */
-    rateLimit: { perMinute: API_KEYS_REQUESTS_PER_MINUTE, burst: keysLimiter.capacity, refillPerSec: keysLimiter.refillPerSec },
+    rateLimit: { perMinute: t.keysRequestsPerMinute, burst: keysLimiter.capacity, refillPerSec: keysLimiter.refillPerSec },
     drain,
     door,
     counters,
@@ -2477,6 +2534,9 @@ function accountResult(a, proto, termsVersion, usage, openConsent) {
 /** The cuts of the gateway's own that a person is told by their own code, before the first word and after it. */
 const OWN_CUTS = new Set([ERR.TOTAL_TIMEOUT, ERR.GATEWAY_UPDATE]);
 /** Health `answer_ends`: how a cut answer ended; a cut without a reason of ours is the provider's. */
+/** Errors of the OpenAI-compatible API before a request is made of it, as kinds; every other one is a request it cannot use. */
+const PLAIN_KINDS = Object.freeze({ invalid_api_key: ERR.AUTH, account_suspended: ERR.SUSPENDED, model_not_found: 'model_not_found', internal_error: ERR.INTERNAL });
+
 const CUT_NAMES = Object.freeze({ client_disconnected: 'client_gone', [ERR.PROVIDER_SILENT]: 'silence', [ERR.GATEWAY_UPDATE]: 'drain', [ERR.TOTAL_TIMEOUT]: 'time', [ERR.INTERNAL]: 'internal' });
 
 /** R-G10 + R-B1: only allow-listed fields go upstream (no user, metadata, name); max_tokens is always sent. */
@@ -2503,12 +2563,14 @@ export function buildUpstream(payload, maxTokens) {
  * A write that still fails (a single huge tool call) cuts the answer (onBroken('internal')), never the process.
  */
 const TEXT_CHUNK = Math.floor(P.LIMITS.MAX_FRAME_BYTES / 16); // ≤ 6 bytes per char escaped, plus room for JSON
-function frameWriter(writer, sink, batchMs) {
+function frameWriter(writer, sink, batchMs, nonce = null) {
   let content = '';
   let reasoning = '';
   let tools = [];
   let timer = null;
   let ended = false;
+  let begun = false; // the first frame is out
+  let ahead = 0; // so many bytes of the nonce went out before it
   const hasher = P.answerHasher();
   /** Seal and send one frame. False when it cannot be sealed (too large) or the socket is gone. */
   const write = (frame) => {
@@ -2520,14 +2582,19 @@ function frameWriter(writer, sink, batchMs) {
       self.onBroken?.('internal');
       return false;
     }
-    if (sink.closed) return true;
+    if (!begun && ahead) bytes = bytes.subarray(ahead);
+    begun = true;
+    send(bytes);
+    return true;
+  };
+  const send = (bytes) => {
+    if (sink.closed) return;
     try {
       sink.write(bytes);
     } catch {
       sink.closed = true;
       self.onBroken?.('client_disconnected');
     }
-    return true;
   };
   let sentAt = 0;
   const emit = (d) => {
@@ -2586,6 +2653,14 @@ function frameWriter(writer, sink, batchMs) {
     /** An empty data frame, when none was sent for about `every` ms and nothing waits to be: the answer goes on (ALIVE_INTERVAL_MS). */
     alive(every) {
       if (!ended && !timer && Date.now() - sentAt >= every / 2) emit({});
+    },
+    /**
+     * R-CP3: nothing to say yet, but the answer goes on: its headers and one byte of its nonce. No frame, so what follows, a refusal
+     * too, is what it would have been; every app gathers the nonce before it reads a frame, and hears a byte. One is always left.
+     */
+    waiting() {
+      if (!nonce || begun || ended || ahead >= nonce.length - 1) return;
+      send(nonce.subarray(ahead, ++ahead));
     },
     /** v0.14: the last data frame of a complete answer. */
     finish(reason) {
