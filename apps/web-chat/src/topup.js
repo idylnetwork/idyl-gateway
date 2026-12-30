@@ -1,7 +1,7 @@
 // The numbers and links of Billing's "Top up". No DOM, no network, no wallet: a payment is sent by the person, in their own
 // wallet or exchange. Amounts are whole numbers of the coin's smallest unit (BigInt), never floating point.
 
-// R-FC6/7. One new text chat at customer prices in microdollars per million tokens.
+// R-FC6. One new text chat at customer prices in microdollars per million tokens.
 // Round each question and reply together, exactly as the ledger does.
 function exampleCost(priceIn, priceOut) {
   if (![priceIn, priceOut].every((v) => Number.isSafeInteger(v) && v > 0)) return null;
@@ -13,28 +13,6 @@ export function everydayMessages(priceIn, priceOut) {
   if (!perReply) return null;
   const count = 10_000_000 / perReply;
   return count >= 1 ? Math.round(Number(count.toPrecision(2))) : null;
-}
-
-/** The caller supplies two available choices from the same privacy group and tier. */
-export function pairPrice(bestIn, bestOut, everydayIn, everydayOut) {
-  const best = exampleCost(bestIn, bestOut);
-  const everyday = exampleCost(everydayIn, everydayOut);
-  if (!best || !everyday) return null;
-  const ratio = Number((best / everyday).toPrecision(2));
-  const label = ratio === 1 ? 'Similar prices' : `Best ≈ ${ratio}× Everyday’s price`;
-  const words = ratio === 1 ? 'Both cost about the same' : `Best costs about ${ratio} times as much as Everyday`;
-  return { label, detail: words + ' for the same example question and reply. Length and rates vary.' };
-}
-
-const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
-export function messagePrice(priceIn, priceOut) {
-  const micro = exampleCost(priceIn, priceOut);
-  if (!micro) return null;
-  const price = micro < 10 ? '<$0.01' : '≈' + usd.format(micro / 1_000);
-  return {
-    label: price + ' / 1k messages',
-    detail: price + ' for 1,000 new chats, each with 700 uncached input tokens and 1,000 output tokens including reasoning. Length and rates vary.',
-  };
 }
 
 /** What a person typed as a token amount → atomic units, or null. No signs, no exponents, no thousands separators. */

@@ -9,11 +9,10 @@ import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
-import { h, copyAnswer, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, simplePrivacy, installTips, installInputMark, focusAfterMouse } from './dom.js';
+import { h, copyAnswer, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
 import { createStage, stageOf } from './picture-motion.js';
 import { groupModels, isOpen, modelName, scoreOf, SECTIONS as PARTS, OPEN_WARNING, OPEN_WARNING_VERSION, OPEN_TAG } from './model-info.js';
-import { SIMPLE_TASK, simpleTierHint, simpleName, initialModel, loadView, saveView } from './picker.js';
-import { messagePrice, pairPrice } from './topup.js';
+import { PRIVACY_LINE, SIMPLE_HINT, simpleTierHint, simpleName, initialModel, loadView, saveView } from './picker.js';
 import { trialModel, trialRefused, trialStatus, trialCard, plainHistory } from './trial.js';
 import { createAccountApi, headerAccount } from './account-api.js';
 import { codeLabel, createAccountView, SECTIONS, isSection, sectionOf } from './account-view.js';
@@ -22,7 +21,7 @@ import { recordSignIn, signedInUnderTerms, signInTerms } from './legal.js';
 import { saveSession, loadSession, dropSession, bindToTab, stillKept, canKeep, keepSignIn, setKeepSignIn, followTabs } from './session.js';
 import { createDictation, dictationState } from './dictation.js';
 import { LIMITS, going, kept as keptPicture, onlyPicture, seesNow, shownIn } from './sight.js';
-import { attachButton, createDraft, isPictureFile, pastedFiles, shownEl, sightMark } from './sight-view.js';
+import { attachButton, createDraft, isPictureFile, pastedFiles, shownEl } from './sight-view.js';
 import { createFiles, filesIn } from './files.js';
 import { memoryFiles, openFiles } from './file-store.js';
 import { createFileDraft, filesEl, looksEl, setPartly, signsOf } from './file-view.js';
@@ -1650,33 +1649,23 @@ function renderComposer() {
   const groups = groupModels(simple ? shortList : state.offerings);
   const inParts = groups.some((g) => g.section === 'open'); // two kinds: each under its own heading (R-O2)
   const names = (g) => (!inParts ? { label: g.title } : { label: `${PARTS[g.section].title} · ${g.title}`, 'aria-label': `${PARTS[g.section].title}: ${g.title}` });
-  const paid = state.account && !state.account.trial;
-  // R-FC7. The group already separates privacy and tier. Never borrow a missing price from a neighbour.
-  const compare = (items) => {
-    const best = items.find((o) => o.available && simpleName(o) === 'Best');
-    const everyday = items.find((o) => o.available && simpleName(o) === 'Everyday');
-    return pairPrice(best?.price_in, best?.price_out, everyday?.price_in, everyday?.price_out);
-  };
   const listOf = (section) => groups.filter((g) => g.section === section).map((g) => {
     const group = names(g);
     const note = simple ? simpleTierHint(g.key) : g.note;
-    const pair = paid && simple ? compare(g.items) : null;
     if (simple && !themed) {
-      const privacy = PARTS[section].title + ' · ' + simplePrivacy(section);
-      group.label = privacy + ' ' + g.title + ' — ' + note + (pair ? ' · ' + pair.label : '');
+      group.label = `${PARTS[section].title} · ${PRIVACY_LINE[section]} · ${g.title}: ${note}`;
       group['aria-label'] = group.label;
     }
     return h('optgroup', { ...group, title: simple ? null : g.note || null, class: simple ? 'is-' + section : null },
-      themed ? h('legend', {}, g.title, note ? h('small', { text: note }) : null,
-        pair ? h('span', { class: 'wc-pair-price', text: pair.label, title: pair.detail }) : null) : null,
+      themed ? h('legend', {}, g.title, note ? h('small', { text: note }) : null) : null,
       g.items.map((o) => {
         const props = { value: o.id, selected: o.id === state.pref.offering, disabled: !o.available };
         if (!o.available) props.title = T.unavailableText(o);
         if (simple) {
           const label = simpleName(o);
-          const hint = o.available ? SIMPLE_TASK[label] : T.unavailableShort(o);
+          const hint = o.available ? SIMPLE_HINT[label] : T.unavailableShort(o);
           const title = label + ' · ' + g.title;
-          const aria = [title, PARTS[section].title, hint, pair?.detail].filter(Boolean).join(', ');
+          const aria = [title, PARTS[section].title, hint].filter(Boolean).join(', ');
           // Native menus use a single text label. The themed menu shows the hint inside
           // the card, while the collapsed select keeps just the choice and tier.
           return h('option', { ...props, 'aria-label': aria }, !themed ? title + ' — ' + hint :
@@ -1691,17 +1680,13 @@ function renderComposer() {
           if (!themed) return h('option', props, `${name}${score === null ? '' : ' (intelligence ' + score + ')'} (${T.unavailableShort(o)})`);
           return h('option', props, h('span', { class: 'wc-opt' }, rowName(), h('small', { dataset: { facts: T.unavailableShort(o) } })), scoreBadge(o));
         }
-        const estimate = paid ? messagePrice(o.price_in, o.price_out) : null;
-        const tip = 'Prices per 1M tokens.' + (estimate ? ' ' + estimate.detail : '');
-        if (estimate) props['aria-description'] = facts + ' per 1M tokens. ' + estimate.detail;
+        const tip = 'Prices per 1M tokens.';
         if (!themed) {
-          const full = name + (score === null ? '' : ` (intelligence ${score})`) + `, ${facts}${seesNow(o) ? `, ${T.SEES.toLowerCase()}` : ''}`;
-          if (estimate) props.dataset = { compact: name };
-          return h('option', { ...props, title: tip }, full + (estimate ? ', ' + estimate.label : ''));
+          const full = name + (score === null ? '' : ` (intelligence ${score})`) + `, ${facts}`;
+          return h('option', { ...props, title: tip, dataset: { compact: name } }, full);
         }
-        const data = { facts, tip, ...(estimate ? { estimate: estimate.label } : {}) };
         return h('option', props, h('span', { class: 'wc-opt', ...(inParts ? { dataset: { tip: PARTS[g.section].tip } } : {}) },
-          rowName(), h('small', { dataset: data })), sightMark(o), scoreBadge(o));
+          rowName(), h('small', { dataset: { facts, tip } })), scoreBadge(o));
       }));
   });
   const heading = (section) => ((inParts || simple) && themed ? [partHead(section, {}, simple)] : []);

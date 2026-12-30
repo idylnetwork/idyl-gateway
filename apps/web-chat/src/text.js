@@ -161,7 +161,6 @@ export const PICTURE_CHARGE_LATE = Object.freeze({ text: 'Charge not received', 
 export const PICTURE_NOT_KEPT = 'This browser could not keep the picture. Download it before you leave this page.';
 export const PICTURE_GONE = 'This picture is not kept in this browser any more.';
 /** Pictures a person sends (sight.js). None of these texts is approved yet. */
-export const SEES = 'Sees pictures';
 export const ATTACH = 'Attach files';
 export const ATTACH_BOTH = 'Attach files and pictures';
 export const ATTACHED = 'Attached';

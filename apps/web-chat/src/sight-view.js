@@ -8,10 +8,9 @@ import { kept, seesNow } from './sight.js';
 import * as T from './text.js';
 
 const NS = 'http://www.w3.org/2000/svg';
-/** Outline icons on a 24 x 24 grid: a paperclip, an eye, a cross. */
+/** Outline icons on a 24 x 24 grid: a paperclip, a cross. */
 const ICONS = {
   clip: ['M18.8 11.5l-7.9 7.9a5.2 5.2 0 0 1-7.3-7.3l8.7-8.7a3.6 3.6 0 0 1 5.1 5.1l-8.7 8.6a1.9 1.9 0 0 1-2.6-2.6l7.8-7.8'],
-  eye: ['M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z', 'M12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z'],
   cross: ['M7 7l10 10M17 7L7 17'],
 };
 function icon(name) {
@@ -21,9 +20,6 @@ function icon(name) {
   for (const d of ICONS[name]) { const p = document.createElementNS(NS, 'path'); p.setAttribute('d', d); svg.append(p); }
   return svg;
 }
-
-/** Beside a model's name in every list; null for one that takes no pictures now. No text: the closed list repeats an option's text. */
-export const sightMark = (o) => (seesNow(o) ? h('span', { class: 'wc-sees', role: 'img', 'aria-label': T.SEES, dataset: { tip: T.SEES } }, icon('eye')) : null);
 
 /** The one button in the message box, for files and pictures. files: takes what was chosen. */
 export function attachButton({ files }) {

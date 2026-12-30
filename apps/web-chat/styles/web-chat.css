@@ -340,11 +340,7 @@ body { overflow: hidden; }
   #model:not(.is-simple) .wc-opt { white-space: normal; overflow-wrap: anywhere; }
   #model .wc-opt small { font: 400 11.5px/1.4 var(--font-ui); color: var(--mute); font-variant-numeric: tabular-nums; }
   #model .wc-opt small::after { content: attr(data-facts); } /* not text: the closed list shows the name alone */
-  #model .wc-opt small[data-estimate] { display: flex; flex-wrap: wrap; column-gap: 8px; }
-  #model .wc-opt small[data-estimate]::before { content: attr(data-estimate); order: 1; color: var(--bone-2); }
-  #model option .wc-score, #model option .wc-sees { margin-left: auto; }
-  #model option .wc-sees + .wc-score { margin-left: 0; }
-  #model option .wc-sees:not(:has(+ .wc-score)) { margin-right: 44px; } /* a model without a score: its place stays free */
+  #model option .wc-score { margin-left: auto; }
   #model option::checkmark { margin-left: 0; width: 14px; }
   @media (max-width: 760px) { #model::picker(select) { margin-inline: 10px; } }
   #model option:disabled { color: var(--mute); cursor: default; }
@@ -354,8 +350,6 @@ body { overflow: hidden; }
 .wc-score { display: inline-flex; flex: none; align-items: center; gap: 4px; min-width: 32px; color: #6fb1ea; font: 500 11.5px/1 var(--font-ui); font-variant-numeric: tabular-nums; cursor: default; }
 .wc-score::after { content: attr(data-n); }
 .wc-score svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
-.wc-sees { display: inline-flex; flex: none; color: var(--mute); cursor: default; }
-.wc-sees svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .wc-copyable { min-width: 0; font: 450 12px/1.4 var(--font-mono); }
 .wc-copyable small { font: 450 12px/1.4 var(--font-ui); color: var(--gold); }
 .wc-copy { position: relative; max-width: 100%; padding: 0; border: 0; background: none; color: var(--mute); font: inherit; text-align: inherit; cursor: pointer; }
@@ -610,8 +604,6 @@ body { overflow: hidden; }
   #model.is-simple optgroup { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; }
   #model.is-simple optgroup + optgroup { margin: 0; border: 0; padding: 0; }
   #model.is-simple legend { display: flex; grid-column: 1 / -1; align-items: baseline; flex-wrap: wrap; gap: 8px; padding: 8px 5px 2px; color: var(--bone); }
-  #model.is-simple legend:has(.wc-pair-price) { row-gap: 1px; }
-  #model.is-simple .wc-pair-price { margin-left: auto; font: 480 11.5px/1.4 var(--font-ui); font-variant-numeric: tabular-nums; color: var(--bone-2); white-space: normal; }
   #model.is-simple optgroup option { padding: 7px 10px; gap: 3px; border: 1px solid var(--line); background: #ffffff05; }
   #model.is-simple optgroup option:not(:disabled):is(:hover, :focus-visible) { border-color: var(--mute); background: var(--ink-800); }
   #model.is-simple optgroup option:checked { border-color: var(--gold); background: #f2b85b13; color: var(--bone); }

@@ -3,7 +3,6 @@
 // known yet, and the message with "Try again".
 import { h, fmtMicro, fmtBalance, fmtOwed, scoreBadge, copyValue, partHead } from './dom.js';
 import { createTopupView } from './topup-view.js';
-import { sightMark } from './sight-view.js';
 import { SIMPLE_TASK, simpleTierHint, simpleName } from './picker.js';
 import { trialStatus } from './trial.js';
 import { CAP_CHOICES, DEFAULT_CAP, NO_LIMIT } from './chat.js';
@@ -149,7 +148,7 @@ function catalogView(models, useModel, dictation) {
     return h('div', { class: 'ac-groups' }, list.length ? groupModels(list).map((g, i, all) => [inParts && all[i - 1]?.section !== g.section ? partHead(g.section, { role: 'heading', 'aria-level': 2 }) : null, h('section', { class: 'ac-results', dataset: { group: g.key } },
       h('div', { class: 'ac-group' }, h('h2', { text: g.title }), g.note ? note(g.note) : null),
       table(`${inParts ? `${PARTS[g.section].title}: ` : ''}${g.title} models`, ['Model', 'Input', 'Cached', 'Output', 'Context', 'Reasoning effort', 'Status', 'Use'], g.items.map((m) => [
-        h('span', { class: 'ac-model' }, h('span', { text: modelName(m), ...tip(g) }), sightMark(m), scoreBadge(m), copyValue(m.id)),
+        h('span', { class: 'ac-model' }, h('span', { text: modelName(m), ...tip(g) }), scoreBadge(m), copyValue(m.id)),
         fmtMicro(m.price_in_micro), m.price_cached_micro === null ? h('span', { dataset: { tip: 'No cached price: all input costs the input price' }, text: '—' }) : fmtMicro(m.price_cached_micro), fmtMicro(m.price_out_micro),
         m.context_window ? h('span', { dataset: { tip: num(m.context_window) + ' tokens, input and output together' }, text: contextText(m.context_window) }) : '—',
         effortRange(m.efforts),

@@ -94,13 +94,11 @@ export function copyAnswer(text) {
 export const lockIcon = (section) => h('span', { class: 'wc-lock' }, outline(section));
 
 /** The heading of a part of a model list (model-info.js SECTIONS): the sentence under it is always there, a tap or the mouse says the rest. */
-export const simplePrivacy = (section) => section === 'open' ? 'The provider can read your chat.' : 'Neither IDYL nor the provider can read your chat.';
-
 export function partHead(section, heading = {}, simple = false) {
   const s = SECTIONS[section];
   return h('div', { class: `wc-part is-${section}`, dataset: simple ? null : { tip: s.tip } },
-    h('div', { class: 'wc-part-title' }, lockIcon(section), h('strong', { text: s.title, ...heading }), simple ? null : h('span', { class: 'wc-part-tag', text: s.tag })),
-    h('p', { text: simple ? simplePrivacy(section) : s.note }));
+    h('div', { class: 'wc-part-title' }, lockIcon(section), h('strong', { text: s.title, ...heading }), simple && section === 'private' ? null : h('span', { class: 'wc-part-tag', text: s.tag })),
+    h('p', { text: s.note }));
 }
 
 /** The brain and an offering's intelligence score, explained on hover and to screen readers; null without a score. */
