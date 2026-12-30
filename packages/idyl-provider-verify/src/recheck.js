@@ -8,7 +8,8 @@
 // judged at the gateway's checked_at (freshness means "checked by the gateway at checked_at": a cached check cannot
 // carry a client nonce, R-K2): CPU quote and provenance, GPU tokens from NVIDIA, the enclave key bound in it, the
 // measurements equal to what the evidence names, and in the signed AcceptedList of the evidence's version (required) or
-// admitted by a release rule in it, whose release evidence is inside the same document and verified here again.
+// admitted by a release rule in it, whose release evidence is inside the same document and verified here again; or, for NEAR,
+// by the build rule in it (build-rule.js), judged again from the configuration and the build proofs that lie in the evidence.
 // No network at all: every input is passed in (evidence bytes, the signed AcceptedList and its TCB policy, the release
 // keys and threshold, NVIDIA's JWKS) or bundled in the evidence (Intel collateral, NRAS tokens, provider documents).
 // NVIDIA's NRAS keys: the keys in the evidence (`nras_keys`) are used only when their x5c chain verifies offline to
@@ -22,6 +23,7 @@ import { verifyNrasTokens, nvidiaKeysOf } from './nras.js';
 import { evaluateMachine } from './g4.js';
 import { verifyDocument, verifyRouter, defaultTinfoilVerifier, PROJECT_RE } from './tinfoil.js';
 import { releaseAdmits } from './release-rule.js';
+import { buildAdmits, NOT_DECIDED } from './build-rule.js';
 import { recheck as nearRecheck } from './near.js';
 import { recheck as phalaRecheck } from './phala.js';
 
@@ -38,7 +40,8 @@ function commonChecks(ev, body, provider) {
 function listCheck(provider, measurements, body, releases = null, kinds = MEASUREMENT_KINDS[provider]) {
   for (const kind of kinds) {
     const ok = body.entries?.some((e) => e.provider === provider && e.kind === kind && e.measurement === measurements?.[kind])
-      || releaseAdmits(body.entries, provider, kind, measurements?.[kind], releases?.[kind]);
+      || releaseAdmits(body.entries, provider, kind, measurements?.[kind], releases?.[kind])
+      || buildAdmits(body.entries, provider, kind, measurements?.[kind], releases?.[kind]);
     // a rule for this kind exists, but this build could not read the release in the evidence: not judged, never ok
     if (!ok && provider === 'tinfoil' && !releases?.[kind] && body.entries?.some((e) => e.kind === RELEASE_RULE_KIND && e.admits === kind)) return 'release_unreadable';
     if (!ok) return 'measurement_not_accepted';
@@ -208,7 +211,7 @@ export function createProviderVerifiers({ releaseKeys = [], releaseThreshold = 1
         const sl = signedListFor(ev, acceptedList, releaseKeys, releaseThreshold);
         if (!sl.body) return { ok: false, reason: sl.reason };
         const tcbPolicy = sl.body.tcb_policy;
-        const f = await factsOf(ev, nk.keys, tcbPolicy);
+        const f = await factsOf(ev, nk.keys, tcbPolicy, sl.body.entries);
         if (f?.enclave_key !== ev.enclave_key) return { ok: false, reason: 'enclave_key' };
         // The nonce the attestation is bound to must be the one the evidence names; its time is the gateway's checked_at.
         if (f.nonce?.sent !== ev.nonce) return { ok: false, reason: 'nonce' };
@@ -216,7 +219,9 @@ export function createProviderVerifiers({ releaseKeys = [], releaseThreshold = 1
         for (const kind of MEASUREMENT_KINDS[provider]) if (f.measurements?.[kind] !== ev.measurements?.[kind]) return { ok: false, reason: 'measurements' };
         const stub = { tcbPolicy: () => tcbPolicy, version: () => ev.accepted_list_version, accepts: () => true };
         evaluateMachine(provider, f, { acceptedList: stub, now: ev.checked_at });
-        const lc = listCheck(provider, ev.measurements, sl.body);
+        const lc = listCheck(provider, ev.measurements, sl.body, f.releases);
+        // R-P3 build rule: accepted by it, but this version or this evidence cannot decide it again: not judged, never ok and never false
+        if (lc && f.refused && NOT_DECIDED.includes(f.refused.reason)) return { ok: false, reason: 'build_rule_unproven' };
         if (lc) return { ok: false, reason: lc };
         return { ok: true };
       } catch (e) {
@@ -224,7 +229,7 @@ export function createProviderVerifiers({ releaseKeys = [], releaseThreshold = 1
       }
     };
   }
-  const near = viaFacts('near', (ev, k, tcbPolicy) => nearRecheck(ev, { tcbPolicy, jwks: k }));
+  const near = viaFacts('near', (ev, k, tcbPolicy, entries) => nearRecheck(ev, { tcbPolicy, jwks: k, entries }));
   const phala = viaFacts('phala', (ev, k, tcbPolicy) => phalaRecheck(ev.data, { checkedAt: ev.checked_at, tcbPolicy, jwks: k }));
 
   return { tinfoil, near, phala, ...extra };

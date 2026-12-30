@@ -40,7 +40,7 @@ export const TOPUP_ALERTS = Object.freeze([
 /** provider-tee's content-free log events (createProviders `log`); their fields pass only through the enums below. */
 export const D_LOG_EVENTS = Object.freeze([
   'accepted_list_loaded', 'key_refused_shared_with_failed_machine', 'review_for_unconfigured_route', 'route_entries_dropped',
-  'route_recheck_due', 'slow_for_unconfigured_route_dropped', 'session_renewal',
+  'route_recheck_due', 'slow_for_unconfigured_route_dropped', 'session_renewal', 'near_builds_store',
 ]);
 
 /** Why provider-tee refused a request itself (its constants.js OWN_REFUSALS; a test holds the two together). */
@@ -202,9 +202,9 @@ const FIELD_ENUMS = Object.freeze({
 });
 // R-P3: a measurement admitted by a release rule is logged with its public release; only with that alert, strict shapes
 const RULE_FIELDS = Object.freeze({
-  kind: /^tinfoil-(?:config|code)-digest$/,
-  project: /^(?:tinfoil-inference|tinfoilsh)\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/,
-  version: /^v?\d[A-Za-z0-9.+_-]{0,99}$/,
+  kind: /^(?:tinfoil-(?:config|code)-digest|near-(?:gateway|model)-compose|near-model-workload)$/,
+  project: /^(?:tinfoil-inference|tinfoilsh|nearai)\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/,
+  version: /^(?:v?\d[A-Za-z0-9.+_-]{0,99}|[0-9a-f]{40})$/, // a release, or (NEAR's build rule) a commit
   measurement: /^[0-9a-f]{64}$/,
 });
 const NUMERIC_FIELDS = new Set(['ms', 'inflight', 'count', 'port']);

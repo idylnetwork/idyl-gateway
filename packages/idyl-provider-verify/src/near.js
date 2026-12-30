@@ -5,6 +5,7 @@
 import { CheckFailed } from './errors.js';
 import { verifyNrasTokens } from './nras.js';
 import { createQuoteVerifier, verifyGateway, verifyModel, E2EE_VERSION } from './near-verify.js';
+import { judgeMachine, haveFromEvidence } from './build-rule.js';
 
 const lower = (s) => String(s ?? '').toLowerCase().replace(/^0x/, '');
 
@@ -44,7 +45,7 @@ function requireJwks(jwks) {
  * (the copy in the evidence, signed by Intel or AMD). The caller applies G4 (evaluateMachine with its AcceptedList) to the facts
  * returned. Throws CheckFailed on any failure.
  */
-export async function recheck(body, { tcbPolicy, jwks, qvl } = {}) {
+export async function recheck(body, { tcbPolicy, jwks, qvl, entries = [] } = {}) {
   const d = body?.data;
   if (body?.provider !== 'near' || d?.v !== 1 || typeof body.nonce !== 'string' || d.nonce !== body.nonce || !Number.isSafeInteger(body.checked_at)) {
     throw new CheckFailed('internal', 'evidence_format');
@@ -75,6 +76,8 @@ export async function recheck(body, { tcbPolicy, jwks, qvl } = {}) {
   const facts = factsOf({ g, m, nonce, echoed: lower(d.attestation.request_nonce), at, group: d.gateway.group, binding: true });
   if (facts.enclave_key !== body.enclave_key) throw new CheckFailed('binding', 'evidence_key');
   for (const [k, v] of Object.entries(facts.measurements)) if (body.measurements?.[k] !== v) throw new CheckFailed('measurement', 'evidence_measurements');
-  return facts;
+  // R-P3 build rule: a value the list does not name is judged again from what the gateway put into the evidence.
+  const { releases, refused } = await judgeMachine({ entries, facts, g, m, route: { model: d.model }, have: haveFromEvidence(d.build) });
+  return { ...facts, releases, refused };
 }
 

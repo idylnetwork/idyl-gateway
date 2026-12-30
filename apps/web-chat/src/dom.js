@@ -141,7 +141,7 @@ export function installTips() {
   let mouse = null;
   const over = (ev) => {
     mouse = ev.pointerType === 'mouse' ? ev : null;
-    if (!mouse && ev.target.closest?.('option')) hide(); // a finger on a row picks it, and the list goes: no hint stays behind
+    if (!mouse && ev.target.closest?.('option, [role=option]')) hide(); // a finger on a row picks it, and the list goes: no hint stays behind
     else point(ev.target);
   };
   document.addEventListener('pointerover', over);
@@ -166,7 +166,7 @@ export function installInputMark() {
   document.addEventListener('keydown', (ev) => {
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     const at = ev.target instanceof Element ? ev.target : root;
-    if (ev.key === 'Tab' || (/^(Enter|Escape| )$/.test(ev.key) && !at.matches(text)) || (ev.key.startsWith('Arrow') && at.matches('select, option, [role=menuitem], [type=radio]'))) root.dataset.input = 'keys';
+    if (ev.key === 'Tab' || (/^(Enter|Escape| )$/.test(ev.key) && !at.matches(text)) || (ev.key.startsWith('Arrow') && at.matches('select, option, [role=menuitem], [role=listbox], [aria-haspopup=listbox], [type=radio]'))) root.dataset.input = 'keys';
   }, true);
 }
 /** A choice made with the mouse goes on to `el`; not with the keyboard (it would lose its place) or a finger (it would open the phone's keyboard). */

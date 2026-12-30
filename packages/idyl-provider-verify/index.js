@@ -28,7 +28,9 @@
 //                                                                                              (src/tinfoil.js)
 //   releasesOf(doc, verifiedFacts) → { kind: release }; releaseAdmits(entries, provider, kind, value, release) → bool
 //                                                                                              (src/release-rule.js)
-//   nearRecheck(body, { tcbPolicy, jwks, qvl? }) → facts; nearFactsOf(...)                      (src/near.js)
+//   judgeMachine({ entries, facts, g, m, route, have }) → { releases, refused }; buildAdmits(...) → bool: NEAR's build rule
+//     (src/build-rule.js; its proofs src/build-proof.js, its comparison of configurations src/build-compare.js)
+//   nearRecheck(body, { tcbPolicy, jwks, qvl?, entries? }) → facts; nearFactsOf(...)            (src/near.js)
 //     NEAR's AMD SEV-SNP machines: src/near-snp.js over src/amd-snp.js (AMD chain, CRL, report; offline)
 //   phalaRecheck(data, { checkedAt, tcbPolicy, jwks, qvl? }) → facts;
 //     verifyEvidence(data, { now, tcbPolicy, jwks, qvl? }) → { facts, handle, detail };
@@ -43,6 +45,7 @@ export { evaluateMachine, measurementString, NONCE_MAX_AGE_MS } from './src/g4.j
 export { verifyNrasTokens, verifyJwt, NRAS_URL, nvidiaKeysOf, nvidiaCrl, nrasKeysUsed, NVIDIA_NRAS_ROOT_PEM, NVIDIA_NRAS_ROOT_CERT_SHA256 } from './src/nras.js';
 export { verifyDocument, verifyRouter, snpCpu, parseDocument, gpuEvidenceOf, defaultTinfoilVerifier } from './src/tinfoil.js';
 export { releasesOf, routerReleaseOf, releaseAdmits } from './src/release-rule.js';
+export { judgeMachine, buildAdmits, buildEvidence } from './src/build-rule.js';
 export { recheck as nearRecheck, factsOf as nearFactsOf } from './src/near.js';
 export { recheck as phalaRecheck, verifyEvidence, collateralFromData, collateralToData, workerEvidenceOf } from './src/phala.js';
 export { CheckFailed } from './src/errors.js';

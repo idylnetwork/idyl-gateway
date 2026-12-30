@@ -9,12 +9,13 @@ import crypto from 'node:crypto';
 //                                                                 the one in force; the highest version seen never drops
 //   .current() → { body, doc } | null    null when none loaded or the one in force has EXPIRED (fail closed: G4 fails)
 //   .accepts(provider, kind, value) → bool   the value is listed
-//   .admits(provider, kind, value, release) → bool   a release rule in the list in force admits it (R-P3)
+//   .admits(provider, kind, value, release) → bool   a release rule, or NEAR's build rule, in the list in force admits it (R-P3)
 //   .version() → number | null;  .tcbPolicy() → policy | null;  .signed() → the signed doc served at /v1/accepted-list
 import { verifyList } from '../../../packages/idyl-protocol/src/lists.js';
 import { releaseAdmits } from '../../../packages/idyl-provider-verify/src/release-rule.js';
+import { buildAdmits } from '../../../packages/idyl-provider-verify/src/build-rule.js';
 
-export function createAcceptedList({ releaseKeys = [], threshold = 1, now = Date.now, onChange = () => {}, onAlert = () => {}, highestSeen: restored = 0, highestHash = null, persistHighest = null } = {}) {
+export function createAcceptedList({ releaseKeys = [], threshold = 1, now = Date.now, onChange = () => {}, onAlert = () => {}, highestSeen: restored = 0, highestHash = null, persistHighest = null, buildRule = () => true } = {}) {
   let inForce = null; // { doc, body, index: Map(provider → Map(kind → Set(values))) }
   // R-P3: the highest version ever accepted survives a restart (persistHighest writes it to the gateway's encrypted
   // disk before a higher list goes in force), so a restart can never bring back an older list.
@@ -86,7 +87,8 @@ export function createAcceptedList({ releaseKeys = [], threshold = 1, now = Date
       const c = current();
       return !!c && typeof value === 'string' && value.length > 0 && !!c.index.get(provider)?.get(kind)?.has(value);
     },
-    admits: (provider, kind, value, release) => releaseAdmits(current()?.body.entries, provider, kind, value, release),
+    // NEAR: its build rule, unless the operator has switched it off (buildRule)
+    admits: (provider, kind, value, release) => (provider === 'near' ? buildRule() && buildAdmits(current()?.body.entries, provider, kind, value, release) : releaseAdmits(current()?.body.entries, provider, kind, value, release)),
     version: () => current()?.body.version ?? null,
     tcbPolicy: () => current()?.body.tcb_policy ?? null,
     signed: () => current()?.doc ?? null,

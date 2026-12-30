@@ -175,14 +175,14 @@ export function createPictures({ spec, providers, ledger, now = Date.now }) {
  * main.js: pictures at boot. Never throws and never stops one: a bad block, no cost price, a price below cost or a damaged state
  * file leaves pictures off (alert pictures_off) and everything else as it is.
  *   createProviders, options: provider-tee's, with this gateway's keys, lists and a state file of its own
- *   alert(name): counts and logs
+ *   alert(name, fields): counts and logs
  * → null (none in the config) | { off: why } | { spec, providers }
  */
 export async function bootPictures({ config, routeCosts, createProviders, options, alert }) {
   const spec = picturesOf(config, routeCosts);
   if (!spec) return null;
   if (!spec.off) try {
-    const providers = await createProviders({ ...options(), routes: [spec.route], onAlert: (what) => COUNT_ONLY.has(what) || alert('picture_route') });
+    const providers = await createProviders({ ...options(), routes: [spec.route], onAlert: (what, fields) => COUNT_ONLY.has(what) || (what === 'measurement_admitted_by_rule' ? alert(what, fields) : alert('picture_route')) });
     return { spec, providers };
   } catch {
     // said below

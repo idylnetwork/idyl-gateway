@@ -78,7 +78,7 @@ import { createNodeTransport } from './transport.js';
 // jwt_key (src/nras.js: the NVIDIA keys the APP supplied have no usable key with the token's kid — NVIDIA rotates
 // them within days, so a stale or older key set, not a false token; jwt_kid_unknown if it is split). Matched with
 // or without the "<term>:" prefix (e.g. gpu:jwt_key).
-const NOT_JUDGED = Object.freeze(['verifier_error', 'accepted_list_missing', 'release_unreadable', 'accepted_list_args', 'no_release_key', 'jwks_missing', 'jwt_key', 'jwt_kid_unknown', 'jwt_key_after_refresh', 'jwt_kid_unknown_after_refresh', 'jwt_key_refresh_failed', 'jwt_kid_unknown_refresh_failed', 'jwks_missing_after_refresh', 'jwks_missing_refresh_failed', 'checked_at_outside_request_window', 'accepted_list_expired_at_check', 'accepted_list_unavailable']);
+const NOT_JUDGED = Object.freeze(['verifier_error', 'accepted_list_missing', 'release_unreadable', 'build_rule_unproven', 'accepted_list_args', 'no_release_key', 'jwks_missing', 'jwt_key', 'jwt_kid_unknown', 'jwt_key_after_refresh', 'jwt_kid_unknown_after_refresh', 'jwt_key_refresh_failed', 'jwt_kid_unknown_refresh_failed', 'jwks_missing_after_refresh', 'jwks_missing_refresh_failed', 'checked_at_outside_request_window', 'accepted_list_expired_at_check', 'accepted_list_unavailable']);
 const notJudged = (reason) => NOT_JUDGED.includes(reason) || NOT_JUDGED.includes(reason.slice(reason.lastIndexOf(':') + 1));
 const MAX_DOC_BYTES = 4 * 1024 * 1024;
 const MAX_PLAIN_BYTES = 4096;

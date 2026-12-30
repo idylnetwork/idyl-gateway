@@ -1697,11 +1697,15 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         const body = { request_id: ctx.requestId, request_hash: ctx.requestHash, answer_hash: ctx.out.answerHash(), route: ctx.routeAlias, proof, proof_grade: 'open' };
         return { t: 'evidence', final: true, bundle: signEvidence(keys, body, P.requestProto(ctx.request)), provider_evidence: null };
       }
+      // R-P3 build rule: an app that does not know the rule would call this evidence false. It gets none: "not re-checked", which is so.
+      const provenByRule = ctx.enclave.by_build_rule === true;
+      const held = provenByRule && P.requestProto(ctx.request) < P.BUILD_RULE_SINCE;
       const fullEvidence = providerEvidenceB64(ctx.enclave.evidence);
       // Provider evidence is sent whole up to what fits in one frame beside the bundle. Above that the frame carries
       // null (the hash is signed) and the client fetches it in parts with op evidence.get (protocol v0.2).
-      const providerEvidence = fullEvidence && fullEvidence.length <= PROVIDER_EVIDENCE_MAX_B64 ? fullEvidence : null;
-      ctx.largeEvidence = fullEvidence && !providerEvidence ? fullEvidence : null;
+      const providerEvidence = !held && fullEvidence && fullEvidence.length <= PROVIDER_EVIDENCE_MAX_B64 ? fullEvidence : null;
+      ctx.largeEvidence = !held && fullEvidence && !providerEvidence ? fullEvidence : null;
+      ctx.buildRuleEvidence = provenByRule && !held;
       if (ctx.largeEvidence && Math.ceil(Buffer.byteLength(ctx.largeEvidence, 'base64') / P.LIMITS.EVIDENCE_PART_BYTES) > P.LIMITS.EVIDENCE_PARTS_MAX) {
         counters.inc('alert', 'provider_evidence_too_large'); // beyond v0.2's 16 parts: hash only, not served
         ctx.largeEvidence = null;
@@ -1838,7 +1842,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       log('request_end', { state: ctx.fsm.state, reason: ERR.INTERNAL });
       return ctx.out.end([...frames, { t: 'settlement', ...settlementOut(ctx, { ...s, proof }) }]);
     }
-    remember(ctx.requestId, { evidence }, ctx.largeEvidence);
+    remember(ctx.requestId, { evidence, ...(ctx.buildRuleEvidence ? { buildRule: true } : {}) }, ctx.largeEvidence);
     counters.inc('proof', proof);
     log('request_end', { state: ctx.fsm.state, reason: 'ok', proof });
     frames.push({ t: 'settlement', ...settlementOut(ctx, { ...s, proof }) }, evidence);
@@ -1978,7 +1982,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     if (s.proof === null) return [{ t: 'error', code: P.errorCodeFor(rec?.code ?? replayCode(reason) ?? ERR.INTERNAL, P.requestProto(ctx.request)), request_id: requestId }, { t: 'settlement', final: true, ...s }];
     if (rec?.evidence) {
       let ev = rec.evidence;
-      if (rec.evidenceRef && !rec.evidenceParted) {
+      if (rec.evidenceRef && !rec.evidenceParted && !(rec.buildRule && P.requestProto(ctx.request) < P.BUILD_RULE_SINCE)) {
         const b64 = evidenceOf(rec.evidenceRef);
         if (b64 === undefined) counters.inc('alert', 'provider_evidence_evicted');
         else {
@@ -2033,6 +2037,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     const rec = recorded.get(target);
     const h = rec?.evidence?.bundle?.body?.provider_attestation_hash;
     if (!evidenceLimiter.take(shareOf(account)).ok) return refuseEarly(ctx, ERR.RATE_LIMITED); // R-P7
+    if (rec?.buildRule && P.requestProto(ctx.request) < P.BUILD_RULE_SINCE) return refuseEarly(ctx, ERR.UNKNOWN_REQUEST); // as buildEvidence
     const b64 = k && h && rec.evidenceRef === h ? evidenceOf(h) : undefined;
     if (b64 === undefined) {
       if (k && h && rec?.evidenceRef === h) counters.inc('alert', 'provider_evidence_evicted');

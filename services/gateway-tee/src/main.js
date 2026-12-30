@@ -21,7 +21,8 @@ import { keyIdOf } from '../../provider-tee/src/key-pool.js';
 import { createAdmin, providerOps, sightOp, loadAbuseReportKeys } from './admin.js';
 import { releaseListStore } from './release-lists.js';
 import { usageFetchStreak } from './usage-streak.js';
-import { healthOf } from './health.js';
+import { healthOf, admittedFields } from './health.js';
+import { createNearRule } from './near-rule.js';
 import { createReplayStore } from './replay-store.js';
 import { createRouteSpeed } from './route-speed.js';
 import { firstChatsPerDay } from './first-chat.js';
@@ -174,7 +175,7 @@ async function boot() {
   // The ledger and provider-tee, imported by fixed path; until they exist boot is refused.
   const C = await import('../../ledger/src/index.js');
   const { bootLedger } = await import('./ledger-boot.js');
-  const { createProviders } = await import('../../provider-tee/index.js');
+  const { createProviders, createNearBuilds } = await import('../../provider-tee/index.js');
   if (!config.anchor_url) throw new BootRefused('no anchor_url in the measured config (R-G3)');
   const counters = createCounters();
   // Before the ledger opens: compressing the files blocks for seconds, which no anchor call may be waiting behind.
@@ -210,12 +211,14 @@ async function boot() {
     counters.inc('alert', 'probe_key_missing');
     log('alert', { alert: 'probe_key_missing' }); // G5: the name only; which provider: compare the env secret names
   }
+  const nearRule = createNearRule({ dir: DATA_DIR, createNearBuilds, log }); // R-P3 build rule: one for all three
   const providers = await createProviders({
     pools,
     log, // provider-tee's content-free log events through the G5 logger (observe.js D_LOG_EVENTS; fields only via enums)
     // provider-tee: AcceptedList floor, key bans and pool layout on the encrypted volume; malformed → boot refused
     stateStore: providerStateStore(join(DATA_DIR, 'provider-state.json')),
     probePools, // separate probe keys, never pool keys (env.js)
+    ...nearRule.options, // R-P3 build rule
     // R-B4 (b): Tinfoil's billing export (admin key: a CVM secret; key public ids: measured config), ledger matcher
     billing: tinfoilAdmin ? { tinfoil: { adminKey: tinfoilAdmin, publicIds, match: matchTinfoilRecord } } : {},
     routes: config.routes,
@@ -226,11 +229,12 @@ async function boot() {
     onAlert: (what, fields) => {
       counters.inc('alert', what);
       // R-P3: the log names the measurement a release rule admitted (strict shapes, observe.js); any other alert: name only
-      log('alert', what === 'measurement_admitted_by_rule' ? { ...fields, alert: what } : { alert: what });
+      log('alert', what === 'measurement_admitted_by_rule' ? { ...admittedFields(fields), alert: what } : { alert: what });
       fetchStreak.onAlert(what);
     },
   });
   const apart = (file) => () => ({
+    ...nearRule.options,
     pools,
     log,
     stateStore: providerStateStore(join(DATA_DIR, file)),
@@ -245,9 +249,9 @@ async function boot() {
     routeCosts: routePrices,
     createProviders,
     options: apart('picture-provider-state.json'),
-    alert: (what) => {
+    alert: (what, fields) => {
       counters.inc('alert', what);
-      log('alert', { alert: what });
+      log('alert', what === 'measurement_admitted_by_rule' ? { ...admittedFields(fields), alert: what } : { alert: what });
     },
   });
   // Dictation: the same, for its two routes (dictation.js)
@@ -258,7 +262,7 @@ async function boot() {
     options: apart('dictation-provider-state.json'),
     alert: (what, fields) => {
       counters.inc('alert', what);
-      log('alert', what === 'measurement_admitted_by_rule' ? { ...fields, alert: what } : { alert: what });
+      log('alert', what === 'measurement_admitted_by_rule' ? { ...admittedFields(fields), alert: what } : { alert: what });
     },
   });
   // R-C1: a route sold below its cost (IDYL_PROVIDER_PRICES; provider-tee's own provider_price is ignored) is never
@@ -340,6 +344,7 @@ async function boot() {
   const publishReleaseList = publishWithAnchor({ lists, releases, anchor, counters, log });
   if (opened.reason) return maintenance({ reason: opened.reason, recovery: recovery(opened.reason), keys, tls, cert, quoter, config, counters, lists, publishReleaseList, anchor, codeSha256 });
   const { ledger } = opened;
+  nearRule.open(ledger, [providers, pics?.providers, speech?.providers]);
 
   // Without a mailer login.email.start answers `internal` and creates no code; wallet login works.
   // R-G8/R-B7 across restarts: recorded outcomes and provider evidence on the encrypted volume (replay-store.js).
@@ -417,12 +422,13 @@ async function boot() {
         if (!captcha) throw Object.assign(new Error('no captcha'), { code: 'no_captcha' });
         return captcha.admin(p);
       },
+      nearRule: (p) => nearRule.admin(p), // R-P3
       errors: (p) => gateway.errorCounts.admin(p), // R-E6
       sight: sightOp(ledger, providers), // pictures as input (R-V15)
       ...providerOps(providers, pics?.spec ? pics : null, speech?.spec ? speech : null), // R-K1 clearReview, E6/R-P4 banKey: provider-tee's calls (admin.js)
       ...recovery(null, () => ({ n: ledger.n, hash: ledger.committedHash })), // export default: the anchored head; recoveryInfo, snapshotList, snapshotExport (the rest refuse: not_in_maintenance)
       door: (p) => gateway.door(p.closed),
-      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: speech?.providers ?? null, captchaOff: puzzleSpec?.off ?? null }),
+      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: [pics?.providers, speech?.providers], nearRule, captchaOff: puzzleSpec?.off ?? null }),
       publishAcceptedList: (doc) => {
         // a failed write answers internal and the next boot loads the previous stored list (a lower version than
         // the one in memory now): republish after a write error

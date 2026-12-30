@@ -1,6 +1,6 @@
 // Operator health (section 10 alerts), served by the admin op `health` (token, hybrid TLS) because the metrics
 // port is inside the CVM only. Content-free (G5): states, counts, versions and times; no ids, amounts or addresses.
-import { X509Certificate } from 'node:crypto';
+import { X509Certificate, createHash } from 'node:crypto';
 
 /**
  * healthOf({ gateway, ledger, providers, releaseList, certPem, now }) → {
@@ -29,13 +29,34 @@ function lastFailureOf(f) {
   return { term: enumOr(f.term), reason: enumOr(f.reason), at: f.at };
 }
 
+/** What NEAR's build rule covers (R-P3). A measurement as health and the log name it: a workload is long, there its hash stands for it. */
+export const NEAR_RULE_KINDS = Object.freeze(['near-gateway-compose', 'near-model-compose', 'near-model-workload']);
+export const shortMeasurement = (kind, value) => (kind === 'near-model-workload' ? createHash('sha256').update(String(value)).digest('hex') : value);
+/** The fields of the alert measurement_admitted_by_rule, as the log takes them (observe.js RULE_FIELDS). */
+export const admittedFields = (f) => ({ ...f, measurement: shortMeasurement(f?.kind, f?.measurement) });
+/** A route id: out of the measured config. */
+const routeName = (v) => (typeof v === 'string' && /^[a-z]{1,16}:[A-Za-z0-9._/:-]{1,200}$/.test(v) ? v : 'other');
+
 /** provider-tee's measurements admitted by a release rule (R-P3): public release names and digests, strict shapes only. */
-const RULE_KINDS = ['tinfoil-config-digest', 'tinfoil-code-digest'];
+const RULE_KINDS = ['tinfoil-config-digest', 'tinfoil-code-digest', ...NEAR_RULE_KINDS];
 export function ruleAdmissionsOf(list) {
   const name = (v, re) => (typeof v === 'string' && v.length <= 128 && re.test(v) ? v : 'other'); // never dropped: the digest still says which
   return (Array.isArray(list) ? list : [])
+    .map((x) => (x?.kind === 'near-model-workload' ? admittedFields(x) : x))
     .filter((x) => RULE_KINDS.includes(x?.kind) && /^[0-9a-f]{64}$/.test(x.measurement) && Number.isSafeInteger(x.at))
-    .map((x) => ({ route: enumOr(x.route), kind: x.kind, project: name(x.project, /^(?:tinfoil-inference|tinfoilsh)\/[A-Za-z0-9][A-Za-z0-9._-]*$/), version: name(x.version, /^v?\d[A-Za-z0-9.+_-]*$/), measurement: x.measurement, at: x.at }));
+    // project and version null: NEAR changed a set-up without a new build, there is no commit to name
+    .map((x) => ({ route: routeName(x.route), kind: x.kind, project: x.project === null ? null : name(x.project, /^(?:tinfoil-inference|tinfoilsh|nearai)\/[A-Za-z0-9][A-Za-z0-9._-]*$/), version: x.version === null ? null : name(x.version, /^(?:v?\d[A-Za-z0-9.+_-]*|[0-9a-f]{40})$/), measurement: x.measurement, at: x.at }));
+}
+/** R-P3 build rule: { on, in_list, waiting: [{ route, kind, value, reason, about, since, at }] }. `about` is a name out of NEAR's public files. */
+export function nearRuleOf(r) {
+  const at = (v) => (Number.isSafeInteger(v) ? v : null);
+  return {
+    on: r?.on === true, in_list: r?.in_list === true,
+    waiting: (Array.isArray(r?.waiting) ? r.waiting : []).slice(0, 32).map((x) => ({
+      route: routeName(x?.route), kind: x?.kind === null ? null : enumOr(x?.kind), value: /^[0-9a-f]{64}$/.test(x?.value) ? x.value : null,
+      reason: enumOr(x?.reason), about: typeof x?.about === 'string' && /^[A-Za-z0-9_.@/:?=-]{1,200}$/.test(x.about) ? x.about : null, since: at(x?.since), at: at(x?.at),
+    })),
+  };
 }
 
 /** Pictures (pictures.js): { on, available, reason?, cause?, out_since, last_failure? }, or { off: why } when a boot left them off. Same rules. */
@@ -66,9 +87,9 @@ function dictationHealth({ dictation: d, ...rest }, off) {
   return { ...rest, dictation: { on: d.on === true, available: d.available === true, out_since: at(d.out_since), reserve_since: at(d.reserve_since), in_flight: at(d.in_flight) ?? 0, switched: at(d.switched) ?? 0, routes } };
 }
 
-export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, dictationOff = null, alsoByRule = null, captchaOff = null, startedAt = null, now = Date.now }) {
+export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, dictationOff = null, alsoByRule = [], nearRule = null, captchaOff = null, startedAt = null, now = Date.now }) {
   const d = providers?.describe?.() ?? null;
-  const admitted = [...(d?.admitted_by_rule ?? []), ...(alsoByRule?.describe?.()?.admitted_by_rule ?? [])]; // alsoByRule: dictation's own provider-tee
+  const admitted = [...(d?.admitted_by_rule ?? []), ...alsoByRule.flatMap((x) => x?.describe?.()?.admitted_by_rule ?? [])]; // alsoByRule: the provider-tee of pictures and of dictation
   let tls = null;
   try {
     const x = new X509Certificate(String(certPem).match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/)[0]);
@@ -99,6 +120,7 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     ...(Array.isArray(d?.probe_keys_missing) ? { probe_keys_missing: d.probe_keys_missing.map(enumOr) } : {}),
     accepted_list: d ? { version: d.accepted_list_version ?? null, expires_at: d.accepted_list_expires_at ?? null } : null,
     ...(admitted.length ? { admitted_by_rule: ruleAdmissionsOf(admitted) } : {}),
+    ...(nearRule ? { near_rule: nearRuleOf(nearRule.health()) } : {}),
     release_list: rl ? { version: rl.version, expires_at: rl.expires_at } : null,
     tls,
     // E5 routes down for slowness (provider-tee's describe().slow_routes), R-G6 last answer from a machine in TCB
@@ -228,7 +250,7 @@ export function evaluateHealth(h, previous = null, now = h.at) {
     if (n > before && !COUNT_ONLY_ALERTS.has(name)) (WARN_ALERTS.has(name) ? warn : page)(`alert ${name} +${n - before}`);
   }
   for (const x of h.admitted_by_rule ?? []) {
-    if (!sameProcess || x.at > previous.at) warn(`${x.project} ${x.version} accepted by Tinfoil's release rule, not signed by IDYL (R-P3): ${x.kind} ${x.measurement}, first on ${x.route}`);
+    if (!sameProcess || x.at > previous.at) warn(`${x.project ?? 'a set-up without a new build'} ${x.version ?? ''} accepted by ${NEAR_RULE_KINDS.includes(x.kind) ? "NEAR's build rule" : "Tinfoil's release rule"}, not signed by IDYL (R-P3): ${x.kind} ${x.measurement}, first on ${x.route}`);
   }
   for (const reason of PROVIDER_REFUSALS) {
     const rise = (h.refused?.[reason] ?? 0) - (sameProcess ? (previous.refused?.[reason] ?? 0) : 0);

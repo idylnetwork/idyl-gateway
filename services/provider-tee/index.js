@@ -14,6 +14,8 @@
 //   releaseThreshold  distinct release keys that must sign it: the measured config's release_threshold (default 1;
 //                out of 1..releaseKeys.length → every list refused, fail closed)
 //   acceptedList the signed AcceptedList to start with (optional; later: providers.loadAcceptedList(doc))
+//   nearBuilds   createNearBuilds(...): what is fetched and kept to judge new code of NEAR's (R-P3 build rule); one for all instances
+//   buildRule    () → false while the operator has switched that rule off
 //   openHost     the host name of the provider without a TEE (grade open), from the measured config; none: its routes stay down
 //   modules      override (tests); default: the real modules
 // Without release keys or an AcceptedList in force every check fails closed (G4: measurement ∉ list).
@@ -21,6 +23,7 @@ import { createProviderApi } from './src/api.js';
 
 export { ProviderError, CheckFailed } from './src/errors.js';
 export { createProviderApi, loadRoutes } from './src/api.js';
+export { createNearBuilds } from './src/near-builds.js';
 export { PROVIDERS, GRADE, ROUTE_ID_SEP, routeIdOf, MEASUREMENT_KINDS, PROOF } from './src/constants.js';
 
 export async function defaultModules({ openHost = null } = {}) {

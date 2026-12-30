@@ -43,8 +43,18 @@ function children(b, t) {
   for (let o = t.start; o < t.end; o = out.at(-1).end) out.push(der(b, o, t.end));
   return out;
 }
+/**
+ * A certificate out of its DER bytes (base64), and only that. Node also takes PEM text that stands anywhere in the bytes, while the
+ * library that checked the signature reads the DER: with a PEM in one of its names a certificate would be two, one for each reader.
+ */
+export function certificateOf(base64) {
+  const bytes = Buffer.from(base64, 'base64');
+  const cert = new crypto.X509Certificate(bytes);
+  if (!cert.raw.equals(bytes)) stop('certificate');
+  return cert;
+}
 /** Fulcio's v2 extensions (1.3.6.1.4.1.57264.1.N, N ≥ 8: DER UTF8String) → Map(N → string). */
-function fulcioExtensions(cert) {
+export function fulcioExtensions(cert) {
   const b = cert.raw;
   const [tbs] = children(b, der(b, 0, b.length));
   const wrap = children(b, tbs).filter((t) => t.tag === 0xa3);
@@ -81,7 +91,7 @@ function signedRelease(doc, id, digest) {
     return { origin, index: String(t.logIndex) };
   });
   if (log.length === 0) stop('no_log_entry');
-  return { data, statement, subject: subjects[0].name, cert: new crypto.X509Certificate(Buffer.from(vm.certificate.rawBytes, 'base64')), log };
+  return { data, statement, subject: subjects[0].name, cert: certificateOf(vm.certificate.rawBytes), log };
 }
 
 function configRelease(doc, f) {
@@ -92,7 +102,7 @@ function configRelease(doc, f) {
   if (!name || r.subject !== c.name) stop('name');
   if (typeof r.data.config_base64 !== 'string' || sha256hex(Buffer.from(r.data.config_base64, 'base64')) !== c.digest) stop('config_bytes');
   // signed under a certificate of the registry root (never the registry's older key-signed form, which names no scope)
-  const root = new crypto.X509Certificate(Buffer.from(r.data.issuer_certificate_der, 'base64'));
+  const root = certificateOf(r.data.issuer_certificate_der);
   if (!r.cert.checkIssued(root) || !r.cert.verify(root.publicKey)) stop('issuer');
   if (r.cert.subjectAltName !== `URI:${c.registryID}` || r.statement.predicate.scope !== c.registryID) stop('scope');
   return { project: name[1], version: name[2], digest: c.digest, signer: c.registryID, signer_root: sha256hex(root.publicKey.export({ type: 'spki', format: 'der' })), log: r.log };

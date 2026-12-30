@@ -18,6 +18,8 @@
 //   pictures       pictures in our apps (pictures.js): {} shows what is set and whether they are available; { on, tiers, per_answer, per_task }
 //                  sets what is given, within the measured config's `pictures`. Off until switched on; kept in the ledger
 //   dictation      dictation in our apps (dictation.js): {} shows, { on } switches. Off until switched on; kept in the ledger
+//   nearRule       R-P3 build rule for NEAR's new code (near-rule.js): {} shows what it let in, what waits and why; { on } switches it
+//                  (no signature needed; kept in the ledger, on until switched off); { text } / { take } move a signed configuration to another machine
 //   captcha        captchas in our apps (captcha.js): {} shows, { on } switches. Off until switched on; kept in the ledger
 //   errors         how often people meet which error (error-counts.js, R-E1 to R-E6): {} fetches the counts of today and yesterday, { on }
 //                  switches the counting. Off until switched on; kept in the ledger
@@ -79,10 +81,11 @@ import { tokenPayloadOk } from './topup/own-token.js';
 import { picturesPayloadOk } from './pictures.js';
 import { dictationPayloadOk } from './dictation.js';
 import { captchaPayloadOk } from './captcha.js';
+import { nearRulePayloadOk } from './near-rule.js';
 import { PROVIDERS } from '../../provider-tee/src/constants.js';
 
 export const ADMIN_PATH = '/v1/admin';
-export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'door', 'pictures', 'dictation', 'captcha', 'errors', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'door', 'pictures', 'dictation', 'captcha', 'nearRule', 'errors', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
 /** Ledger refusal codes passed back to the operator (anything else is `internal`). */
 export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_key', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
 /** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
@@ -99,11 +102,13 @@ export const ADMIN_PICTURE_CODES = Object.freeze(['no_pictures', 'pictures_tiers
 export const ADMIN_DICTATION_CODES = Object.freeze(['no_dictation']);
 /** captcha: none in the measured config, or off since boot (health says why). */
 export const ADMIN_CAPTCHA_CODES = Object.freeze(['no_captcha']);
+/** nearRule: a configuration that the signed list does not name. */
+export const ADMIN_NEAR_RULE_CODES = Object.freeze(['text_not_signed']);
 /** sight: a route that takes no pictures cannot be switched; with none that does, nothing can be switched on. */
 export const ADMIN_SIGHT_CODES = Object.freeze(['no_such_route']);
 /** grant: a new event id must say whether the credit was paid for. */
 export const ADMIN_GRANT_CODES = Object.freeze(['event_id_unmarked']);
-export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_PICTURE_CODES, ...ADMIN_SIGHT_CODES, ...ADMIN_DICTATION_CODES, ...ADMIN_GRANT_CODES]);
+export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_PICTURE_CODES, ...ADMIN_SIGHT_CODES, ...ADMIN_DICTATION_CODES, ...ADMIN_NEAR_RULE_CODES, ...ADMIN_GRANT_CODES]);
 
 const str = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/; // The ledger's account ids (randomId: 16 random bytes, hex)
@@ -193,6 +198,9 @@ function plan(op, p) {
     case 'captcha':
       if (!captchaPayloadOk(p)) return null;
       return (_l, x) => x.captcha(p);
+    case 'nearRule':
+      if (!nearRulePayloadOk(p)) return null;
+      return (_l, x) => x.nearRule(p);
     case 'errors':
       if (!only('on') || (p.on !== undefined && typeof p.on !== 'boolean')) return null;
       return (_l, x) => x.errors(p);

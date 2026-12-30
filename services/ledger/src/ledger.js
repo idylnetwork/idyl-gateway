@@ -2025,6 +2025,18 @@ export class Ledger {
     return this.captcha();
   }
 
+  /** The operator's switch for NEAR's build rule (gateway, near-rule.js; R-P3), or null while never set (then it is on). */
+  nearRule() {
+    return structuredClone(this.committed.near_rule ?? null);
+  }
+  async setNearRule(setting) {
+    if (typeof setting?.on !== 'boolean') throw new LedgerError('bad_request', 'near_rule');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const { seq } = this.#mutate((s) => { s.near_rule = { on: setting.on }; });
+    await this.#anchored(seq);
+    return this.nearRule();
+  }
+
   /** The operator's switch for the counts of errors (gateway, error-counts.js; R-E5a), or null while never set (then nothing is counted). */
   errorCounts() {
     return structuredClone(this.committed.error_counts ?? null);

@@ -40,6 +40,7 @@
 // R-P3 (AcceptedList at runtime; quarantine per machine; route quarantined only when no accepted machine is left),
 // R-P4 (key pool), R-K1 (proof values and route review), I2 (forward only to a key with a valid entry).
 import { TINFOIL_ROUTER_IDENTITY } from '../../../packages/idyl-protocol/src/lists.js';
+import { BUILD_RULE_KIND } from '../../../packages/idyl-protocol/src/build-rule.js';
 import { isRouterRoute, isOpenRoute, GRADE, TOOLS_MODES, TOOLS_DEFAULT, EFFORT_FORWARDED, EFFORTS, TOOL_COVERAGE, REFUSED_PARAMS, PROVIDERS, routeIdOf, CACHE_AGE_MS, CACHE_MAX_AGE_MS, DOWN_RETRY_MS, RENEW_CHECK_MS, RENEW_CHECK_MIN_MS, RENEW_CHECK_EVERY_MS, RENEW_BEFORE_MS, RENEW_AFTER_MS, RENEW_SLACK_MS, RENEW_LOOK_MS, CONFIRM_MS, UNREACHED, QUARANTINE_RETRY_MS, MISSING_REVIEW, PROOF, MEASUREMENT_KINDS } from './constants.js';
 import { ProviderError, CheckFailed } from './errors.js';
 import { createAcceptedList } from './accepted-list.js';
@@ -137,9 +138,11 @@ export function loadRoutes(list) {
  *   stateStore: { load() → object|null, save(object) }, synchronous and durable on the gateway's encrypted disk:
  *            keeps the AcceptedList floor (highest version accepted) and the key-ban history across restarts
  *   probePools: { provider: [key] } a separate key for probes/measurements (chat opts { probe: true }); never a pool key
+ *   nearBuilds: near-builds.js (R-P3 build rule): what is fetched and kept to judge new code of NEAR's; none: only listed values pass
+ *   buildRule: () → false while the operator has switched that rule off (buildRuleSwitched tells this module at once)
  *   billing: { tinfoil: { adminKey, publicIds: { <key id>: <Tinfoil key public_id> }, match: the ledger's matchTinfoilRecord } }
  */
-export function createProviderApi({ routes: routeList = [], pools = {}, modules = {}, releaseKeys = [], releaseThreshold = 1, acceptedList: firstList = null, stateStore = null, probePools = {}, billing = {}, now = Date.now, onAlert = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log: logArg = () => {} } = {}) {
+export function createProviderApi({ routes: routeList = [], pools = {}, modules = {}, releaseKeys = [], releaseThreshold = 1, acceptedList: firstList = null, stateStore = null, probePools = {}, billing = {}, nearBuilds = null, buildRule = () => true, now = Date.now, onAlert = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log: logArg = () => {} } = {}) {
   const log = (what, fields) => {
     try {
       logArg(what, fields);
@@ -163,7 +166,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
   const quarantine = new Map(); // `${provider}|${machine}` → { route, measurement, since }
   const inflight = new Map(); // route id → Promise (single-flight full check)
   const graceAlerted = new Set(); // R-G6 grace alerts already raised
-  const ruleAdmitted = new Map(); // R-P3: kind|value → { route, kind, project, version, measurement, at } admitted by a release rule
+  const ruleAdmitted = new Map(); // R-P3: kind|value → { route, kind, project, version, measurement, at, seen_at } admitted by a release rule or the build rule
+  const buildRefused = new Map(); // R-P3: route id → { kind, value, reason, about, more, since, at }: why the build rule did not admit what runs there now
   // Last failed check per route for health (describe().routes[].last_failure): term and reason are built only from
   // code constants (content-free); a value outside the enum charset or carrying a hex run or a long hex/dotted run (a key, machine id, UUID or address) is shown
   // as 'other'. Never cleared: `at` says how old it is.
@@ -299,6 +303,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           Object.assign(persisted, { accepted_list_highest: version, accepted_list_highest_sha256: sha256 });
         }
       : null,
+    buildRule,
     now,
     onAlert: alert,
     onChange: ({ version, previous }) => {
@@ -508,6 +513,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     accepted_list_version: e.accepted_list_version,
     tcb_policy_version: e.tcb_policy_version,
     ...(e.tcb_grace_until != null ? { tcb_grace: true, tcb_grace_until: e.tcb_grace_until } : {}), // R-G6 (the gateway alerts)
+    ...(e.by_build_rule ? { by_build_rule: true } : {}), // R-P3: only the build rule admits it (the gateway keeps its evidence from apps that do not know the rule)
   });
 
   function checkThrew(route, e) {
@@ -559,7 +565,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     }
     let result;
     try {
-      result = await mod.check(route, { now, tcbPolicy: list.tcbPolicy() });
+      const entries = list.current()?.body.entries ?? [];
+      result = await mod.check(route, { now, tcbPolicy: list.tcbPolicy(), ...(route.provider === 'near' && nearBuilds ? { builds: nearBuilds, later: () => judgedNow(route.id), entries: buildRule() ? entries : entries.filter((e) => e.kind !== BUILD_RULE_KIND) } : {}) });
     } catch (e) {
       return checkThrew(route, e);
     }
@@ -580,7 +587,17 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     const failedKeys = new Set(); // enclave keys reported by a machine that failed or was quarantined
     const failures = []; // [term, reason] of machines that failed a check (health: the root one is recorded)
     const t = now();
+    const no = (result?.machines ?? []).map((m) => m?.facts?.refused).find(Boolean); // why the build rule did not admit a value here
+    if (no && (dropGen.get(route.id) ?? 0) === gen) {
+      const was = buildRefused.get(route.id);
+      buildRefused.set(route.id, { ...no, since: was && was.value === no.value && was.reason === no.reason && was.about === no.about ? was.since : t, at: t });
+    }
+    else if (!(result?.machines ?? []).some((m) => m?.error || m?.pending)) buildRefused.delete(route.id);
+    const pending = (result?.machines ?? []).filter((m) => m?.pending); // R-P3: still being judged: not used, and no failure either
+    for (const m of pending) failedKeys.add(m.facts.enclave_key); // I2: nor is any machine with the same key
+    if (pending.length > 0) allService = false; // and no earlier entry is kept: such a machine may hold its key
     for (const m of result?.machines ?? []) {
+      if (m?.pending) continue;
       try {
         if (m?.error) throw m.error; // a machine whose cryptographic check failed in the module
         const ev = evaluateMachine(route.provider, m.facts, { acceptedList: list, now: t, router: isRouterRoute(route) });
@@ -596,10 +613,14 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         for (const kind of ev.admitted_by_rule) {
           // R-P3: "Each newly admitted measurement is logged and alerted" (once per value and process)
           const measurement = m.facts.measurements[kind];
-          if (ruleAdmitted.has(`${kind}|${measurement}`)) continue;
+          const before = ruleAdmitted.get(`${kind}|${measurement}`);
+          if (before) {
+            before.seen_at = t;
+            continue;
+          }
           if (ruleAdmitted.size >= 256) ruleAdmitted.delete(ruleAdmitted.keys().next().value);
           const { project, version } = m.facts.releases[kind];
-          ruleAdmitted.set(`${kind}|${measurement}`, { route: route.id, kind, project, version, measurement, at: t });
+          ruleAdmitted.set(`${kind}|${measurement}`, { route: route.id, kind, project, version, measurement, at: t, seen_at: t });
           alert('measurement_admitted_by_rule', { route: route.id, kind, project, version, measurement });
         }
         const checkedAt = m.facts.nonce.at;
@@ -609,6 +630,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           enclave_key: m.facts.enclave_key,
           machine: m.facts.machine,
           measurement: ev.measurement,
+          by_build_rule: route.provider === 'near' && ev.admitted_by_rule.length > 0,
           checked_at: checkedAt,
           accepted_list_version: listVersion,
           tcb_policy_version: policyVersion,
@@ -667,6 +689,15 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       accepted = accepted.filter((e) => !failedKeys.has(e.enclave_key));
     }
     const s = state.get(route.id);
+    if (accepted.length === 0 && failures.length === 0 && pending.length > 0) {
+      // Nothing to use until that is known (seconds): the route steps aside, and judgedNow brings it back. Nobody is alerted for it.
+      dropRoute(route.id, 'being_judged');
+      noteCheck(route.id, false, 'fetch');
+      const wasUp = s.status === 'up';
+      markDown(s, 'down', t + DOWN_RETRY_MS, route.id, 'being_judged');
+      if (wasUp) beingJudged.set(route.id, s.until);
+      return [];
+    }
     if (accepted.length === 0) {
       if (failures.length === 0) recordFailure(route.id, 'check', 'no_machine_passed'); // no machine, or only keys shared with a failed one
       if (soft && failed > 0 && allService && quarantined === 0 && softKept(route, serviceKeys)) return [];
@@ -1095,6 +1126,16 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       recheckNow(routeId);
     }
   }
+  const beingJudged = new Map(); // route id → until: down only because a machine of theirs is being judged (another cause sets another end)
+  /** R-P3: what a check did not wait for is known now: checked again at once, behind a check that runs. */
+  function judgedNow(id) {
+    Promise.resolve(inflight.get(id)).catch(() => {}).then(() => {
+      const s = state.get(id);
+      if (s.status === 'down' && s.until === beingJudged.get(id)) Object.assign(s, { status: 'up', until: 0 });
+      beingJudged.delete(id);
+      recheckNow(id);
+    });
+  }
   // The due re-check starts at once in the background (single-flight with verify), so a provider that went down is
   // marked down (G3) before the next request picks its route, instead of failing that request's verify too (drill).
   // A check already running began before the failure (or under the old list): its result must not stand for the
@@ -1291,6 +1332,23 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       if (r?.ok && !r.unchanged) for (const id of routes.keys()) recheckNow(id); // the same list again: nothing to do
       return r;
     },
+    /** The operator switched NEAR's build rule on or off. Off: what it let in is dropped, and those routes are checked again at once. On: the
+     *  quarantined ones are. A check that runs now is judged by the switch as it stands at its end (accepted-list.js admits). */
+    buildRuleSwitched() {
+      const on = buildRule();
+      if (!on) for (const [k, x] of ruleAdmitted) if (x.kind.startsWith('near-')) ruleAdmitted.delete(k);
+      buildRefused.clear();
+      for (const { id, provider } of routes.values()) {
+        if (provider !== 'near') continue;
+        const s = state.get(id);
+        if (on && s.status === 'quarantined') Object.assign(s, { status: 'up', until: 0 });
+        else if (on || ![...(cache.get(id)?.values() ?? [])].some((e) => e.by_build_rule)) continue;
+        if (!on) dropRoute(id, 'build_rule_off');
+        recheckNow(id);
+      }
+    },
+    /** The entries of the signed list in force (near-builds.js: which configurations it names). */
+    acceptedEntries: () => list.current()?.body.entries ?? [],
     clearReview(route_id) {
       const s = state.get(route_id);
       if (!s) {
@@ -1365,11 +1423,11 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       return {
         accepted_list_version: list.version(),
         accepted_list_expires_at: list.expiresAt(),
-        routes: [...routes.keys()].map((id) => [id, statusOf(id)]).map(([id, status]) => ({ id, status, entries: cache.get(id)?.size ?? 0, ...(lastFailure.has(id) ? { last_failure: { ...lastFailure.get(id) } } : {}), ...(lastRefusal.has(id) ? { last_refusal: { ...lastRefusal.get(id) } } : {}), ...(lastDown.has(id) ? { last_down: { ...lastDown.get(id) } } : {}), ...(status !== 'up' ? { down_cause: downCause(id) } : {}), ...(state.get(id).check ? { failing_since: state.get(id).check.since } : {}) })),
+        routes: [...routes.keys()].map((id) => [id, statusOf(id)]).map(([id, status]) => ({ id, status, entries: cache.get(id)?.size ?? 0, ...(lastFailure.has(id) ? { last_failure: { ...lastFailure.get(id) } } : {}), ...(lastRefusal.has(id) ? { last_refusal: { ...lastRefusal.get(id) } } : {}), ...(lastDown.has(id) ? { last_down: { ...lastDown.get(id) } } : {}), ...(status !== 'up' ? { down_cause: downCause(id) } : {}), ...(state.get(id).check ? { failing_since: state.get(id).check.since } : {}), ...(buildRefused.has(id) ? { build_refused: { ...buildRefused.get(id) } } : {}) })),
         unknown_route: { ...unknownRoute }, // verify() for a route id not configured here (answered [])
         probe_keys_missing: PROVIDERS.filter((p) => [...routes.values()].some((r) => r.provider === p) && !probeKeys.has(p)), // E5 probes skip these
         quarantined_machines: quarantine.size,
-        admitted_by_rule: [...ruleAdmitted.values()].map((x) => ({ ...x })), // R-P3: accepted by a release rule, not listed
+        admitted_by_rule: [...ruleAdmitted.values()].map((x) => ({ ...x })), // R-P3: accepted by a release rule or the build rule, not listed
         slow_routes: slow.describe(),
         ...(slowSight.describe().length > 0 ? { sight_paused: slowSight.describe() } : {}),
         no_balance: balances.describe(),

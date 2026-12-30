@@ -6,6 +6,8 @@
 // Pure: no network, no key, no clock of its own. Nothing here changes the list or the gateway.
 import { MEASUREMENT_KINDS, isOpenRoute, kindsOf } from './constants.js';
 import { releaseAdmits } from '../../../packages/idyl-provider-verify/src/release-rule.js';
+import { buildRuleOf } from '../../../packages/idyl-protocol/src/build-rule.js';
+import { BUILD_KINDS } from '../../../packages/idyl-provider-verify/src/build-rule.js';
 
 const K = (...parts) => JSON.stringify(parts); // unambiguous keys: NEAR workload values contain '|'
 
@@ -25,6 +27,8 @@ export const DEFAULT_EXPIRING_WITHIN_MS = 24 * 3_600_000; // a day's notice (pil
  *           serving: machines the gateway would accept (I2 per enclave key, as api.js)
  *   drift:  [{ route, provider, kind, value, machines, since, new }]   values the list does not accept, per route
  *   by_rule: [{ route, kind, value, project, version }]   values not listed but admitted by a release rule (R-P3): no drift
+ *   by_build_rule: [{ route, kind, value }]   values of NEAR's not listed, while the list has its build rule: the gateway judges them itself
+ *           (its health and its notices say how; this watch fetches no proofs), so they are neither drift nor an alert here
  *   projects: [{ route, config, listed }]   Tinfoil routes whose list `project` entry is missing (listed null) or differs
  *           from the route config (v0.4 apps' re-check; the gateway does not read these entries)
  *   alerts: [{ level: 'warn'|'page', what, ...fields }]
@@ -48,6 +52,8 @@ export function checkDrift({ list, signed = false, measured, routes = [], prev =
   const out = [];
   const drift = [];
   const byRule = new Map();
+  const byBuildRule = new Map();
+  const hasBuildRule = buildRuleOf(entries) !== null;
   const projects = [];
   const alerts = [];
   for (const r of routes) {
@@ -67,6 +73,10 @@ export function checkDrift({ list, signed = false, measured, routes = [], prev =
         const release = m.releases?.[kind];
         if (releaseAdmits(entries, r.provider, kind, v, release)) {
           byRule.set(K(r.id, kind, v), { route: r.id, kind, value: v, project: release.project, version: release.version });
+          continue;
+        }
+        if (hasBuildRule && r.provider === 'near' && BUILD_KINDS.includes(kind)) {
+          byBuildRule.set(K(r.id, kind, v), { route: r.id, kind, value: v });
           continue;
         }
         any = true;
@@ -132,8 +142,9 @@ export function checkDrift({ list, signed = false, measured, routes = [], prev =
   if (expired) lines.push('! The list has EXPIRED: the gateway refuses EVERY route until a new list is signed, whatever the comparison below says.');
   const count = (s) => out.filter((x) => x.status === s).length;
   lines.push(`Routes: ${count('ok')} match, ${count('partial')} partly drifted, ${count('all')} fully drifted, ${count('refused')} refused for another check, ${count('not_measured')} not measured (of ${out.length}).`);
-  if (drift.length === 0 && count('not_measured') === 0 && count('refused') === 0 && !expired) lines.push(`NO DRIFT: every measured machine shows only values in the list${byRule.size ? ' or admitted by its release rules' : ''}.`);
+  if (drift.length === 0 && count('not_measured') === 0 && count('refused') === 0 && !expired) lines.push(`NO DRIFT: every measured machine shows only values in the list${byRule.size ? ' or admitted by its release rules' : ''}${byBuildRule.size ? ' or judged by its build rule' : ''}.`);
   for (const x of byRule.values()) lines.push(`  = ${x.route}: ${x.kind} ${short(x.value)} (release ${x.project} ${x.version}) accepted by release rule, not signed by IDYL.`);
+  for (const x of byBuildRule.values()) lines.push(`  = ${x.route}: ${x.kind} ${short(x.value)} not listed: the gateway judges it by NEAR's build rule (ops.mjs near-rule says how).`);
   for (const x of out) {
     if (x.status === 'ok') continue;
     const name = PROVIDER_NAME[x.provider] ?? x.provider;
@@ -156,7 +167,7 @@ export function checkDrift({ list, signed = false, measured, routes = [], prev =
   }
   for (const a of alerts) if (a.alert === 'accepted_list_expiring') lines.push(`  ~ ${a.what}.`);
   if (drift.length) lines.push('Next: run accepted-refresh.mjs for a new body with these values (a release-key holder reviews and signs).');
-  return { list: { version: list?.version ?? null, signed, issued_at: list?.issued_at ?? null, expires_at: list?.expires_at ?? null }, routes: out, drift, by_rule: [...byRule.values()], projects, alerts, level, lines };
+  return { list: { version: list?.version ?? null, signed, issued_at: list?.issued_at ?? null, expires_at: list?.expires_at ?? null }, routes: out, drift, by_rule: [...byRule.values()], by_build_rule: [...byBuildRule.values()], projects, alerts, level, lines };
 }
 
 /**

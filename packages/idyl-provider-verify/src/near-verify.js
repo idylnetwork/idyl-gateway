@@ -10,7 +10,8 @@
 //     known image repositories in the gateway, a signed compose-manager log from the same configuration, manager image
 //     from nearaidev/compose-manager. Sigstore/GitHub build provenance is not checked here (GitHub refuses hybrid-only
 //     TLS): it runs in the review before an AcceptedList is signed (services/provider-tee bin/near-provenance.mjs), on
-//     the compose hashes and compose-manager image the list then pins.
+//     the compose hashes and compose-manager image the list then pins, and for values that only a signed build rule lets in, from
+//     Docker Hub's copies of the proofs (build-rule.js).
 // The SDK checks: quote report_data binding (gateway: sha256(signing address ‖ TLS SPKI) ‖ nonce; model: signing
 // address ‖ nonce), debug off, app_compose ↔ MRCONFIGID, event log replay ↔ RTMR3, model public key = signing address,
 // compose-manager actions hash ↔ its quote, NVIDIA payload nonce = client nonce.
@@ -359,10 +360,25 @@ export function runtimeEvent(eventLog, name) {
   return hits.length === 1 ? lower(hits[0].event_payload) : null;
 }
 
+/**
+ * R-P3 build rule: which app of the provider's this machine runs and which key service gave it its keys, out of its own event log
+ * (runtimeEvent: only after the replay to the quote). → { app_id, mr_kms, key_provider: '<name>:<id>' }, each null when it is not said once.
+ */
+export function machineFrom(eventLog) {
+  let kp = null;
+  try {
+    const j = JSON.parse(Buffer.from(runtimeEvent(eventLog, 'key-provider'), 'hex').toString('utf8'));
+    if (typeof j?.name === 'string' && typeof j.id === 'string') kp = `${j.name}:${j.id}`;
+  } catch {
+    /* null */
+  }
+  return { app_id: runtimeEvent(eventLog, 'app-id'), mr_kms: runtimeEvent(eventLog, 'mr-kms'), key_provider: kp };
+}
+
 // ---- gateway and model verification ---------------------------------------------------------------------------------
 
 /**
- * verifyGateway({ json, nonce, observedSpki, quotes, tcbPolicy, at }) → { spki, signer, compose, os, tcb, images }
+ * verifyGateway({ json, nonce, observedSpki, quotes, tcbPolicy, at }) → { spki, signer, compose, os, tcb, images, text, from }
  * The gateway is common to every model machine: a failure here fails the whole check.
  */
 export async function verifyGateway({ json, nonce, observedSpki, quotes, tcbPolicy, at }) {
@@ -389,7 +405,7 @@ export async function verifyGateway({ json, nonce, observedSpki, quotes, tcbPoli
   const compose = sha256hex(v.deployment.appCompose);
   const rc = v.deployment.runtimeMeasurements?.composeHash;
   if (rc != null && lower(rc) !== compose) throw new CheckFailed('measurement', 'gateway_compose_hash');
-  return { spki: lower(v.tlsBinding.spkiFingerprint), signer: lower(v.signer.signingAddress), compose, os: osMeasurement(rep), tcb: rep.tcb, images, tcb_grace_until: graceEnd(t) };
+  return { spki: lower(v.tlsBinding.spkiFingerprint), signer: lower(v.signer.signingAddress), compose, os: osMeasurement(rep), tcb: rep.tcb, images, tcb_grace_until: graceEnd(t), text: v.deployment.appCompose, from: machineFrom(attestation.eventLog) };
 }
 
 /**
@@ -463,5 +479,7 @@ export async function verifyModel({ raw, nonce, quotes, gpu, tcbPolicy, at, mode
     // this detects an honest swap; a manager that lies about its own image is not caught here.
     workload: `${model}|${manager.workload};manager=${manager.manager}`,
     tcb_grace_until: graceEnd(cmTcb), // R-G6: the compose manager's quote (the model's is G4's)
+    text: v.deployment.appCompose, // R-P3 build rule: judged only when the list does not name its hash
+    from: machineFrom(attestation.eventLog),
   };
 }

@@ -7,8 +7,6 @@ const BEST = 'kimi-k3.1-pro';
 export const SIMPLE_TASK = Object.freeze({ Best: 'Complex tasks', Everyday: 'Quick questions' });
 /** In the open menu, on each choice: what it is for and which one costs more. The exact prices are in Pro. */
 export const SIMPLE_HINT = Object.freeze({ Best: 'Hard tasks, costs more', Everyday: 'Quick tasks, cheaper' });
-/** The same as SECTIONS says, in one line: a phone's own menu has no room for the sentence. */
-export const PRIVACY_LINE = Object.freeze({ private: 'Nobody can read your messages', open: 'Lower price, but the provider could read your messages' });
 export const simpleTierHint = (key) => key.endsWith('unrestricted') ? 'Fewer refusals' : 'Usual safeguards';
 export function simpleName(o) {
   if (o?.tier !== 'standard' && o?.tier !== 'unrestricted') return null;
@@ -27,25 +25,38 @@ export function initialModel(offerings) {
 
 // R-FC1. This display preference survives sign-out. Keep the account ID out of the storage key.
 const prefix = 'idyl.web.model-view.';
-const key = (account) => prefix + 'v2.' + createHash('sha256').update(prefix + account).digest('hex');
+const named = (version, account) => prefix + version + '.' + createHash('sha256').update(prefix + account).digest('hex');
+const key = (account) => named('v3', account);
 const validView = (v) => v === 'simple' || v === 'pro';
 
 export function saveView(account, view) {
   try { globalThis.localStorage.setItem(key(account), view); } catch { /* this page only */ }
 }
 
-export function loadView(account, created) {
+/** The account's own view in this browser; Simple for everybody who has not chosen one since 2026-12-30 (R-FC1). What was kept before that, under two older names, counts no more. */
+export function loadView(account) {
   try {
     const store = globalThis.localStorage;
+    for (const old of [prefix + account, named('v2', account)]) store.removeItem(old);
     const saved = store.getItem(key(account));
-    const legacy = store.getItem(prefix + account);
-    if (legacy !== null) store.removeItem(prefix + account);
     if (validView(saved)) return saved;
-    if (validView(legacy)) {
-      saveView(account, legacy);
-      return legacy;
-    }
   } catch { /* no storage */ }
-  if (created) saveView(account, 'simple');
-  return created ? 'simple' : 'pro';
+  return 'simple';
+}
+
+// The model the person picked last, for a new conversation (R-FC1). Kept like the view: per account, in this browser, never with the account's ID.
+const pickPrefix = 'idyl.web.last-model.';
+const pickKey = (account) => pickPrefix + createHash('sha256').update(pickPrefix + account).digest('hex');
+
+export function savePick(account, { offering, open }) {
+  try { globalThis.localStorage.setItem(pickKey(account), JSON.stringify({ offering, open })); } catch { /* this page only */ }
+}
+
+/** → { offering, open } or null: nothing was picked since 2026-12-30. */
+export function loadPick(account) {
+  try {
+    const { offering, open } = JSON.parse(globalThis.localStorage.getItem(pickKey(account)));
+    if (typeof offering === 'string' && offering && offering.length <= 120 && typeof open === 'boolean') return { offering, open };
+  } catch { /* nothing kept */ }
+  return null;
 }

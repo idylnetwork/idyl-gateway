@@ -74,6 +74,8 @@ export function createMockProvider({ routes: given = MOCK_ROUTES, scenarios = {}
       return byId(route?.id) ? `mockkey-${route.id.split(':')[0]}` : null;
     },
     loadAcceptedList: () => ({ ok: false, reason: 'mock' }),
+    buildRuleSwitched() {},
+    acceptedEntries: () => [],
     clearReview(id) {
       const r = byId(id);
       if (!r || r.status !== 'review') return false;

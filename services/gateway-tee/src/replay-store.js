@@ -4,7 +4,7 @@
 // the client checks against its stored record of that boot (the client's "old boot record").
 // Content-free: ids, codes, hashes, signatures, provider attestation documents.
 //
-//   seg-<n>.jsonl   records, one line each: {"id": request_id, "v": { code } | { evidence, evidenceRef?, evidenceParted? }}
+//   seg-<n>.jsonl   records, one line each: {"id": request_id, "v": { code } | { evidence, evidenceRef?, evidenceParted?, buildRule? }}
 //                   written to the newest segment; a segment holds maxEntries/SEGMENTS lines; the oldest segment is
 //                   deleted once the others hold maxEntries (no rewrite, no pause on the request path)
 //   pev/<hash>.b64  provider evidence by provider_attestation_hash (hex): tmp + fsync + rename, checked against its

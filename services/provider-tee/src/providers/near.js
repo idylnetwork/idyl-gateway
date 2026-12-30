@@ -45,6 +45,7 @@ import { PROOF, PROOF_FETCH, TRANSPORT } from '../constants.js';
 import { createPccsCollateral } from './near-collateral.js';
 import { createQuoteVerifier, verifyGateway, verifyModel, SIGNING_ALGO, E2EE_VERSION } from '../../../../packages/idyl-provider-verify/src/near-verify.js';
 import { factsOf } from '../../../../packages/idyl-provider-verify/src/near.js';
+import { buildEvidence } from '../../../../packages/idyl-provider-verify/src/build-rule.js';
 
 export { recheck } from '../../../../packages/idyl-provider-verify/src/near.js';
 import { nearUpstreamBody } from './near-fields.js';
@@ -161,12 +162,23 @@ export function createModule({
       for (const r of machines) if (!r.error) Object.assign(r, { error: new CheckFailed(first.term, `other_machine:${first.reason.replace(/^(shared_key|other_machine):/, '')}`), facts: { machine: r.m.instance, enclave_key: r.m.key, tls: { group } } });
     }
     const collateralUsed = Object.fromEntries(quotes.collateral);
+    for (const r of machines) if (!r.error) r.facts = factsOf({ g, m: r.m, nonce, echoed: lower(r.raw.request_nonce), at, group, binding });
+    // R-P3 build rule: values the signed list does not name. Only here is anything fetched (near-builds.js), so a machine whose
+    // values are all listed never waits for it. Whether they are accepted is still G4's word, with every other term. A machine that is
+    // still being judged is `pending`: neither used nor failed, and ctx.later is called when it is known.
+    if (ctx.builds) {
+      const ready = machines.filter((r) => !r.error);
+      const judged = await ctx.builds.judgeAll(ready.map((r) => ({ key: r.m.key, facts: r.facts, g, m: r.m })), { entries: ctx.entries ?? [], route: { model: route.upstream_model }, later: ctx.later });
+      ready.forEach((r, i) => (judged[i] ? Object.assign(r.facts, judged[i]) : (r.pending = true)));
+    }
     return {
       machines: machines.map((r) => {
         if (r.error) return r;
+        if (r.pending) return { pending: true, facts: r.facts };
         const { m, raw } = r;
+        const build = buildEvidence(r.facts.releases ?? {});
         return {
-          facts: factsOf({ g, m, nonce, echoed: lower(raw.request_nonce), at, group, binding }),
+          facts: r.facts,
           handle: { base, spki: g.spki, key: m.key, signer: m.signer, upstream: route.upstream_model },
           data: {
             v: 1,
@@ -179,6 +191,7 @@ export function createModule({
             ...(m.gpu.keys ? { nras_keys: m.gpu.keys } : {}), // replaces the whole JWKS (never used by the client)
             ...(m.gpu.crl ? { nras_crl: m.gpu.crl } : {}),
             collateral: collateralUsed,
+            ...(build ? { build } : {}), // what was compared with and the proofs, so that an app can judge the same again
           },
         };
       }),

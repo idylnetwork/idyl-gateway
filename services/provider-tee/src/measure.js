@@ -9,9 +9,10 @@ import { TINFOIL_RELEASE_IDENTITY, TINFOIL_ROUTER_IDENTITY, RELEASE_RULE_KIND } 
 import { evaluateMachine } from '../../../packages/idyl-provider-verify/src/g4.js';
 
 /**
- * measure(routes, { modules, now, tcbPolicy }) → {
+ * measure(routes, { modules, now, tcbPolicy, builds, entries }) → {
  *   machines: [{ route, provider, machine, enclave_key, measurements: { kind: value }, releases? }]   every machine that passed
- *             releases (Tinfoil): the signed, logged release that names each value (R-P3 release rule)
+ *             releases: the signed, logged release that names a value (R-P3): Tinfoil's; NEAR's when `builds` (near-builds.js) judged
+ *             it by the build rule in `entries`; build_refused: why that did not accept a value of this machine
  *   refused:  [{ route, machine|null, enclave_key|null, term, reason }]   a route or machine that failed a term
  * enclave_key (null when the module gave none): the gateway accepts a key only when every machine reporting it passed
  * (I2; NEAR shares one model key across an app's machines), so the drift watch needs it.
@@ -19,7 +20,7 @@ import { evaluateMachine } from '../../../packages/idyl-provider-verify/src/g4.j
  * }
  * routes: iterable of the measured route config ({ id, provider, upstream_model, project? }).
  */
-export async function measure(routes, { modules, now = Date.now, tcbPolicy = DEFAULT_TCB_POLICY } = {}) {
+export async function measure(routes, { modules, now = Date.now, tcbPolicy = DEFAULT_TCB_POLICY, builds = null, entries = [] } = {}) {
   const machines = [];
   const refused = [];
   const out = new Map();
@@ -34,7 +35,7 @@ export async function measure(routes, { modules, now = Date.now, tcbPolicy = DEF
     }
     let res;
     try {
-      res = await mod.check(r, { now, tcbPolicy });
+      res = await mod.check(r, { now, tcbPolicy, ...(builds && r.provider === 'near' ? { builds, entries } : {}) });
     } catch (e) {
       refused.push({ route: r.id, machine: null, term: e?.term ?? 'fetch', reason: e?.reason ?? e?.code ?? 'error' });
       continue;
@@ -57,7 +58,7 @@ export async function measure(routes, { modules, now = Date.now, tcbPolicy = DEF
         ms[kind] = m.facts.measurements[kind];
         out.set(`${r.provider}|${kind}|${ms[kind]}`, { provider: r.provider, kind, measurement: ms[kind] });
       }
-      machines.push({ route: r.id, provider: r.provider, machine: name, enclave_key: key, measurements: ms, ...(m.facts.releases ? { releases: m.facts.releases } : {}) });
+      machines.push({ route: r.id, provider: r.provider, machine: name, enclave_key: key, measurements: ms, ...(m.facts.releases ? { releases: m.facts.releases } : {}), ...(m.facts.refused ? { build_refused: m.facts.refused } : {}) });
     }
   }
   return { machines, refused, entries: [...out.values()] };

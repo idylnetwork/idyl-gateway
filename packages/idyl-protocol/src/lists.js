@@ -17,6 +17,7 @@
 //   compared exactly.
 //   v0.4: also { provider: 'tinfoil', kind: 'project', route, value } (the pinned Tinfoil project of a route).
 //   v0.7: also { provider: 'tinfoil', kind: 'release-rule', admits, project, <signing identity> } (R-P3 release rule).
+//   v0.30: also { provider: 'near', kind: 'near-build-rule', measurement: <canonical JSON of the rule> } (R-P3 build rule, build-rule.js).
 import { canonicalBytes } from './canonical.js';
 import { DOMAIN, LIMITS } from './constants.js';
 import { hybridSign, hybridVerify, fingerprint, fromReleaseKeyJson } from './hybrid-sig.js';
@@ -24,6 +25,7 @@ import { sha256, hex } from './bytes.js';
 import { T, check } from './schema.js';
 import { ProtocolError } from './errors.js';
 import { TcbPolicy } from './tcb.js';
+import { lintBuildRules } from './build-rule.js';
 
 const H48 = T.hex(48);
 export const ReleaseEntry = T.obj({
@@ -112,6 +114,7 @@ export function lintAcceptedList(body) {
       if (e.provider !== 'tinfoil' || other.length || !Object.keys(known).length) out.push(`entries[${i}]: release-rule: not Tinfoil's known signing identity (${other.join(', ') || 'provider or admits'})`);
     }
   });
+  out.push(...lintBuildRules(body?.entries));
   return out;
 }
 export const AcceptedEntry = (v, p) => (v?.kind === 'project' ? ProjectEntry : v?.kind === RELEASE_RULE_KIND ? ReleaseRuleEntry : MeasurementEntry)(v, p);
