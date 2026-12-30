@@ -47,12 +47,12 @@ function picturesHealth({ pictures: p, ...rest }, off) {
 }
 
 /** Dictation (dictation.js): { on, available, out_since, reserve_since, in_flight, switched, routes: [{ id, up, cause?, paused, done, last_failure? }] }, or { off: why }. Same rules. */
-/** Captcha (captcha.js): { on, available, host, key_set, in_flight, solved, failed, out_since }, or { off: why } when off since boot. Same rules. */
+/** Captcha (captcha.js): { on, available, host, key_set, in_flight, solved, failed, twice: [kinds ordered twice], out_since }, or { off: why } when off since boot. Same rules. */
 function captchaHealth({ captcha: c, ...rest }, off) {
   if (off) return { ...rest, captcha: { off: enumOr(off) } };
   if (!c) return rest;
   const at = (v) => (Number.isSafeInteger(v) ? v : null);
-  return { ...rest, captcha: { on: c.on === true, available: c.available === true, host: enumOr(c.host), key_set: c.key_set === true, in_flight: at(c.in_flight) ?? 0, solved: at(c.solved) ?? 0, failed: at(c.failed) ?? 0, out_since: at(c.out_since) } };
+  return { ...rest, captcha: { on: c.on === true, available: c.available === true, host: enumOr(c.host), key_set: c.key_set === true, in_flight: at(c.in_flight) ?? 0, solved: at(c.solved) ?? 0, failed: at(c.failed) ?? 0, twice: (c.twice ?? []).map((k) => enumOr(k)), out_since: at(c.out_since) } };
 }
 
 function dictationHealth({ dictation: d, ...rest }, off) {

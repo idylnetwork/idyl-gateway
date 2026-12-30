@@ -9,10 +9,12 @@
 //   sitekey, or the picture alone. Never cookies, never the page's text.
 //   The service's own `cost` is what we pay; the person pays our price (config `captcha.price`, by kind). A failed
 //   captcha (no solution, ERROR_CAPTCHA_UNSOLVABLE) costs nothing.
+//   A kind whose answer is a token may be ordered twice (R-CP7, 2026-12-30): the first good answer counts, the person pays once.
 import https from 'node:https';
+import { setTimeout as delay } from 'node:timers/promises';
 import { P } from './protocol.js';
 import { RateLimiter } from './ratelimit.js';
-import { CAPTCHAS_PER_MINUTE, CAPTCHAS_CONCURRENT, CAPTCHAS_AT_ONCE, CAPTCHA_POLL_MS } from './constants.js';
+import { CAPTCHAS_PER_MINUTE, CAPTCHAS_CONCURRENT, CAPTCHAS_AT_ONCE, CAPTCHA_POLL_MS, CAPTCHA_SECOND_MS } from './constants.js';
 
 export const CAPTCHA_PRICED_KINDS = Object.freeze(P.CAPTCHA.KINDS);
 const only = (o, keys) => o !== null && typeof o === 'object' && !Array.isArray(o) && Object.keys(o).every((k) => keys.includes(k));
@@ -53,10 +55,12 @@ export function captchaOf(config, costPrices = null) {
   const unused = CAPTCHA_PRICED_KINDS.filter((k) => { const c = cost(k); return Number.isSafeInteger(c) && asked[k] < c; }).map((k) => ({ kind: k, why: 'below_cost' }));
   const price = Object.fromEntries(CAPTCHA_PRICED_KINDS.filter((k) => asked[k] !== undefined && !unused.some((u) => u.kind === k)).map((k) => [k, asked[k]]));
   if (Object.keys(price).length === 0) return { off: 'below_cost', unused };
+  // R-CP7 (2026-12-30): a second order only where both together cost less than the kind's price; a cost that is not known covers none
+  const twice = Object.fromEntries(Object.entries(CAPTCHA_SECOND_MS).filter(([k]) => price[k] !== undefined && Number.isSafeInteger(cost(k)) && 2 * cost(k) < price[k]));
   // as pictures.js: the ledger's offering, kind 'captcha' (charged whole or not at all); price_out is the dearest
   // kind's price, the kind's own price goes with the reservation
   const offering = Object.freeze({ id, kind: 'captcha', price_in: 0, price_out: Math.max(...Object.values(price)), default_max_tokens: P.CAPTCHA.UNITS, routes: Object.freeze(['captcha']) });
-  return Object.freeze({ offering, host, price: Object.freeze(price), tiers: Object.freeze([...tiers]), no_tool: Object.freeze([...no_tool]), per_task, wait_seconds, unused: Object.freeze(unused) });
+  return Object.freeze({ offering, host, price: Object.freeze(price), tiers: Object.freeze([...tiers]), no_tool: Object.freeze([...no_tool]), per_task, wait_seconds, twice: Object.freeze(twice), unused: Object.freeze(unused) });
 }
 
 /** The admin op's payload: {} shows; { on } switches. */
@@ -196,26 +200,45 @@ export function httpsPost(host, path, body, { signal, timeoutMs = CALL_TIMEOUT_M
   });
 }
 
+/** After how long the captcha is ordered a second time, or null: once. A GeeTest v3 challenge is good for one worker only (2captcha's docs). */
+export const secondAfter = (twice, { kind, extra }) => (kind === 'geetest' && extra?.version !== 4 ? null : (twice?.[kind] ?? null));
+
+/** What a captcha without a good answer failed of, when its two orders say different things: no money or a bad key, then unsolvable, then the rest. */
+const WORSE = ['captcha_unsolvable', 'captcha_out'];
+const worse = (a, b) => (a && WORSE.indexOf(a.code) >= WORSE.indexOf(b.code) ? a : b);
+
 /**
- * One captcha at the service: createTask, then getTaskResult every CAPTCHA_POLL_MS until it is ready or the signal
- * says stop (or waitMs is over). → { value, taskId } ; throws { code: 'captcha_unsolvable' | 'captcha_out' |
- * 'captcha_service' }.
+ * One captcha at the service: createTask, then getTaskResult every pollMs until it is ready, the signal says stop or
+ * waitMs is over. → { value, taskId } ; throws { code: 'captcha_unsolvable' | 'captcha_out' | 'captcha_service' }.
+ *
+ * R-CP7 (2026-12-30), secondMs: the same captcha is ordered again when the first order has no answer that long after it was made
+ * (null: never; nor when `wanted` says that nobody waits any more). The first good answer counts and ends the other order, whose
+ * answer is never asked for. An order that fails ends the wait only when no other one runs. The questions about the second
+ * order fall halfway between those about the first.
  */
-export async function solveAtService({ host, key, payload, signal, waitMs, post = httpsPost, pollMs = CAPTCHA_POLL_MS, sleep = (ms, s) => new Promise((r) => { const t = setTimeout(r, ms); s?.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true }); }) }) {
-  const task = captchaTask(payload);
-  if (!task) throw fail('bad_request');
-  try {
-    const made = await post(host, '/createTask', { clientKey: key, task }, { signal });
+export function solveAtService({ host, key, payload, signal, waitMs, secondMs = null, wanted = () => true, post = httpsPost, pollMs = CAPTCHA_POLL_MS }) {
+  const over = new AbortController(); // ends every order
+  const end = () => over.abort();
+  const goesOn = () => { if (over.signal.aborted) throw fail('stopped'); };
+  let until;
+  let nextAsk; // when the service is asked about the first order again
+
+  const order = async (task, isFirst, onMade) => {
+    goesOn();
+    const made = await post(host, '/createTask', { clientKey: key, task }, { signal: over.signal });
     if (made?.errorId) throw fail(codeOf(made.errorCode), made.errorCode ?? 'createTask');
     const taskId = made?.taskId;
     if (taskId === undefined) throw fail('captcha_service', 'no taskId');
-    const until = Date.now() + waitMs;
-    for (;;) {
-      if (signal?.aborted) throw fail('stopped');
-      await sleep(pollMs, signal);
-      if (signal?.aborted) throw fail('stopped');
+    onMade?.();
+    let wait = pollMs;
+    if (!isFirst) wait += (((nextAsk + pollMs / 2 - Date.now()) % pollMs) + pollMs) % pollMs;
+    for (;; wait = pollMs) {
+      if (isFirst) nextAsk = Date.now() + wait;
+      await delay(wait, undefined, { signal: over.signal }).catch(() => {});
+      goesOn();
       if (Date.now() > until) throw fail('captcha_service', 'not ready in time');
-      const got = await post(host, '/getTaskResult', { clientKey: key, taskId }, { signal });
+      const got = await post(host, '/getTaskResult', { clientKey: key, taskId }, { signal: over.signal });
+      goesOn();
       if (got?.errorId) throw fail(codeOf(got.errorCode), got.errorCode ?? 'getTaskResult');
       if (got?.status === 'ready') {
         const value = captchaValueOf(got.solution, payload.kind);
@@ -223,10 +246,37 @@ export async function solveAtService({ host, key, payload, signal, waitMs, post 
         return { value, taskId: String(taskId) };
       }
     }
-  } catch (e) {
-    if (e?.code) throw e;
-    throw fail(signal?.aborted ? 'stopped' : 'captcha_service', String(e?.message ?? e));
-  }
+  };
+
+  return new Promise((resolve, reject) => {
+    const task = captchaTask(payload);
+    if (!task) throw fail('bad_request');
+    let running = 0;
+    let why = null;
+    let timer = null;
+    const finish = (settle, v) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', end);
+      end();
+      settle(v);
+    };
+    const start = (isFirst, onMade) => {
+      running++;
+      order(task, isFirst, onMade).then(
+        (solved) => finish(resolve, solved),
+        (e) => {
+          why = worse(why, e?.code ? e : fail(over.signal.aborted ? 'stopped' : 'captcha_service', String(e?.message ?? e)));
+          if (--running === 0) finish(reject, why);
+        },
+      );
+    };
+    if (signal?.aborted) end();
+    else signal?.addEventListener('abort', end, { once: true });
+    start(true, () => {
+      until = Date.now() + waitMs;
+      if (secondMs !== null) timer = setTimeout(() => { if (!over.signal.aborted && wanted()) start(false); }, secondMs);
+    });
+  });
 }
 
 /**
@@ -271,10 +321,10 @@ export function createCaptcha({ spec, ledger, key = null, post = httpsPost, now 
         else running.delete(accountId);
       };
     },
-    /** One captcha at the service: → { value, taskId }. Throws { code }. */
-    async solve(payload, signal) {
+    /** One captcha at the service: → { value, taskId }. Throws { code }. wanted: whether somebody still waits for it. */
+    async solve(payload, signal, wanted) {
       if (!key) throw fail('captcha_out', 'no key');
-      const r = await solveAtService({ host: spec.host, key, payload, signal, waitMs: waitMs ?? spec.wait_seconds * 1000, post, pollMs });
+      const r = await solveAtService({ host: spec.host, key, payload, signal, waitMs: waitMs ?? spec.wait_seconds * 1000, secondMs: secondAfter(spec.twice, payload), wanted, post, pollMs });
       solved++;
       return r;
     },
@@ -292,7 +342,7 @@ export function createCaptcha({ spec, ledger, key = null, post = httpsPost, now 
     health() {
       const on = onNow();
       const available = on && !!key;
-      return { on, available, host: spec.host, key_set: !!key, in_flight: all, solved, failed, out_since: available ? null : outSince };
+      return { on, available, host: spec.host, key_set: !!key, in_flight: all, solved, failed, twice: Object.keys(spec.twice), out_since: available ? null : outSince };
     },
   };
 }

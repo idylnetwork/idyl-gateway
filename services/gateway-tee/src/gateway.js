@@ -1589,7 +1589,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
    *   - The gateway waits for the service within this call (5 to `wait_seconds`) and shows every ALIVE_INTERVAL_MS that it does (R-CP3,
    *     2026-12-29): the apps give up after 90 s without the headers of an answer. The answer carries the value in one
    *     data frame. A Stop that ends the connection before a value is here leaves it finished and paid for one that
-   *     comes (as a picture); a value that came is always charged.
+   *     comes (as a picture); a value that came is always charged. No second order is made for one who is gone (R-CP7).
    *   - A captcha the service could not solve (ERROR_CAPTCHA_UNSOLVABLE) or a fault of the service: refused after
    *     admission, charge 0 (R-CP7).
    */
@@ -1599,8 +1599,12 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     ctx.refusals = 'captcha_refused';
     const ac = new AbortController();
     let cut = null;
+    let gone = false;
     const abort = (why) => {
-      if (why === 'client_disconnected' && ctx.forwarded) return;
+      if (why === 'client_disconnected') {
+        gone = true;
+        if (ctx.forwarded) return;
+      }
       cut ??= why;
       ac.abort();
     };
@@ -1641,7 +1645,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       let why = null;
       const aliveTimer = setInterval(out.waiting, t.alive);
       try {
-        solved = await bounded(() => captcha.solve(payload, ac.signal), captcha.spec.wait_seconds * 1000 + 5_000, ac.signal);
+        solved = await bounded(() => captcha.solve(payload, ac.signal, () => !gone), captcha.spec.wait_seconds * 1000 + 5_000, ac.signal);
       } catch (e) {
         solved = null;
         why = e?.code ?? 'captcha_service';

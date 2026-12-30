@@ -23,7 +23,7 @@ import { canonicalWithParts, changedAccounts, sealNote } from './snapshots.js';
 import { LedgerError, SimulatedCrash } from './errors.js';
 import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, plausibleUsage, isCount, isAmount, inputBound, answerLength } from './money.js';
 import { isSightCount, setSightIn, sightAsAllIn, sightCharge, sightOffIn, switchOffAfterLoss } from './sight.js';
-import { trialView, trialPrice, fitTrial, holdTrial, finishTrial } from './trial.js';
+import { trialOf, trialView, trialPrice, fitTrial, holdTrial, finishTrial } from './trial.js';
 import * as B from './bonus.js';
 import * as C from './constants.js';
 import * as A from './accounts.js';
@@ -802,12 +802,13 @@ export class Ledger {
     if (typeof account_id !== 'string' || !HEX32.test(account_id)) return null;
     const a = this.committed.accounts[account_id];
     if (!a) return null;
+    // A payment processed by an older release also ends the trial, even after a reversal.
+    const t = this.eventsOf.get(account_id)?.some((id) => this.committed.payment_events[id]) ? undefined : trialOf(a);
     // Compute the minimum with today's reservation margins. I4 can increase them while running.
-    if (a.trial && !a.trial.closed && typeof trialFloor === 'function') {
+    if (t && !t.closed && typeof trialFloor === 'function') {
       trialFloor = trialFloor((id) => this.#marginOf(this.working, this.catalog.offering(id)));
     }
-    // A payment processed by an older release also ends the trial, even after a reversal.
-    const trial = a.trial && !this.eventsOf.get(account_id)?.some((id) => this.committed.payment_events[id]) ? trialView(this.committed, a, trialFloor) : undefined;
+    const trial = t ? trialView(this.committed, a, trialFloor) : undefined;
     return {
       id: a.id,
       ...(trial ? { trial } : {}),

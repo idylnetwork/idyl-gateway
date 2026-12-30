@@ -9,13 +9,25 @@ const BUDGET = 30_000; // micro-USD per account
 const MIN_OUTPUT = 256;
 const MAX_OUTPUT = 2_048;
 const MAX_OUTPUT_CHEAP = 4_096; // where that holds at most a third of BUDGET: thinking counts too, and 2,048 can end before the first word
+// R-FC2 (2026-12-30): new accounts have the allowance since the first gateway with it started, 41 s after this. No gateway ran at this moment.
+const OFFERED_SINCE = Date.UTC(2026, 11, 30, 7, 53);
 const supplierRates = new WeakMap(); // working reservation only. Never in a snapshot, history, or settlement.
 
 /** Lower bound supplied by the gateway for the cheapest eligible input, with any route overhead included. */
 export const trialMinimum = (prices, input, margin) => maxCost(trialPrice(prices), input, MIN_OUTPUT, margin);
 
+/**
+ * What an account has used of its allowance, or undefined: it has none. A new account gets it written when it is made. One from before the
+ * offer has it too: its first call writes it (holdTrial), and from then on only what is written counts, for an older release as well.
+ * Asked only for accounts that never had a credit (the ledger's payment events, which are kept for ever).
+ */
+export function trialOf(acct) {
+  if (acct.trial) return acct.trial;
+  return acct.created_at < OFFERED_SINCE && acct.status === 'active' && acct.balance_usd_micro === 0 ? { used: 0, spent: 0 } : undefined;
+}
+
 export function trialView(state, acct, floor = 1) {
-  const t = acct.trial;
+  const t = trialOf(acct);
   if (!t) return undefined;
   // Accounts with a payment are excluded from the public view by Ledger.account.
   if (t.closed) return { state: 'ended', remaining: 0 };
@@ -37,7 +49,7 @@ export function fitTrial(s, acct, prices, input, wanted, margin) {
   const view = trialView(s, acct);
   if (view?.state === 'busy') throw new LedgerError('rate_limited');
   if (view?.state !== 'active' || acct.balance_usd_micro !== 0) return null;
-  const room = BUDGET - acct.trial.spent;
+  const room = BUDGET - trialOf(acct).spent;
   const most = Math.max(MAX_OUTPUT, Math.min(MAX_OUTPUT_CHEAP, outputHeldBy(BUDGET / 3, prices, input, margin)));
   const tokens = Math.min(wanted, most, outputHeldBy(room, prices, input, margin));
   if (tokens < MIN_OUTPUT) return null;
@@ -45,6 +57,7 @@ export function fitTrial(s, acct, prices, input, wanted, margin) {
 }
 
 export function holdTrial(acct, res, prices, fit) {
+  acct.trial = trialOf(acct);
   acct.trial.used++;
   acct.trial.spent += fit.hold;
   res.trial_hold = fit.hold;

@@ -187,9 +187,15 @@ export const DICTATION_TOTAL_MS = 30_000;
 /** After a failure the main route waits this long, twice as long after each further one, up to the most. */
 export const DICTATION_PAUSE_MS = 60_000;
 export const DICTATION_PAUSE_MAX_MS = 16 * 60_000;
-/** Captcha (captcha.js): the same apart limits; a captcha takes 6 to 60 seconds at the service, the gateway waits that long. */
+/** Captcha (captcha.js): the same apart limits, counted in captchas, not in orders at the service. A captcha takes 5 to over 100 seconds there. */
 export const CAPTCHAS_PER_MINUTE = 10;
 export const CAPTCHAS_CONCURRENT = 2;
 export const CAPTCHAS_AT_ONCE = 16;
 /** How often the service is asked whether a task is ready: its own least is 5 s. */
 export const CAPTCHA_POLL_MS = 5_000;
+/**
+ * R-CP7 (2026-12-30): how long after the first order the same captcha is ordered again, by kind; a kind that is not here is ordered once.
+ * Measured 2026-12-28 to 30: no reCAPTCHA v2 or hCaptcha was solved within 17 s, so waiting would save no order and only cost time: at
+ * once. Turnstile is there at the first question (5 s): again only when that one brought nothing. reCAPTCHA v3: hardly measured, so too.
+ */
+export const CAPTCHA_SECOND_MS = Object.freeze({ 'recaptcha-v2': 0, hcaptcha: 0, geetest: 0, turnstile: 6_000, 'recaptcha-v3': 6_000 });
