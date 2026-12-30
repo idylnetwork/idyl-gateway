@@ -9,7 +9,7 @@
 //                                     tcb_policy_version }]   G4 + R-P2 cache; [] when no machine passes (fail closed)
 //   chat(route, request, signal, enclave, { account_id, key_id? } | { probe: true })  probe: the probe key only (but probeCandidates, 'balance')
 //                                 → async iterable of { type: 'delta', text?, reasoning?, tool_calls?, tokens? } ...
-//                                    then one { type: 'final', usage?, provider_request_id, key_id, proof, hashes }
+//                                    then one { type: 'final', usage?, usage_stale?, usage_peak?, provider_request_id, key_id, proof, hashes }
 //                                    throws ProviderError { code: 'rejected'|'rate_limited'|'error', usage?, key_id? }
 //                                    rate_limited {0,0} before the POST while the key backs off (R-P7, rate-limits.js)
 //                                    key_id given and no longer the account's key → 'rejected' {0,0} before the POST
@@ -1004,6 +1004,8 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         yield {
           type: 'final',
           usage: final.usage ?? undefined,
+          ...(final.usage_peak ? { usage_peak: final.usage_peak } : {}),
+          ...(final.usage_stale === true ? { usage_stale: true } : {}), // more output after the last count (R-FC4)
           provider_request_id: typeof final.provider_request_id === 'string' ? final.provider_request_id : null,
           key_id: key.id,
           ...(usesNativeTools(request) && TOOL_COVERAGE[route.provider] ? { tool_coverage: TOOL_COVERAGE[route.provider] } : {}),

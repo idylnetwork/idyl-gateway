@@ -1,5 +1,6 @@
 // Requirement labels in comments (R-G8, G4, I14, section N, ...) are explained in GLOSSARY.md at the repository root.
 export { openLedger, Ledger, emptyState, abuseReportMessage } from './ledger.js';
+export { trialMinimum } from './trial.js';
 export { LedgerError } from './errors.js';
 export { localAnchor, httpAnchor, AnchorRefused, AnchorUnreachable } from './anchor-client.js';
 export * as constants from './constants.js';

@@ -23,6 +23,7 @@ import { canonicalWithParts, changedAccounts, sealNote } from './snapshots.js';
 import { LedgerError, SimulatedCrash } from './errors.js';
 import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, plausibleUsage, isCount, isAmount, inputBound, answerLength } from './money.js';
 import { isSightCount, setSightIn, sightAsAllIn, sightCharge, sightOffIn, switchOffAfterLoss } from './sight.js';
+import { trialView, trialPrice, fitTrial, holdTrial, finishTrial } from './trial.js';
 import * as B from './bonus.js';
 import * as C from './constants.js';
 import * as A from './accounts.js';
@@ -237,17 +238,17 @@ export class Ledger {
     this.login = {
       walletChallenge: (w, opts) => this.#walletChallenge(w, opts),
       // admitNew: called just before a sign-in would make an account, nothing used up yet; it throws a LedgerError to refuse
-      wallet: (a, { admitNew } = {}) => this.#walletLogin(a, null, admitNew),
+      wallet: (a, { admitNew, trial } = {}) => this.#walletLogin(a, null, admitNew, trial),
       linkWallet: (account_id, a) => this.#walletLogin(a, account_id),
       googleChallenge: (binding) => this.#googleChallenge(binding),
-      google: (a, { admitNew } = {}) => this.#googleLogin(a, null, admitNew),
+      google: (a, { admitNew, trial } = {}) => this.#googleLogin(a, null, admitNew, trial),
       emailStart: (e, group) => this.#emailStart(e, group),
       /** Whether an email address already signs in to an account (the gateway's day cap lets these through). */
       emailHasAccount: (e) => {
         const n = A.normalizeEmail(e);
         return n !== null && this.byMethod.has(`email:${A.emailHash(n)}`);
       },
-      emailFinish: (a, group, { admitNew } = {}) => this.#emailFinish(a, null, group, admitNew),
+      emailFinish: (a, group, { admitNew, trial } = {}) => this.#emailFinish(a, null, group, admitNew, trial),
       linkEmail: (account_id, a, group) => this.#emailFinish(a, account_id, group),
     };
     // history reads (usage): one runs at a time, one per account; see #usageNext
@@ -797,12 +798,19 @@ export class Ledger {
     return { account_id, api_key_id, via: kind, blocked_providers: [...new Set([...acct.blocked_providers, ...this.working.accounts[account_id].blocked_providers])], allow_relay: acct.prefs.allow_relay !== false, open_consent: this.openConsentOf(account_id) };
   }
 
-  account(account_id) {
+  account(account_id, { trialFloor = 1 } = {}) {
     if (typeof account_id !== 'string' || !HEX32.test(account_id)) return null;
     const a = this.committed.accounts[account_id];
     if (!a) return null;
+    // Compute the minimum with today's reservation margins. I4 can increase them while running.
+    if (a.trial && !a.trial.closed && typeof trialFloor === 'function') {
+      trialFloor = trialFloor((id) => this.#marginOf(this.working, this.catalog.offering(id)));
+    }
+    // A payment processed by an older release also ends the trial, even after a reversal.
+    const trial = a.trial && !this.eventsOf.get(account_id)?.some((id) => this.committed.payment_events[id]) ? trialView(this.committed, a, trialFloor) : undefined;
     return {
       id: a.id,
+      ...(trial ? { trial } : {}),
       account_id: a.id,
       quota_tokens_left: 0, // no subscription in the first version
       status: a.status,
@@ -845,7 +853,7 @@ export class Ledger {
   }
 
   /** `sight`: the request has pictures as input (R-V6): one yes, and nothing about them. `fit`: the answer may be shorter where the money ends (R-B3). */
-  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null, sight = false, fit = null } = {}) {
+  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null, sight = false, fit = null, trial = false, supplier_prices = null } = {}) {
     if (typeof request_id !== 'string' || !REQUEST_ID.test(request_id)) throw new LedgerError('bad_request', 'request_id');
     id32(account_id, 'account_id');
     if (api_key_id !== null) id32(api_key_id, 'api_key_id');
@@ -863,7 +871,11 @@ export class Ledger {
     const margin = offering ? this.#marginOf(this.working, offering) : 0;
     // R-C1: the price of the route the gateway picked at admission; it stays with the reservation, whatever the catalog says later
     if (admitted !== null && !isPrice(admitted)) throw new LedgerError('bad_request', 'prices');
-    const from = admitted ?? offering;
+    if (typeof trial !== 'boolean' || (!trial && supplier_prices !== null)) throw new LedgerError('bad_request', 'trial');
+    if (trial && (api_key_id !== null || task_id !== null || sight || Object.hasOwn(PIECES, offering?.kind ?? ''))) throw new LedgerError('bad_request', 'trial');
+    const rates = trial ? trialPrice(supplier_prices) : null;
+    // R-FC2: the user's price is zero. No supplier rate enters the durable record.
+    const from = trial ? { price_in: 0, price_out: 0 } : admitted ?? offering;
     const prices = offering ? { price_in: from.price_in, price_out: from.price_out, ...cachedPriceField(from) } : null;
     // R-B3: { least, usual, shared, places } (money.js answerLength; places: how many requests of an account can run at once): the answer may be shorter than max_tokens, down to `least`, if the money there is asks for it
     if (fit !== null && !isFit(fit)) throw new LedgerError('bad_request', 'fit');
@@ -893,13 +905,15 @@ export class Ledger {
       // After admission (section 4 "Admitted --> Refused: no funds / agent cap reached"): recorded for R-B7.
       const key = apiKeyOf(s, account_id, api_key_id);
       const keyLeft = keyRoom(s, key, this.now());
-      if (fit) {
+      const sponsor = trial && !this.eventsOf.get(account_id)?.length ? fitTrial(s, acct, rates, input_tokens, maxTokens, margin) : null;
+      if (sponsor) maxTokens = sponsor.tokens;
+      if (fit && !trial) {
         const room = roomFor(acct, task, keyLeft);
         maxTokens = answerLength(maxTokens, { room, prices, input_tokens, margin_permille: margin }, { ...fit, others: Math.max(0, fit.places - 1 - runningOf(s, account_id)) });
         cost = maxCost(prices, input_tokens, maxTokens, margin); // R-B1: held for exactly what goes upstream
       }
       let code = null;
-      if (acct.balance_usd_micro < cost) code = 'no_funds'; // G2 (quota is always 0: no subscription)
+      if ((trial && !sponsor) || acct.balance_usd_micro < cost) code = 'no_funds'; // G2 (quota is always 0: no subscription)
       // G6, same tick as G2; a task with no limit (budget_cap null, R-A2 2026-12-16) is bound by G2 only, so a top-up
       // counts at the next request
       else if (task && task.budget_cap !== null && task.spent + task.held + cost > task.budget_cap) code = 'cap_reached';
@@ -942,6 +956,7 @@ export class Ledger {
         started_at: this.now(),
         state: 'held',
       };
+      if (sponsor) holdTrial(acct, s.reservations[request_id], rates, sponsor);
     });
     if (refusal) {
       try {
@@ -973,6 +988,7 @@ export class Ledger {
           this.#mutate((st) => {
             const r = st.reservations[request_id];
             if (!r || this.journalFile.get(request_id)) return; // already gone, or (cannot happen) forwarded
+            if (r.trial_hold) finishTrial(st.accounts[r.account_id], r, false);
             st.accounts[r.account_id].balance_usd_micro += r.max_cost;
             if (r.agent_task_id && st.tasks[r.agent_task_id]) st.tasks[r.agent_task_id].held -= r.max_cost;
             delete st.reservations[request_id];
@@ -1033,7 +1049,7 @@ export class Ledger {
     if (this.halted || this.fenced) throw new LedgerError(this.halted ? 'halted' : 'fenced');
     const res = this.working.reservations[request_id];
     if (!res || this.committed.reservations[request_id]?.state !== 'held') throw new LedgerError('not_reserved');
-    if (res.moved || pieceOf(res)) throw new LedgerError('already_forwarded'); // R-P1: two routes at most; a recording has its own way (markForwarded)
+    if (res.trial_hold || res.moved || pieceOf(res)) throw new LedgerError('already_forwarded'); // R-P1: two routes at most; a recording has its own way (markForwarded)
     const w = this.working;
     const [acct, task, key] = [w.accounts[res.account_id], w.tasks[res.agent_task_id] ?? null, apiKeyOf(w, res.account_id, res.api_key_id)];
     if (acct.status !== 'active' || (task && !task.open) || key?.revoked) return null; // as reserve: no new money is taken (G1)
@@ -1135,7 +1151,7 @@ export class Ledger {
     return { usage: used, usage_source, charge, loss, loss_exact: p.out_of_range ? (BigInt(p.exact) - BigInt(charge)).toString() : null };
   }
 
-  #closeReservation(request_id, { outcome, reason = null, forwarded, usage = null, estimate = null, proof = null, provider_request_id = null }) {
+  #closeReservation(request_id, { outcome, reason = null, forwarded, usage = null, trialLowerBound, trialUnbilled = false, estimate = null, proof = null, provider_request_id = null }) {
     const j = this.journalFile.get(request_id);
     const { result, seq } = this.#mutate((s) => {
       const res = s.reservations[request_id];
@@ -1150,6 +1166,7 @@ export class Ledger {
       }
       keyCharge(apiKeyOf(s, res.account_id, res.api_key_id), c.charge, this.now());
       if (c.loss > 0) this.#recordLoss(s, { request_id, offering_id: res.offering_id, loss: c.loss, loss_exact: c.loss_exact, margin_permille: res.margin_permille, price_in: res.price_in, input_tokens: res.input_tokens, sight: res.sight, route_id: j?.route_id ?? null, account_id: res.account_id });
+      const sponsored = res.trial_hold ? finishTrial(acct, res, forwarded, usage, (e) => this.#emit(e), { outcome, proof, trialLowerBound, unbilled: trialUnbilled, estimate, journalOut: j?.out_tokens }) : 0;
       const prid = provider_request_id ?? j?.provider_request_id ?? null;
       const rec = {
         request_id,
@@ -1168,6 +1185,7 @@ export class Ledger {
         ...(c.usage_source === 'provider' ? cachedField(c.usage) : {}),
         usage_source: c.usage_source,
         amount: c.charge,
+        ...(sponsored ? { sponsored } : {}),
         paid_quota: 0,
         paid_balance: c.charge,
         balance_after: acct.balance_usd_micro,
@@ -1207,7 +1225,7 @@ export class Ledger {
     const hasCount = (u) => !!u && isCount(u.input_tokens) && isCount(u.output_tokens);
     // Section 4/7: a refusal after forwarding is charged what the provider billed (usually 0). The ledger cannot
     // know that: the caller passes it (usage {0, 0} when the provider billed nothing). No guessing on refusals.
-    if (opts.outcome === 'refused' && forwarded && !hasCount(opts.usage) && !hasCount(opts.estimate)) throw new LedgerError('bad_request', 'refused after forwarding: usage required');
+    if (opts.outcome === 'refused' && forwarded && !this.working.reservations[request_id]?.trial_hold && !hasCount(opts.usage) && !hasCount(opts.estimate)) throw new LedgerError('bad_request', 'refused after forwarding: usage required');
     const { seq } = this.#closeReservation(request_id, { ...opts, forwarded });
     await this.#anchored(seq); // R-G3.5: in flight settles when the anchor answers again
     this.journalFile.settled(request_id); // journal entry removed at settle (R-B4)
@@ -1215,14 +1233,14 @@ export class Ledger {
   }
 
   /** R-B2 / R-B3 / R-K1: usage = provider usage or null; estimate = our own count. → R-B7 settlement content. */
-  settle({ request_id, usage = null, estimate = null, proof, outcome = 'settled', provider_request_id = null } = {}) {
+  settle({ request_id, usage = null, trialLowerBound, estimate = null, proof, outcome = 'settled', provider_request_id = null } = {}) {
     if (!PROOFS.has(proof)) return Promise.reject(new LedgerError('bad_request', 'proof'));
-    return this.#end(request_id, { outcome: outcome === 'unverified' ? 'unverified' : 'settled', usage, estimate, proof, provider_request_id });
+    return this.#end(request_id, { outcome: outcome === 'unverified' ? 'unverified' : 'settled', usage, trialLowerBound, estimate, proof, provider_request_id });
   }
 
   /** Refused: charge 0 unless forwarded; after forwarding, what the provider billed (R-B0). */
-  refuse({ request_id, reason = 'refused', usage = null, estimate = null } = {}) {
-    return this.#end(request_id, { outcome: 'refused', reason: String(reason).slice(0, 64), usage, estimate, proof: null });
+  refuse({ request_id, reason = 'refused', usage = null, trialLowerBound, trialUnbilled = false, estimate = null } = {}) {
+    return this.#end(request_id, { outcome: 'refused', reason: String(reason).slice(0, 64), usage, trialLowerBound, trialUnbilled, estimate, proof: null });
   }
 
   /** R-B7: a client that missed the settlement frame asks by request_id. Anchored view only. */
@@ -1450,11 +1468,11 @@ export class Ledger {
     }
     // provider calls in parallel, each bounded by PROVIDER_CALL_TIMEOUT_MS: boot waits at most one timeout
     await Promise.all(decided.map(async (d) => {
-      d.info.record = d.j ? await this.#providerRecord(d.j, d.info.request_id) : null;
+      d.info.record = d.j && !d.res.trial_hold ? await this.#providerRecord(d.j, d.info.request_id) : null;
     }));
     for (let i = 0; i < decided.length; i++) {
       const { info, res } = decided[i];
-      info.rule = this.#refundRule(info, res); // decided before the mutation: nothing in it can throw
+      info.rule = res.trial_hold ? { rule: info.forwarded ? 'd' : 'a', charge: 0, usage: null, source: 'reservation' } : this.#refundRule(info, res); // decided before the mutation: nothing in it can throw
       decided[i] = info;
     }
     if (restoreCtx) {
@@ -1499,6 +1517,8 @@ export class Ledger {
           refund_rule: 'd',
           ...(res.sight ? { sight: true } : {}),
         };
+        // Uncertain supplier bill after a restore: retain the reservation, no measured amount for reconciliation.
+        if (res.trial_hold) finishTrial(acct, res, info.forwarded);
         if (info.estimate === 'restored_unknown') rec.forward_unknown = true; // Policy (14): may be on any route
         delete s.reservations[res.request_id];
         s.records[res.request_id] = rec;
@@ -1831,6 +1851,7 @@ export class Ledger {
       const more = terms ? B.bonusOn(terms, amount) : 0;
       if (!Number.isSafeInteger(s.accounts[account_id].balance_usd_micro + amount + more)) throw new LedgerError('bad_request', 'amount');
       s.accounts[account_id].balance_usd_micro += amount + more;
+      if (s.accounts[account_id].trial) s.accounts[account_id].trial.closed = true; // R-FC4 even if later taken back
       s.payment_events[event_id] = { account_id, amount, applied_at: this.now(), ...(before_final ? { before_final: true } : {}), ...(own_token ? { own_token: true } : {}) };
       this.#indexEvent(event_id, account_id);
       if (more > 0) {
@@ -2117,7 +2138,7 @@ export class Ledger {
   }
 
   /** { wallet | address, nonce | challenge (the exact message), signature (base58) } */
-  async #walletLogin({ wallet, address, nonce, challenge, signature } = {}, linkTo = null, admitNew = null) {
+  async #walletLogin({ wallet, address, nonce, challenge, signature } = {}, linkTo = null, admitNew = null, trial = false) {
     wallet ??= address;
     nonce ??= typeof challenge === 'string' ? /^Nonce: ([0-9a-f]{32})$/m.exec(challenge)?.[1] : undefined;
     const n = this.nonces.get(nonce);
@@ -2127,7 +2148,7 @@ export class Ledger {
     if (!n || n.wallet !== wallet || n.exp <= this.now() || !pub || !sig || !A.verifyEd25519(pub, n.message, sig)) throw new LedgerError('unauthenticated');
     this.#mayEnter({ type: 'wallet', id: wallet }, linkTo, admitNew);
     this.nonces.delete(nonce);
-    return this.#signIn({ type: 'wallet', id: wallet }, linkTo);
+    return this.#signIn({ type: 'wallet', id: wallet }, linkTo, trial);
   }
 
   /**
@@ -2152,13 +2173,13 @@ export class Ledger {
    * time) and read these two claims from it; k is the app's secret behind the challenge's binding. A wrong k leaves
    * the nonce in place (the app that asked can still finish); the right one uses it up, so one token signs in once.
    */
-  async #googleLogin({ sub, nonce, k } = {}, linkTo = null, admitNew = null) {
+  async #googleLogin({ sub, nonce, k } = {}, linkTo = null, admitNew = null, trial = false) {
     const n = typeof nonce === 'string' ? this.googleNonces.get(nonce) : undefined;
     if (!n || n.exp <= this.now() || typeof sub !== 'string' || !A.GOOGLE_SUB_RE.test(sub)) throw new LedgerError('unauthenticated');
     if (typeof k !== 'string' || !/^[0-9a-f]{64}$/.test(k) || !A.safeEqualHex(sha256hex(Buffer.from(k, 'hex')), n.binding)) throw new LedgerError('unauthenticated');
     this.#mayEnter({ type: 'google', id: A.googleIdHash(sub) }, linkTo, admitNew);
     this.googleNonces.delete(nonce);
-    return this.#signIn({ type: 'google', id: A.googleIdHash(sub) }, linkTo);
+    return this.#signIn({ type: 'google', id: A.googleIdHash(sub) }, linkTo, trial);
   }
 
   /**
@@ -2253,7 +2274,7 @@ export class Ledger {
   }
 
   /** { email, code } (protocol v0) or { challenge_id, code } */
-  async #emailFinish({ challenge_id, email, code } = {}, linkTo = null, group = null, admitNew = null) {
+  async #emailFinish({ challenge_id, email, code } = {}, linkTo = null, group = null, admitNew = null, trial = false) {
     if (challenge_id === undefined && email !== undefined) {
       const e = A.normalizeEmail(email);
       challenge_id = e ? A.emailHash(e) : undefined;
@@ -2301,7 +2322,7 @@ export class Ledger {
       throw e;
     }
     this.emailChallenges.delete(challenge_id); // signed in: every live code of the address ends
-    return this.#signIn({ type: 'email', id: challenge_id }, linkTo);
+    return this.#signIn({ type: 'email', id: challenge_id }, linkTo, trial);
   }
 
   /**
@@ -2313,7 +2334,7 @@ export class Ledger {
   }
 
   /** R-U1: any login method signs in; an unknown method makes a new account, or is linked to linkTo. */
-  async #signIn(method, linkTo) {
+  async #signIn(method, linkTo, trial) {
     if (linkTo !== null) id32(linkTo, 'account_id');
     if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
     const key = `${method.type}:${method.id}`;
@@ -2334,6 +2355,7 @@ export class Ledger {
       } else if (!account_id) {
         account_id = A.randomId();
         s.accounts[account_id] = A.emptyAccount(account_id, this.now());
+        if (typeof trial === 'function' ? trial() === true : trial === true) s.accounts[account_id].trial = { used: 0, spent: 0 }; // asked only when the account is made
         s.accounts[account_id].login_methods.push(method);
         created = true;
       }

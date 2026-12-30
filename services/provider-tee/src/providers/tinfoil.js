@@ -24,7 +24,7 @@ import { pqGet, pqRequest, readBody, pqFetch, BEFORE_WRITE_CODES } from '../pq-t
 import { CheckFailed, ProviderError } from '../errors.js';
 import { attestGpus } from '../nras.js';
 import { sightMessages } from '../sight.js';
-import { upstreamBody, readChatStream, httpError, unreachableError, reportResponse } from '../openai-stream.js';
+import { upstreamBody, readChatStream, reportedUsage, streamError, httpError, unreachableError, reportResponse } from '../openai-stream.js';
 import { PROOF, TRANSPORT } from '../constants.js';
 import { speechAt } from '../speech.js';
 import { TINFOIL_ROUTER_IDENTITY } from '../../../../packages/idyl-protocol/src/lists.js';
@@ -111,6 +111,7 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
 
   return {
     name: 'tinfoil',
+    marksSend: true, // chat calls onSend only after the pinned connection is established
     async check(route, ctx) {
       if (route.kind === 'speech') {
         if (route.project !== TINFOIL_ROUTER_IDENTITY.project) throw new CheckFailed('measurement', 'project_not_pinned');
@@ -135,7 +136,7 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
       return { machines: results };
     },
 
-    chat(handle, req, signal, { key, route, onResponse, cacheSalt }) {
+    chat(handle, req, signal, { key, route, onResponse, onSend, cacheSalt }) {
       return (async function* () {
         // Policy 2026-12-15 (11): Tinfoil is used for model question and answer only; a paid extra (web search,
         // documents, any non-function tool) is refused before any POST, so Tinfoil's export covers all it bills.
@@ -144,6 +145,16 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
         if (effort !== undefined && !EFFORTS.includes(effort)) throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 }, 'effort');
         const messages = sightMessages(req, route); // pictures only on a route that sees; without any, the same list
         const body = Buffer.from(JSON.stringify(upstreamBody({ ...req, messages }, handle.upstream, { ...(effort === undefined ? {} : { reasoning_effort: effort }), ...(cacheSalt ? { cache_salt: cacheSalt } : {}) })));
+        // R-B4, R-FC4: a refusal by our own checks or a failed connection never spent a trial slot.
+        // The first byte may leave only after the gateway made the forward durable.
+        const writeMs = () => {
+          try {
+            onSend?.();
+            return Infinity;
+          } catch {
+            return 0;
+          }
+        };
         let res;
         try {
           res = await request(`https://${handle.host}/v1/chat/completions`, {
@@ -151,6 +162,7 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
             headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', accept: 'text/event-stream' },
             body,
             signal,
+            writeMs,
             pinSpki: handle.spki, // G4 binding: every connection pinned to the attested key, checked before the body
             idleTimeoutMs: TRANSPORT.ANSWER_IDLE_TIMEOUT_MS,
           });
@@ -159,6 +171,7 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
             yield { type: 'final', proof: PROOF.NONE_PARTIAL, provider_request_id: null };
             return;
           }
+          if (e?.code === 'write_refused') throw new ProviderError('rejected', { input_tokens: 0, output_tokens: 0 }, 'not_marked');
           // Connect-stage failures happen before the POST is written: nothing sent, nothing billed. Any later failure
           // may come after the body was sent, so usage stays unknown.
           if (e?.code === 'tls_pin') {
@@ -183,11 +196,11 @@ export function createModule({ fetch = pqFetch, get = pqGet, request = pqRequest
         }
         const { done, hash, state } = r.value;
         if (signal?.aborted) {
-          yield { type: 'final', usage: state.usage ?? undefined, provider_request_id: state.id, proof: PROOF.NONE_PARTIAL, hashes: { response_sha256: hash } };
+          yield { type: 'final', ...reportedUsage(state), provider_request_id: state.id, proof: PROOF.NONE_PARTIAL, hashes: { response_sha256: hash } };
           return;
         }
-        if (!done) throw new ProviderError('error', state.usage ?? undefined);
-        yield { type: 'final', usage: state.usage ?? undefined, provider_request_id: state.id, finish_reason: state.finish, proof: PROOF.CHANNEL_ONLY, hashes: { response_sha256: hash } };
+        if (!done) throw streamError(state);
+        yield { type: 'final', ...reportedUsage(state), provider_request_id: state.id, finish_reason: state.finish, proof: PROOF.CHANNEL_ONLY, hashes: { response_sha256: hash } };
       })();
     },
 

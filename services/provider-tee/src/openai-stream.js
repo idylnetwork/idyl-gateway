@@ -96,7 +96,14 @@ export function createChunkMapper() {
       if (typeof j?.id === 'string' && !state.id) state.id = j.id;
       if (typeof j?.model === 'string' && !state.model) state.model = j.model;
       const u = usageOf(j?.usage);
-      if (u) state.usage = u;
+      if (u) {
+        // R-FC4: cumulative counts may regress. Preserve the largest observation
+        // for checking the hold, without changing the final paid usage.
+        state.peakInput = Math.max(state.peakInput ?? 0, u.input_tokens);
+        state.peakOutput = Math.max(state.peakOutput ?? 0, u.output_tokens);
+        state.usage = u;
+        state.usage_stale = false;
+      } else if (state.usage && j?.usage != null) state.usage_stale = true;
       const c = Array.isArray(j?.choices) ? j.choices[0] : null;
       if (!c) return null;
       if (c.finish_reason) state.finish = c.finish_reason;
@@ -107,10 +114,29 @@ export function createChunkMapper() {
       if (r) ev.reasoning = r;
       if (Array.isArray(d.tool_calls) && d.tool_calls.length) ev.tool_calls = d.tool_calls;
       if (!ev.text && !ev.reasoning && !ev.tool_calls) return null;
+      // A running count before this output cannot cover it. A newer count above clears the flag.
+      if (state.usage && !u) state.usage_stale = true;
       ev.tokens = 1; // one chunk ≈ one token for the gateway's own count (R-B2 estimate); the provider's usage wins
       return ev;
     },
   };
+}
+
+/** R-FC4: retain the last provider count for R-B2, flag it internally if output continued afterwards. */
+export function reportedUsage(state) {
+  const regressed = state.usage && (state.usage.input_tokens < state.peakInput || state.usage.output_tokens < state.peakOutput);
+  return {
+    usage: state.usage ?? undefined,
+    ...(state.usage_stale || regressed ? { usage_stale: true } : {}),
+    ...(regressed ? { usage_peak: { input_tokens: state.peakInput, output_tokens: state.peakOutput } } : {}),
+  };
+}
+
+/** Keep the same paid usage on a broken stream. A trial also needs the peak
+ * even if an earlier count has since been superseded or no final event arrives. */
+export function streamError(state, error = new ProviderError('error', state.usage ?? undefined)) {
+  if (state.usage) error.usage_peak = { input_tokens: state.peakInput, output_tokens: state.peakOutput };
+  return error;
 }
 
 /**
@@ -147,9 +173,9 @@ export async function* readChatStream(body, { decode = (s) => JSON.parse(s), sig
     }
     if (!signal?.aborted) yield* handle(sse.end());
   } catch (e) {
-    if (e instanceof ProviderError) throw e;
+    if (e instanceof ProviderError) throw streamError(mapper.state, e);
     if (signal?.aborted) return { done: false, hash: sse.hash(), bytes: sse.bytes, state: mapper.state };
-    throw new ProviderError('error', mapper.state.usage ?? undefined); // a broken stream: what the provider billed, if it said
+    throw streamError(mapper.state); // a broken stream: what the provider billed, if it said
   }
   return { done, hash: sse.hash(), bytes: sse.bytes, state: mapper.state };
 }

@@ -151,7 +151,7 @@ Be clear about the limits.
   (`kms_id`), but you trust that service to give keys only to the measured app.
 - **The `app_id`.** The platform assigns it when the app is first deployed. It can only be checked against the
   signed list, not computed from source.
-- **Model providers.** The gateway forwards each sealed request to a model provider that runs in its own
+- **Model providers.** The gateway forwards each request for a private model to a model provider that runs in its own
   confidential computing environment. The gateway checks that provider's own attestation, and the client receives
   signed evidence of it with each answer. This tool checks the gateway and the anchor, not the providers.
   Providers differ in strength. On an end-to-end route the request stays encrypted until the attested machine that
@@ -159,7 +159,10 @@ Be clear about the limits.
   the provider's network, and the model machine's evidence is not tied to your request; such routes are labeled
   relay. The gateway uses the cheapest route that is up and passes its checks, so a relay route may serve your
   request also while an end-to-end route is up. The evidence with each answer states which kind served it, for clients of
-  protocol v0.13 and later (not yet IDYL Desktop 0.5.3).
+  protocol v0.13 and later. The web chat shows it. IDYL Desktop 0.5.7 receives it but does not show it for a single answer yet.
+- **Models marked "Not private".** They run at an outside provider without such an environment. The operator of IDYL cannot
+  read those requests either, but that provider could. Nothing about its machines is checked, and the evidence with the
+  answer says so: grade `open`, proof `none`.
 - **Metadata.** The network and the host can see when you connect, from which address, and how large requests and
   answers are. Content is protected; traffic patterns are not hidden.
 - **One moment, one list.** The tool checks the gateway at the moment you run it, against the list you give it. It

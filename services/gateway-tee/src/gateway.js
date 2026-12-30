@@ -55,6 +55,7 @@ import {
   OWN_REFUSALS_PER_ACCOUNT,
 } from './constants.js';
 import { createLogin } from './login.js';
+import { firstChatOffering, firstChatText, firstChatFloor } from './first-chat.js';
 import { wantedLength, fitWindow } from './answer-length.js';
 import { SESSION_TTL_MS, API_KEYS_ACTIVE_MAX } from '../../ledger/src/constants.js';
 import { RateLimiter } from './ratelimit.js';
@@ -174,7 +175,7 @@ function bounded(promiseFn, ms, signal) {
  * @param {string|null} [o.openConsentOldest] a yes to a warning before this one counts no more; null → every yes counts
  * @param {object} [o.topup]     topup/topup.js: crypto top-ups (protocol v0.12); none → topup.networks says enabled false
  */
-export function createGateway({ keys, release, catalog, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, captcha = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
+export function createGateway({ keys, release, catalog, trialCosts = null, trialsPerDay = Infinity, knownRoutes = null, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, captcha = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
     total: TOTAL_TIMEOUT_MS, // pictures only
@@ -240,7 +241,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
   const cutters = new Map(); // abort(reason) of each running answer (Draining bound) → may the closed door cut it: () => boolean
   // alert is defined below; the all-addresses day cap is the one email cap worth a look
   let newAccountsFullAt = -Infinity; // said once an hour
-  const login = createLogin({ ledger, mailer, google, now, webSigninDomain, termsVersion, timing: { mailer: timing.mailer }, onMailCap: () => alert('mail_day_cap'), onNewAccountsFull: () => { if (now() - newAccountsFullAt >= 3_600_000) { newAccountsFullAt = now(); alert('new_accounts_full'); } } }); // once per 24 h at most (login.js)
+  const login = createLogin({ ledger, trial: trialCosts != null, trialsPerDay, mailer, google, now, webSigninDomain, termsVersion, timing: { mailer: timing.mailer }, onMailCap: () => alert('mail_day_cap'), onNewAccountsFull: () => { if (now() - newAccountsFullAt >= 3_600_000) { newAccountsFullAt = now(); alert('new_accounts_full'); } } }); // once per 24 h at most (login.js)
   // G7 / R-G8 for login.* (anonymous): request_id → { at, frames | null (running) } for the replay window, so a
   // resend gets the recorded answer (sealed to the sender's answer key) instead of a second run.
   const loginSeen = new Map();
@@ -595,6 +596,10 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
 
     const offering = piece ? piece.of.takes(request.payload) : catalog.get(request.payload.offering);
     if (!offering) return refuseEarly(ctx, ERR.BAD_REQUEST);
+    if (request.payload.trial === true) {
+      if (ctx.plain || account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
+      if (request.op !== 'chat' || P.requestProto(request) < 29 || !firstChatText(request.payload)) return refuseEarly(ctx, ERR.BAD_REQUEST);
+    }
     if (offering.min_grade === 'open') {
       if (P.requestProto(request) < P.OPEN_SINCE) return refuseEarly(ctx, ERR.BAD_REQUEST); // R-O12: to this client there is no such model
       if (!saidYes(auth.open_consent)) return refuseEarly(ctx, ERR.CONSENT_REQUIRED);
@@ -721,6 +726,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         return refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
       }
       if (ctx.info) ctx.info.rate = ctx.rate;
+      if (payload.trial && (!trialCosts || !firstChatOffering(offering))) return refuseUnreserved(ctx, account, ERR.NO_FUNDS);
       let routes;
       try {
         routes = await bounded(() => routesMap(), t.providerCall, ac.signal);
@@ -797,6 +803,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       }
       const price = route ? priceOf(offering, route.id) : shown;
       ctx.waitMs = () => waitOf(payload.max_price ?? price);
+      // R-FC3: pin the actual route and its cost before admission. No retail fallback.
+      let sponsor = null;
+      if (payload.trial) {
+        if (!route) return refuseUnreserved(ctx, account, rateLimitedOnly(offering, routes, account, choice) ? ERR.RATE_LIMITED : ERR.NO_ROUTE);
+        const supplier_prices = trialCosts.get(route.id);
+        if (!supplier_prices) return refuseUnreserved(ctx, account, ERR.NO_ROUTE);
+        sponsor = { trial: true, supplier_prices };
+      }
       // v0.13 max_price: the highest price the client accepts, e.g. the one its page still shows. Above it: refused before
       // anything is reserved, at no charge.
       if (payload.max_price && dearer(price, payload.max_price)) return refuseEarly(ctx, ERR.PRICE_CHANGED);
@@ -834,12 +848,14 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         input_tokens: inputTokens + added, // held only: our own count of an answer has none of it (R-B2)
         max_tokens,
         fit: fitOf(max_tokens),
+        ...sponsor,
         ...(sight ? { sight: true } : {}), // R-V6: its own rules for charge and loss
         prices: price, // fixed now and kept with the reservation: a route change or a restart never changes the charge
       });
       if (!res) return;
       const upstreamOf = (r, max_tokens) => {
         const up = buildUpstream(payload, max_tokens); // R-B1: max_tokens always sent upstream
+        if (payload.trial && up.reasoning_effort === undefined) up.reasoning_effort = 'low'; // R-FC3: the thinking shares the few tokens with the answer; a level the person chose stays
         // a route that does not take a reasoning effort never receives one (provider-tee's route field; its modules
         // would forward it to a model that may reject it)
         if (r.reasoning_effort !== true) delete up.reasoning_effort;
@@ -879,7 +895,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       ctx.accountId = account.id; // provider-tee: chat's 5th argument picks the account's provider key (R-P4)
       // R-O4: taken back since the money was held; looked at once more directly before the first byte (forward's onSend)
       if (isOpen && !saidYes(ledger.openConsentOf(account.id))) return refuseReserved(ctx, ERR.NO_ROUTE);
-      return forward(ctx, offering, route, enclave, upstream, ac, abort, () => cutReason, then, payload.max_price ? moveOn : null);
+      return forward(ctx, offering, route, enclave, upstream, ac, abort, () => cutReason, sponsor ? [] : then, !sponsor && payload.max_price ? moveOn : null);
 
       /**
        * R-P7: the provider refused this request before a word and bills nothing. → { route, enclave, upstream, input_tokens }, the money
@@ -923,7 +939,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       // admitted", and the ledger's close of that reservation is not anchored, so showing it would break R-G3.3.
       if (e?.code === 'fenced' || e?.code === 'halted') fenced = true;
       // The ledger records these (charge 0, anchored) and hands the settlement back: `result` and a resend replay them
-      if (POST_LEDGER[e?.code]) await (e.settlement ? refusedAtReserve(ctx, POST_LEDGER[e.code], e.settlement) : refuseUnreserved(ctx, account, POST_LEDGER[e.code]));
+      if (what.trial && e?.code === 'rate_limited') await refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
+      else if (POST_LEDGER[e?.code]) await (e.settlement ? refusedAtReserve(ctx, POST_LEDGER[e.code], e.settlement) : refuseUnreserved(ctx, account, POST_LEDGER[e.code]));
       else refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.INTERNAL);
       return null;
     }
@@ -1044,7 +1061,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       fsm.to(S.Streaming);
     };
     out.onFirstData = startStreaming; // Forwarding → Streaming: the first data frame actually sent
-    const fromProvider = (e) => Object.assign(new Error('provider'), { code: e?.code, usage: e?.usage, why: e?.why, http: e?.http, unreachable: e?.unreachable, too_long: e?.too_long === true, fromProvider: true });
+    const fromProvider = (e) => Object.assign(new Error('provider'), { code: e?.code, usage: e?.usage, usage_peak: e?.usage_peak, why: e?.why, http: e?.http, unreachable: e?.unreachable, too_long: e?.too_long === true, fromProvider: true });
 
     try {
       // R-B3: after an abort the stream is read to its close, but bounded by abortRead, also for a next()
@@ -1099,8 +1116,12 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
         if (ev?.type === 'delta' || ev?.type === 'final') begun = true;
         if (ev?.type === 'delta' || ev?.usage) mark(); // an answer without a mark cannot be: never served uncharged
         if (ev?.type === 'final') {
-          final = { ...ev, usage: safeUsage(ev.usage) };
-          if (ev.usage && !final.usage) counters.inc('usage_malformed');
+          // Some streams report a count and then keep writing. Only a final count can release a trial hold.
+          const stale = ctx.request.payload.trial && ev.usage_stale;
+          if (stale) ctx.trialLowerBound = safeUsage(ev.usage_peak) ?? safeUsage(ev.usage);
+          const count = stale ? null : ev.usage;
+          final = { ...ev, usage: safeUsage(count) };
+          if (count && !final.usage) counters.inc('usage_malformed');
           if (final.usage) ctx.billed = final.usage;
           if (typeof ev.provider_request_id === 'string') providerRequestId = ev.provider_request_id;
           // v0.4: what protects native tool fields on this route (provider-tee), for an answer that used them (signed
@@ -1135,6 +1156,9 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       providerError = PROVIDER_CODES.has(e.code) ? e.code : 'error';
       const room = route.context_window - (upstream.max_tokens ?? 0); // for the input; NaN (no window known) compares false
       refusal = chatRefusal(e, ctx.counted.input_tokens > room && (atLeast(upstream, room + 1) > room ? 'surely' : 'maybe'));
+      if (ctx.request.payload.trial && e.usage_peak) ctx.trialLowerBound = safeUsage(e.usage_peak);
+      // R-FC4: what R-P7 takes as "nothing billed": a provider's limit, or not reached at all, with the provider's own zero
+      ctx.trialUnbilled = ctx.request.payload.trial === true && (e.code === 'rate_limited' || e.unreachable === true) && e.usage?.input_tokens === 0 && e.usage.output_tokens === 0;
       const billed = safeUsage(e.usage); // U1: a malformed usage counts as absent
       if (e.usage && !billed) counters.inc('usage_malformed');
       if (billed && !final?.usage) final = { ...final, usage: billed }; // what the provider billed, if it said
@@ -1199,6 +1223,8 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       const s = await ledger.refuse({
         request_id: requestId,
         reason: cutReason === 'client_disconnected' ? 'client_disconnected' : code,
+        trialLowerBound: ctx.trialLowerBound,
+        trialUnbilled: ctx.trialUnbilled === true && !tokensArrived && !cutReason,
         usage: usage ?? (tokensArrived ? null : NOTHING_BILLED),
         estimate: tokensArrived || usage ? estimate : null, // beside a count too: the ledger may not believe it (R-B2)
       });
@@ -1228,6 +1254,7 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     const s = await ledger.settle({
       request_id: requestId,
       usage,
+      trialLowerBound: ctx.trialLowerBound,
       estimate,
       proof,
       outcome: end === S.Unverified ? 'unverified' : 'settled',
@@ -1831,11 +1858,12 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
       if (ctx.reserved && !ctx.ledgerEnded) {
         s =
           ctx.forwarded && streamed
-            ? await ledger.settle({ request_id: requestId, usage: ctx.billed ?? null, estimate: { ...ctx.counted }, proof: 'none_partial', outcome: 'settled' })
+            ? await ledger.settle({ request_id: requestId, trialLowerBound: ctx.trialLowerBound, usage: ctx.billed ?? null, estimate: { ...ctx.counted }, proof: 'none_partial', outcome: 'settled' })
             : await ledger.refuse({
                 request_id: requestId,
                 reason: ERR.INTERNAL,
                 // R-B0: the provider's report; else, if it generated tokens, our count; else nothing billed.
+                trialLowerBound: ctx.trialLowerBound,
                 usage: !ctx.forwarded ? null : ctx.billed ?? (ctx.counted.output_tokens > 0 ? null : NOTHING_BILLED),
                 estimate: ctx.forwarded && !ctx.billed && ctx.counted.output_tokens > 0 ? { ...ctx.counted } : null,
               });
@@ -2063,9 +2091,10 @@ export function createGateway({ keys, release, catalog, ledger, providers, now =
     // v0.11: the account's history and sign-ins belong to a signed-in person, never to an API key; v0.14: nor its balance
     if (P.SESSION_OPS.includes(ctx.request.op) && account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
     if (ctx.request.op === 'account') {
-      const a = await ledger.account(account.id);
+      const trialFloor = (margin) => firstChatFloor(catalog, trialCosts, margin, knownRoutes, account);
+      const a = await ledger.account(account.id, { trialFloor });
       const openConsent = openConsentVersion && { version: openConsentVersion, since: saidYes(a.open_consent?.version) ? a.open_consent.since : null };
-      return opResultFrame(ctx, accountResult(a, P.requestProto(ctx.request), termsVersion, ledger.usageTotals?.(account.id), openConsent));
+      return opResultFrame(ctx, accountResult(trialCosts ? a : { ...a, trial: undefined }, P.requestProto(ctx.request), termsVersion, ledger.usageTotals?.(account.id), openConsent));
     }
     if (ctx.request.op === 'evidence.get') return opEvidencePart(ctx, account);
     if (ctx.request.op === 'task.get') return opTaskGet(ctx, account);
@@ -2527,6 +2556,7 @@ function accountResult(a, proto, termsVersion, usage, openConsent) {
     blocked_providers: a.blocked_providers ?? [],
     ...(terms ? { terms } : {}),
     ...(openConsent ? { open_consent: openConsent } : {}),
+    ...(a.trial ? { trial: { state: a.trial.state, remaining: a.trial.remaining } } : {}),
     ...(proto >= 18 && usage?.charged >= 0 ? { usage } : {}),
   };
 }

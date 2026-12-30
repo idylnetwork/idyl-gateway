@@ -941,6 +941,9 @@
     }
   },
   "_comment_login": "Sign-in methods (owner decision 2026-12-21: Google, wallet and email on the website). Wallet is always on. Google: off while google is null; to turn it on put { \"client_id\": \"<number>-<id>.apps.googleusercontent.com\" } there (public, no secret; boot and check-release refuse another form; services/gateway-tee/src/google.js). The client at Google (type Web application) needs the JavaScript origin https://idylnetwork.com (Desktop, through the site) and the redirect URI https://gw.idylnetwork.com/signin/google (web chat, GOOGLE.home in apps/web-chat/config.js), and a published consent screen. Email: off until a mail service account exists; to turn it on: login.email true, a top-level mailer { provider: 'resend', from: 'IDYL <login@your verified domain>' } and the IDYL_MAIL_KEY secret (services/gateway-tee/src/mailer.js); check-release refuses half of it (email_without_mailer, mailer_bad), boot refuses a missing key.",
+  "_comment_first_chat": "A new account gets one sponsored trial in Web and Desktop. At most 20 text requests subject to a shared cost limit. The first top-up ends eligibility. Omit or set false to stop new grants and sponsored forwarding. At most first_chat_new_accounts_per_day new accounts in 24 hours get one.",
+  "first_chat": true,
+  "first_chat_new_accounts_per_day": 300,
   "login": {
     "email": false,
     "google": {

@@ -86,6 +86,7 @@
 .ac-group .muted { font-size: 13px; margin: 0; }
 /* The score has a column of its own, straight down the list however long a name is; the API's name goes under both. */
 .ac-model { display: grid; grid-template-columns: minmax(0, 1fr) 40px; align-items: center; gap: 4px 10px; font-weight: 550; text-align: left; }
+.ac-model.ac-alias { grid-template-columns: minmax(0, 1fr); }
 .ac-model > span:first-child { overflow-wrap: anywhere; }
 .ac-model > .wc-copyable { grid-column: 1 / -1; grid-row: 2; }
 .ac-model:has(> .wc-sees) { grid-template-columns: minmax(0, 1fr) 16px 40px; }

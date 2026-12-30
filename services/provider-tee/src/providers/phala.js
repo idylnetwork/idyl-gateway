@@ -35,7 +35,7 @@ import { receiptTranscriptFromDigests, createE2eeFetch, E2eeError, E2EE_V2_1_X25
 import { pqGet, pqRequest, readBody, pqFetch, BEFORE_WRITE_CODES } from '../pq-transport.js';
 import { CheckFailed, ProviderError } from '../errors.js';
 import { attestGpus, fetchJwks } from '../nras.js';
-import { readChatStream, httpError, unreachableError, reportResponse } from '../openai-stream.js';
+import { readChatStream, reportedUsage, streamError, httpError, unreachableError, reportResponse } from '../openai-stream.js';
 import { createRecordGate, drainAfterDone, splitAtDone } from '../sse.js';
 import { PROOF, PROOF_FETCH, TRANSPORT } from '../constants.js';
 import { isShown, sightMessages } from '../sight.js';
@@ -460,27 +460,26 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
         } catch (e) {
           if (macError && !signal?.aborted) {
             // R-K1: a response object failed its MAC (or did not decrypt): the answer does not match its proof.
-            yield { type: 'final', usage: e?.usage, proof: PROOF.INVALID, provider_request_id: receiptId };
+            yield { type: 'final', usage: e?.usage, ...(e?.usage_peak ? { usage_peak: e.usage_peak, usage_stale: true } : {}), proof: PROOF.INVALID, provider_request_id: receiptId };
             return;
           }
           if (signal?.aborted) {
-            yield { type: 'final', usage: e?.usage, proof: PROOF.NONE_PARTIAL, provider_request_id: receiptId };
+            yield { type: 'final', usage: e?.usage, ...(e?.usage_peak ? { usage_peak: e.usage_peak, usage_stale: true } : {}), proof: PROOF.NONE_PARTIAL, provider_request_id: receiptId };
             return;
           }
           throw e;
         }
         const { done, state } = r.value;
-        const usage = state.usage ?? undefined;
         if (signal?.aborted) {
-          yield { type: 'final', usage, provider_request_id: receiptId, proof: PROOF.NONE_PARTIAL };
+          yield { type: 'final', ...reportedUsage(state), provider_request_id: receiptId, proof: PROOF.NONE_PARTIAL };
           return;
         }
         if (wire.drain) await wire.drain;
-        if (!done || !wire.complete) throw new ProviderError('error', usage);
+        if (!done || !wire.complete) throw streamError(state);
         const responseHex = wire.hash.digest('hex');
         const hashes = { request_sha256: requestDigest.slice(7), response_sha256: responseHex };
         if (state.model !== handle.upstream) {
-          yield { type: 'final', usage, provider_request_id: receiptId, proof: PROOF.INVALID, hashes }; // reference: response model = route model
+          yield { type: 'final', ...reportedUsage(state), provider_request_id: receiptId, proof: PROOF.INVALID, hashes }; // reference: response model = route model
           return;
         }
         // Receipt: published before the stream's terminal bytes (ACI §7.1); bounded retries (R-K1 `missing`).
@@ -507,11 +506,11 @@ export function createModule({ get = pqGet, request = pqRequest, fetch = pqFetch
           }
         }
         if (!receipt && !malformed) {
-          yield { type: 'final', usage, provider_request_id: receiptId, finish_reason: state.finish, proof: PROOF.MISSING, hashes };
+          yield { type: 'final', ...reportedUsage(state), provider_request_id: receiptId, finish_reason: state.finish, proof: PROOF.MISSING, hashes };
           return;
         }
         const p = malformed ? { proof: PROOF.INVALID } : await receiptProof(receipt, handle, { request: requestDigest, response: `sha256:${responseHex}` });
-        yield { type: 'final', usage, provider_request_id: receiptId, finish_reason: state.finish, proof: p.proof, ...(p.signer ? { signer: p.signer } : {}), hashes };
+        yield { type: 'final', ...reportedUsage(state), provider_request_id: receiptId, finish_reason: state.finish, proof: p.proof, ...(p.signer ? { signer: p.signer } : {}), hashes };
       })();
     },
   };

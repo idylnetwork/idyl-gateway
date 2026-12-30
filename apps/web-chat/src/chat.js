@@ -23,6 +23,7 @@ import { checkSight } from '../../../packages/idyl-protocol/src/sight.js';
 import { bytesOf } from '../../../packages/idyl-files/src/bytes.js';
 import { LOOKS_IN_ANSWER } from '../../../packages/idyl-files/src/limits.js';
 import { definitions, isFileTool, lookLine } from '../../../packages/idyl-files/src/tools.js';
+import { plainHistory, trialModel, trialRefused } from './trial.js';
 import { isOpen } from './model-info.js';
 import { TOOL_NAME, SYSTEM_TEXT, TOOL_RESULT, pictureMode, pictureTool, pictureArgs, resultFor, addToolCalls, cleanCalls, stepMessages, earlierAnswer, earlierPictures, madeIn } from './pictures.js';
 import { SEE_TEXT, contentOf, fits, going, seesNow } from './sight.js';
@@ -79,7 +80,7 @@ const READ_ONLY_SO_FAR = 'I have read this much so far.';
  */
 export function turns(messages, mode = null, sight = null, { say = (text) => text, read = null } = {}) {
   const on = sight ? going(messages, sight.have, sight.limits) : new Set();
-  const kept = messages.filter((m) => typeof m.content === 'string' && (m.role === 'user' || (m.role === 'assistant' && ((!m.error && m.content) || madeIn(m).length || read?.get(m)))));
+  const kept = messages.filter((m) => !m.trialRefused && typeof m.content === 'string' && (m.role === 'user' || (m.role === 'assistant' && ((!m.error && m.content) || madeIn(m).length || read?.get(m)))));
   const looked = ({ steps, rest }) => [...steps.flatMap((s) => stepMessages(s.text, s.calls, s.results)), { role: 'assistant', content: rest || READ_ONLY_SO_FAR }];
   const out = kept.flatMap((m) => (m.role === 'assistant' && read?.get(m) && !madeIn(m).length ? looked(read.get(m)) : m.role === 'assistant' && madeIn(m).length ? (mode === 'tool' ? earlierAnswer(m) : [{ role: 'assistant', content: m.content.trim() ? m.content : 'Here it is.' }]) : [{ role: m.role, content: contentOf(m.role === 'user' ? { ...m, content: say(m.content, m.files) } : m, sight?.have, on) }]));
   const system = mode === 'tool' ? '' : [SYSTEM_TEXT[mode], earlierPictures(kept)].filter(Boolean).join(' ');
@@ -173,11 +174,11 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
   }
 
   /** One request: opens the task again once when it is gone. onEach(it): the frames. → { end, thrown } or { refused: code } (no task: nothing was sent) */
-  async function request(conv, cred, signal, start, read) {
+  async function request(conv, cred, signal, start, read, trial = false) {
     for (let attempt = 0; ; attempt++) {
       let taskId;
       try {
-        taskId = await taskFor(conv, cred);
+        if (!trial) taskId = await taskFor(conv, cred);
       } catch (e) {
         return { refused: e?.code || 'not_sent' };
       }
@@ -188,7 +189,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       } catch (e) {
         thrown = e;
       }
-      if (end.data === 0 && TASK_GONE.has(end.error) && attempt === 0 && !signal?.aborted) {
+      if (!trial && end.data === 0 && TASK_GONE.has(end.error) && attempt === 0 && !signal?.aborted) {
         conv.taskId = null;
         continue;
       }
@@ -300,7 +301,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
    *  agreed: the price the person agreed to for this model (R-P7), or null. On the reply then: spare, the price of another provider, when only that was in the way; paidMore, when one answered.
    *  attached: the records of the files of this message (files.js add).
    *  refusedOnce: it was refused before with some of them; if it is again, the pictures before it are taken for the cause (R-V7). */
-  async function send({ conv, offering, agreed = null, text, effort = null, images = null, wantPictures = true, shown = [], attached = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
+  async function send({ conv, offering, trial = false, agreed = null, text, effort = null, images = null, wantPictures = true, shown = [], attached = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
@@ -311,8 +312,10 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     const reply = { id: newId(), role: 'assistant', content: '', offering: offering.id, ...(open ? { open } : {}), pending: true, at: now() };
     conv.messages.push(reply);
     try {
-      const mode = pictureMode(images, offering, wantPictures);
       const talk = conv.messages.slice(0, -1);
+      // Trial sessions never open a paid task, send media, include a tool or follow a tool call.
+      if (trial && (cred.kind !== 'session' || !trialModel(offering) || !plainHistory(talk))) return fail(reply, 'no_funds', true);
+      const mode = trial ? null : pictureMode(images, offering, wantPictures);
       const have = seesNow(offering) && talk.some((m) => m.shown?.length) ? await sightOf(talk) : null;
       const sight = have && { have, limits: offering.sees };
       let messages;
@@ -331,7 +334,8 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       const params = {};
       if (mode === 'tool' || look) params.tools = [...(mode === 'tool' ? [pictureTool(images)] : []), ...(look ? definitions() : [])];
       const payload = { offering: offering.id, messages, max_price: acceptedPrice(offering, agreed) };
-      conv.price = { offering: offering.id, ...payload.max_price };
+      if (trial) payload.trial = true;
+      else conv.price = { offering: offering.id, ...payload.max_price };
       const levels = effortsOf(offering);
       if (effort && levels.length) {
         const order = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -348,7 +352,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
         let from = reply.content.length; // this step's own text
         const thought = (ms) => { reply.thinkingMs = thoughtBefore + ms; };
         const r = await request(conv, cred, signal, (task_id) => {
-          payload.task_id = task_id;
+          if (!trial) payload.task_id = task_id;
           const it = gateway.chat({ ...payload, messages: [...messages] }, { credential: cred, signal });
           reply.requestId = it.requestId;
           return it;
@@ -371,7 +375,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
             reply.thinking = (reply.thinking ?? '') + d;
             onThinking(d, reply);
           }).finally(() => { if (it.requestId) reply.requestId = it.requestId; });
-        });
+        }, trial);
         if (r.refused) return fail(reply, r.refused, step === 0);
         const { end, thrown } = r;
         if (thinkingFrom && !started) thought(now() - thinkingFrom);
@@ -387,7 +391,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
         const label = whole && !end.replayed ? answerLabel(end.settlement.proof, { open, grade: end.evidence?.body?.proof_grade }) : 'cut';
         if (!reply.label || WORST.indexOf(label) < WORST.indexOf(reply.label)) Object.assign(reply, { label, proof: end.settlement?.proof ?? null });
         if (!whole) reply.error = signal?.aborted ? 'stopped' : end.error || thrown?.code || 'cut';
-        if (reply.error === 'stopped' && offering.charged_after_stop && !end.settlement) reply.chargedWhole = end.data ? 'begun' : 'unsure'; // R-O9
+        if (!trial && reply.error === 'stopped' && offering.charged_after_stop && !end.settlement) reply.chargedWhole = end.data ? 'begun' : 'unsure'; // R-O9
         const evidence = evidenceOf(end);
         if (evidence) {
           if (reply.evidence) (reply.earlierEvidence ??= []).push(reply.evidence);
@@ -412,6 +416,9 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
         messages.push(...stepMessages(own, calls, said));
       }
     } finally {
+      // If another draft is already being typed the failed pair stays in history.
+      // Never send that declined question as context for the next free or paid request.
+      if (trial && trialRefused(reply)) user.trialRefused = true;
       reply.pending = false;
       busy.delete(conv.id);
     }

@@ -9,10 +9,13 @@ import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
-import { h, copyAnswer, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
+import { h, copyAnswer, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, simplePrivacy, installTips, installInputMark, focusAfterMouse } from './dom.js';
 import { createStage, stageOf } from './picture-motion.js';
 import { groupModels, isOpen, modelName, scoreOf, SECTIONS as PARTS, OPEN_WARNING, OPEN_WARNING_VERSION, OPEN_TAG } from './model-info.js';
-import { createAccountApi } from './account-api.js';
+import { SIMPLE_TASK, simpleTierHint, simpleName, initialModel, loadView, saveView } from './picker.js';
+import { messagePrice, pairPrice } from './topup.js';
+import { trialModel, trialRefused, trialStatus, trialCard, plainHistory } from './trial.js';
+import { createAccountApi, headerAccount } from './account-api.js';
 import { codeLabel, createAccountView, SECTIONS, isSection, sectionOf } from './account-view.js';
 import { goToGoogle, googleOffered, takeAnswer } from './google.js';
 import { recordSignIn, signedInUnderTerms, signInTerms } from './legal.js';
@@ -45,8 +48,8 @@ const state = {
   session: null, account: null, topup: null /* balance can be added now; null = not known yet */, offerings: [], methods: ['wallet'],
   googleId: null, // Google's name for IDYL, from login.methods
   terms: undefined, // the version of the Terms in force, null = none, undefined = the gateway has not said yet
-  catalogRead: false, // the gateway has said (or failed to say) which models there are
-  sendLater: null, // { conv, open }: Enter was pressed before the gateway was checked, in this conversation (its id), with a model of this kind
+  trialRefused: null, modelView: 'pro', supportsSimple: false, catalogRead: false, // the gateway has said (or failed to say) which models there are
+  sendLater: null, // { conv, open, draft }: Enter was pressed before the gateway was checked, in this conversation (its id), with a model of this kind
   signing: false, // a sign-in of this tab is under way
   stay: false, // signed out in this tab: another tab's sign-in is offered, never taken unasked
   balanceAt: null, balanceOld: false, balanceAsked: 0, // when the balance was read last; the last try failed; when that was
@@ -110,7 +113,7 @@ export async function start({ config, root = document.body }) {
     api: state.api,
     actions: {
       signOut, signedOut: (text = T.refusalText('auth_failed'), everywhere = false) => leaveAccount(text, { everywhere }), signInKept: () => !state.session?.tab, openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory, wantPictures, setWantPictures,
-      setAccount: (a) => { state.account = a; renderTop(); },
+      setAccount,
       setTopup: (on) => { state.topup = on; }, // drawn with the account, which comes right after
       setOfferings: (list) => {
         state.catalogText = null; // no longer what this page read last
@@ -119,6 +122,8 @@ export async function start({ config, root = document.body }) {
         renderComposer();
       },
       offerings: () => state.offerings,
+      simpleModels,
+      showPro: () => { switchView('pro'); showSection(); },
       useModel,
       openTaken: () => { if (state.account) state.account = { ...state.account, open_consent: { ...state.account.open_consent, since: null } }; },
     },
@@ -254,17 +259,20 @@ function agreeToPrice(id, price) {
 }
 
 /**
- * Every model; one that cannot be used now is shown grey. The page's own pick is always one that can be used. A model a person
- * chose, or an open conversation's, stays picked while it is grey, with the reason beside the message box: nobody's model
- * changes unasked. One that is gone gives way to another of its own kind, never to one of the other (R-O3): then nothing is picked.
+ * R-FC1: a catalog update must not move a draft to a different model. Retain the id even if
+ * the choice disappears so it can return. Legacy catalogs keep their same-privacy fallback.
  */
 function takeOfferings(list) {
+  state.supportsSimple ||= list.some(simpleName);
   state.offerings = list;
   for (const o of list) if (seesNow(o)) state.saw.add(o.id);
   state.pref.offering = goesOnAs(state.pref.offering);
+  if (state.supportsSimple && state.pref.offering) return;
   const keep = state.pref.chosen || state.conv;
   if (keep && isPictureModel(state.pref.offering)) return;
-  if (!list.some((o) => o.id === state.pref.offering && isOpen(o) === state.pref.open && (keep || o.available))) state.pref.offering = firstOf(state.pref.open);
+  if (!list.some((o) => o.id === state.pref.offering && isOpen(o) === state.pref.open && (keep || o.available))) {
+    state.pref.offering = !keep && !state.pref.open ? initialModel(list) ?? firstOf(false) : firstOf(state.pref.open);
+  }
 }
 /** Gone since release 26: its conversations go on with the newer one of the same group, which never costs more, instead of the first of the list. */
 const GONE = { 'deepseek-v4.1-flash-1017-standard': 'deepseek-v4.1-flash-1214-standard' };
@@ -272,7 +280,7 @@ const goesOnAs = (id) => (GONE[id] && !state.offerings.some((o) => o.id === id) 
 const firstOf = (open) => state.offerings.find((o) => o.available && isOpen(o) === open)?.id ?? null;
 /** The picture model is in the list while the operator has pictures switched on; grey while they are not available. */
 const isPictureModel = (id) => id === state.api.images()?.offering;
-const picked = () => state.offerings.find((o) => o.id === state.pref.offering) ?? (state.catalogRead && isPictureModel(state.pref.offering) ? pictureModel(state.api.images()) : undefined);
+const picked = () => state.offerings.find((o) => o.id === state.pref.offering && isOpen(o) === state.pref.open) ?? (state.catalogRead && isPictureModel(state.pref.offering) ? pictureModel(state.api.images()) : undefined);
 const direct = () => picked()?.kind === 'picture';
 
 /** The catalog; signed in, with the prices of the routes this account may use. */
@@ -366,6 +374,32 @@ async function verifyGateway() {
   else renderSignIn(google && T.GOOGLE_TEXT[google.why], Boolean(google));
 }
 
+// An early Enter can only queue a paid message in a tab that already saw a paid balance.
+// A fresh tab, a trial, or unavailable storage requires another explicit Send.
+function paidInTab(account) {
+  const id = state.session?.account_id;
+  if (!id) return false;
+  try {
+    const key = 'idyl.web.paid.' + id;
+    if (account !== undefined) {
+      if (!account || account.trial || !(account.balance_usd_micro > 0)) sessionStorage.removeItem(key);
+      else sessionStorage.setItem(key, '1');
+    }
+    return sessionStorage.getItem(key) === '1';
+  } catch { return false; }
+}
+
+function setAccount(account) {
+  const first = !state.account;
+  const previous = state.account?.trial;
+  state.account = account;
+  paidInTab(account);
+  const trial = account.trial;
+  if (!trial) state.trialRefused = null;
+  renderTop();
+  if (first || previous?.state !== trial?.state) renderComposer();
+}
+
 /** The balance in the top line, read anew; null: no answer (told: and that is said), or signed out (a refused sign-in is over). */
 async function refreshAccount({ sending = false, told = false } = {}) {
   const { session, account: before } = state;
@@ -378,10 +412,9 @@ async function refreshAccount({ sending = false, told = false } = {}) {
   if (r.state === 'refused' && r.code === 'auth_failed') { leaveAccount(T.refusalText('auth_failed')); return null; }
   if (!r.data && told) notice(r.message);
   if (r.data && state.account === before && (sending || !state.abort)) { // an answer being written says the newer balance itself
-    const now = { account_id: r.data.account_id, balance_usd_micro: r.data.balance_micro, owed_micro: r.data.owed_micro, login_methods: r.data.sign_in_methods, open_consent: r.data.open_consent };
+    const now = headerAccount(r.data);
     const by = before ? signed(now) - signed(before) : 0;
-    state.account = now;
-    renderTop();
+    setAccount(now);
     if (by > 0) state.api.paymentArrived();
     if (by) state.view.changed(r.data.balance_micro, r.data.owed_micro);
   }
@@ -398,7 +431,7 @@ function balanceRead(ok) {
 /** In Chat no section reads the balance: a payment, or a charge from elsewhere, has to show up there too. */
 function watchBalance() {
   if (document.hidden || !credential() || state.gw.state !== 'verified' || state.abort || $('#app').hidden) return;
-  const expected = state.api.paymentExpected();
+  const expected = state.api.paymentExpected() || state.account?.trial?.state === 'busy';
   const account = $('#view-account');
   if (!account.hidden && (!expected || account.dataset.section === 'billing')) return; // Billing follows the payments itself
   if (Date.now() - state.balanceAsked > (expected ? PAYMENT_EVERY : BALANCE_EVERY) - 1000) refreshAccount();
@@ -407,26 +440,33 @@ function watchBalance() {
 async function afterSignIn(created = false) {
   const { session } = state;
   state.stay = false;
-  if (created && !isSection(globalThis.location.hash)) globalThis.history.replaceState(null, '', '#billing'); // a new account has nothing yet: the first step is to top up
-  const opening = $('#app').hidden ? openApp() : null;
-  if (created) notice(T.RECOVERY_NOTICE);
+  const firstVisit = created && !isSection(globalThis.location.hash);
   const catalog = refreshCatalog();
-  const account = await refreshAccount();
+  const reading = refreshAccount();
+  if (firstVisit) {
+    const first = await reading;
+    if (state.session !== session) return;
+    if (!isSection(globalThis.location.hash)) globalThis.history.replaceState(null, '', first?.trial ? '#chat' : '#billing');
+  }
+  const opening = $('#app').hidden ? openApp(created) : null;
+  if (created) notice(T.RECOVERY_NOTICE);
+  const account = await reading;
   await opening;
   if (state.session !== session) return; // signed out meanwhile
   recordSignIn(session.account_id, account?.terms, state.api.acceptTerms); // never holds up the sign-in
   renderTop();
   await catalog;
   if (!state.sendLater || state.session !== session) return;
-  const same = state.sendLater.conv === state.conv?.id && state.sendLater.open === state.pref.open;
+  const same = state.sendLater.conv === state.conv?.id && state.sendLater.open === state.pref.open && state.sendLater.draft === $('#prompt').value;
   state.sendLater = null;
   notice(null);
-  if (same) send(); // else the text stays in the box: it was written for another conversation, or another kind of model
+  if (same && account && !account.trial) send(); // else the text stays in the box: it was written for another conversation, or another kind of model
 }
 
 /** The console with what this browser has: the account's own conversations. Everything else comes from the verified gateway. */
-async function openApp() {
+async function openApp(created = false) {
   const { session } = state;
+  state.modelView = loadView(session.account_id, created);
   state.leftText = null;
   if (!state.leaving) signOutUnsure(false);
   const convs = await state.history.list(session.account_id);
@@ -548,7 +588,15 @@ function shell(config) {
   const labels = { none: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
   const order = Object.keys(labels);
   const presentChoices = () => {
-    model.title = model.selectedOptions[0]?.textContent || 'Model';
+    const current = model.selectedOptions[0];
+    // Native pickers render the entire option, including rates, in the closed control too.
+    // Keep the actual select for platform interaction and show just the model when closed.
+    const compact = current?.dataset.compact;
+    const mirror = $('#native-model-name');
+    mirror.textContent = compact || '';
+    mirror.hidden = !compact;
+    model.classList.toggle('native-compact', Boolean(compact));
+    model.title = compact || current?.getAttribute('aria-label') || current?.textContent || 'Model';
     if (effortWrap.classList.contains('is-size')) { // the picture model: the shapes as they are
       effortWrap.hidden = !effort.options.length;
       effort.disabled = false;
@@ -588,7 +636,16 @@ function shell(config) {
           h('nav', { id: 'convs', class: 'wc-convs', 'aria-label': 'Conversations' }),
           h('div', { id: 'convs-foot', class: 'wc-kept' }))),
       h('main', { class: 'wc-main' },
-        h('header', { id: 'top', class: 'wc-top' }),
+        h('header', { id: 'top', class: 'wc-top' },
+          h('div', { dataset: { gw: '' } }, gwChip()),
+          h('div', { id: 'model-view', class: 'wc-model-view', role: 'group', 'aria-label': 'Model view', hidden: true },
+            ['Simple', 'Pro'].map((label) => {
+              const view = label.toLowerCase();
+              const title = (view === 'simple' ? 'Choose between Everyday and Best.' : 'See all models, scores and token prices.')
+                + ' Switching views keeps your model and price.';
+              return h('button', { type: 'button', id: 'view-' + view, title, 'aria-description': title, onclick: () => switchView(view), text: label });
+            })),
+          h('div', { class: 'wc-top-right' })),
         h('div', { id: 'notice', class: 'wc-notice', hidden: true, role: 'status' }),
         h('section', { id: 'view-account', class: 'ac-view', hidden: true }),
         h('section', { id: 'view-chat', class: 'wc-chat', hidden: true, 'aria-label': 'Chat' },
@@ -620,17 +677,18 @@ function renderTop() {
   const a = state.account;
   const amount = a ? fmtBalance(signed(a)) : '—';
   const old = state.balanceOld ? T.balanceOldText(state.balanceAt && new Date(state.balanceAt).toLocaleTimeString('en-US', { timeStyle: 'short' })) : null;
-  $('#top').replaceChildren(
-    h('div', { dataset: { gw: '' } }, gwChip()),
-    h('div', { class: 'wc-top-right' },
-      h('a', { class: 'wc-balance', href: '#billing', title: old ?? 'Billing' }, 'Balance ', h('strong', { class: 'tnum', text: amount }), old ? h('small', { class: 'wc-old', text: 'not updated' }) : null),
-      a && a.balance_usd_micro === 0 && !old && state.topup !== false && state.topup !== 'paused' ? h('a', { class: 'btn-gold btn-sm wc-add', href: '#billing', text: 'Top up' }) : null));
+  $('#top .wc-top-right').replaceChildren(
+    h('a', { class: 'wc-balance', href: '#billing', title: old ?? 'Billing' },
+      a?.trial ? h('strong', { class: 'wc-trial-status', text: trialStatus(a.trial) }) : ['Balance ', h('strong', { class: 'tnum', text: amount })],
+      old ? h('small', { class: 'wc-old', text: 'not updated' }) : null),
+    ...(a && a.balance_usd_micro === 0 && !old && state.topup !== false && state.topup !== 'paused' ? [h('a', { class: 'btn-gold btn-sm wc-add', href: '#billing', text: 'Top up' })] : []));
+  renderTrial();
   const side = $('#side-balance');
   side.title = old ?? 'Billing';
   side.replaceChildren(h('span', { text: 'Balance ' }), h('strong', { class: 'tnum', text: amount }), ...(old ? [h('small', { class: 'wc-old', text: 'not updated' })] : []));
   headsUp('balance-old', old && String(state.balanceAt), old, h('button', { type: 'button', class: 'wc-link', onclick: (ev) => { ev.target.disabled = true; refreshAccount().then(() => { ev.target.disabled = false; renderTop(); }); }, text: 'Try again' }));
   const empty = $('#no-funds'); // said before the first message is written, not after it was refused
-  empty.hidden = Boolean(old) || a?.balance_usd_micro !== 0;
+  empty.hidden = Boolean(old || a?.trial) || a?.balance_usd_micro !== 0;
   empty.replaceChildren(...(empty.hidden ? [] : [`Your balance is ${amount}. `, ...(state.topup === 'paused' ? ['Crediting is paused. ', topUpLink('Billing')] : state.topup === false ? ['Top-ups are not available now.'] : [topUpLink('Top up'), ' to send your message.'])]));
 }
 const topUpLink = (text) => h('a', { class: 'wc-link', href: '#billing', text });
@@ -669,6 +727,7 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   state.abort?.abort(); // an answer still coming in belongs to the account that leaves
   state.voice?.cancel(); // and so does a recording
   const { session } = state;
+  if (session) paidInTab(null);
   state.session = null;
   state.stay = !told;
   state.balanceOld = false;
@@ -676,6 +735,7 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   dropSession(session);
   if (session && !told) tellTabs(session, everywhere);
   state.account = null;
+  state.trialRefused = null;
   state.topup = null;
   state.unsaid = null; // the card asks again
   state.asks = null;
@@ -689,13 +749,14 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   sayAttach(null);
   state.convs = [];
   state.view.forget();
+  state.supportsSimple = false;
   state.offerings = []; // the prices are this account's
   state.catalogText = null;
   state.catalogRead = false;
   state.sendLater = null;
   state.pref = noPick();
   act();
-  for (const part of ['#top', '#convs', '#thread']) $(part).replaceChildren(); // nothing of the account stays in the page
+  for (const part of ['#top .wc-top-right', '#convs', '#thread']) $(part).replaceChildren(); // nothing of the account stays in the page
   $('#prompt').value = '';
   $('#app').hidden = true;
   renderSignIn();
@@ -964,6 +1025,7 @@ async function openConv(id) {
   act();
   if (state.conv?.id !== id) state.seen.clear();
   state.conv = conv;
+  state.trialRefused = null;
   state.shown = shown;
   state.gone = gone;
   if (conv) state.kept.add(conv.id);
@@ -986,7 +1048,7 @@ function takeConvModel(conv) {
   const open = conv.open === true;
   const own = pref.own ?? { offering: pref.offering, open: pref.open };
   const id = goesOnAs(conv.offering);
-  if (!state.catalogRead || isPictureModel(id) || state.offerings.some((o) => o.id === id && isOpen(o) === open)) pref.offering = id;
+  if (state.supportsSimple || !state.catalogRead || isPictureModel(id) || state.offerings.some((o) => o.id === id && isOpen(o) === open)) pref.offering = id;
   else if (pref.open !== open) pref.offering = firstOf(open);
   pref.open = open;
   pref.pickedIn = null;
@@ -1118,6 +1180,32 @@ async function deleteAll() {
 }
 
 // ---- thread -----------------------------------------------------------------------------------------------------
+// R-FC5. The card belongs to the conversation. Balance refreshes never rebuild a streaming answer.
+function renderTrial() {
+  const thread = $('#thread');
+  const old = $('#trial-card');
+  const off = picked();
+  const trial = state.account?.trial;
+  const card = trialCard(trial, {
+    refused: state.trialRefused === off?.id,
+    eligible: !off || trialModel(off),
+  });
+  if (!card || state.abort) { old?.remove(); return; }
+  const [title, detail] = card;
+  const topup = state.topup !== false && state.topup !== 'paused';
+  const key = title + topup;
+  if (old?.dataset.key === key) return;
+  old?.remove();
+  const empty = thread.querySelector('.wc-empty');
+  const next = h('section', { id: 'trial-card', class: 'wc-trial-card', role: 'status', dataset: { key } },
+    h('div', {}, h('strong', { text: title }), h('p', { text: detail })),
+    trial.state === 'busy' ? h('button', { class: 'btn-ghost btn-sm', type: 'button', onclick: () => refreshAccount({ told: true }), text: 'Refresh' })
+      : h('a', { class: 'btn-gold btn-sm', href: '#billing', text: topup ? 'Top up' : 'Billing' }));
+  if (empty) thread.prepend(next);
+  else thread.append(next);
+  if (following && state.conv?.messages.length) toEnd();
+}
+
 function renderThread() {
   const t = $('#thread');
   const conv = state.conv;
@@ -1127,11 +1215,13 @@ function renderThread() {
       open ? h('h2', { class: 'wc-empty-title', text: T.OPEN_EMPTY.title }) : h('h2', { class: 'wc-empty-title' }, 'Private chat, ', h('em', { text: 'sealed' }), ' to a verified gateway.'),
       h('p', { class: 'muted', text: open ? T.OPEN_EMPTY.text : T.EMPTY_TEXT }),
       direct() ? h('p', { class: 'muted', id: 'picture-empty', text: T.PICTURE_EMPTY }) : h('div', { class: 'wc-examples' }, T.EXAMPLE_PROMPTS.map((p) => h('button', { type: 'button', class: 'wc-example', onclick: () => { const ta = $('#prompt'); ta.value = p; ta.focus(); }, text: p })))));
+    renderTrial();
     return;
   }
   const open = new Set([...t.querySelectorAll('.wc-think[open]')].map((el) => el.closest('[data-id]').dataset.id)); // stays as the reader left it
   const at = t.scrollTop;
   t.replaceChildren(...conv.messages.map((m) => messageEl(m, open.has(m.id))));
+  renderTrial();
   if (following) toEnd(true); else t.scrollTop = at;
 }
 
@@ -1321,6 +1411,8 @@ function composer() {
     h('textarea', { id: 'prompt', rows: 2, placeholder: 'Message IDYL', 'aria-label': 'Message', onpaste: (ev) => { if (attachFiles(pastedFiles(ev.clipboardData))) ev.preventDefault(); }, onkeydown: (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } } }),
     h('div', { class: 'wc-controls' },
       h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', text: 'Model' }), h('select', { id: 'model', onpointerdown: touched, onkeydown: (ev) => { if (ev.key !== 'Tab') touched(); }, onchange: async (ev) => { if (!await choose(ev.target.value)) return; renderComposer(); if (!state.conv) renderThread(); focusAfterMouse($('#prompt')); } }),
+        h('span', { id: 'native-model-name', 'aria-hidden': 'true', hidden: true }),
+        h('span', { id: 'private-tag', class: 'wc-open-tag', hidden: true, text: PARTS.private.title }),
         h('span', { id: 'open-tag', class: 'wc-open-tag', hidden: true, dataset: { tip: PARTS.open.tip }, onclick: (ev) => ev.preventDefault(), text: OPEN_TAG })),
       h('label', { class: 'wc-sel mo-yield', id: 'effort-wrap' }, h('span', { class: 'sr', id: 'effort-name', text: 'Reasoning effort' }), h('select', { id: 'effort', onchange: (ev) => { if (direct()) state.pref.size = ev.target.value; else state.pref.effort = ev.target.value || null; focusAfterMouse($('#prompt')); } })),
       h('label', { class: 'wc-sel mo-yield' }, h('span', { class: 'sr', id: 'cap-name', text: T.CAP_NAME() }), h('select', { id: 'cap', onchange: (ev) => setCap(ev.target.value).then(() => focusAfterMouse($('#prompt'))) })),
@@ -1360,6 +1452,7 @@ function renderNotes() {
 /** → whether they are taken. Pictures also while a model that does not see is picked: then the box asks (R-V11). folders: the names of those that were dropped. */
 function attachFiles(files, folders = []) {
   if ((!files.length && !folders.length) || !state.session) return false;
+  if (state.account?.trial) { notice('The trial supports text only. Top up to attach files.'); return true; }
   sayAttach(null);
   const pictures = someoneSees() ? files.filter(isPictureFile) : [];
   if (pictures.length) agree(null); // it was about the pictures before these
@@ -1452,11 +1545,11 @@ function renderSight(off) {
   const name = someoneSees() ? T.ATTACH_BOTH : T.ATTACH;
   const attach = $('#attach button');
   if (attach.title !== name) { attach.title = name; attach.setAttribute('aria-label', name); }
-  $('#attach').hidden = !state.session || off?.kind === 'picture';
+  $('#attach').hidden = !state.session || Boolean(state.account?.trial) || off?.kind === 'picture';
   if (seesNow(off)) state.sawLast = off.id;
   const p = $('#sight');
   const word = sightWord(off);
-  const key = word?.key ?? '';
+  const key = word ? state.modelView + ' ' + word.key : '';
   if (p.dataset.key !== key) { // said once; its buttons keep the focus
     p.dataset.key = key;
     p.hidden = !word;
@@ -1468,7 +1561,7 @@ function renderSight(off) {
       if (goes) send();
       if (!goes || ev.detail === 0) $('#prompt').focus(); // by keyboard too: this button is gone
     });
-    const keep = () => { const name = T.KEEP_MODEL(modelName(word.back)); return way(name, name, () => { setPick(word.back.id); renderComposer(); $('#prompt').focus(); }); };
+    const keep = () => { const name = T.KEEP_MODEL(simpleModels() ? simpleName(word.back) ?? 'previous model' : modelName(word.back)); return way(name, name, () => { setPick(word.back.id); renderComposer(); $('#prompt').focus(); }); };
     p.replaceChildren(...(!word ? [] : [h('span', {}, h('span', { class: 'wc-this', text: 'This model ' }), h('span', { class: 'wc-why', text: word.text })),
       alone(), ...(word.other === 'back' ? [keep()] : word.other ? [way(T.OTHER_MODEL.text, T.OTHER_MODEL.name, openModelList)] : [])]));
   }
@@ -1479,14 +1572,17 @@ function renderSight(off) {
 function renderSpare(off) {
   const { asks } = state;
   const p = $('#spare');
-  const key = asks && !state.abort && off?.available && off.id === asks.id ? `${asks.id} ${JSON.stringify(asks.price)}` : '';
+  const key = asks && !state.abort && off?.available && off.id === asks.id ? `${state.modelView} ${asks.id} ${JSON.stringify(asks.price)}` : '';
   if ((p.dataset.key ?? '') !== key) { // said once; its button keeps the focus
     p.dataset.key = key;
     p.hidden = !key;
     const tip = key && T.SPARE_TIP(fmtMicro(asks.price.price_cached));
     const name = `${T.SPARE_SEND}. ${tip}`;
     const had = p.contains(document.activeElement); // this button goes: a press meant for it is not one for another price
-    p.replaceChildren(...(!key ? [] : [h('span', { title: tip }, h('span', { class: 'wc-this', text: 'This model ' }), h('span', { class: 'wc-why', text: T.SPARE_PRICE(fmtMicro(asks.price.price_in), fmtMicro(asks.price.price_out)) })),
+    p.replaceChildren(...(!key ? [] : simpleModels() ? [
+      h('span', { text: 'A higher price needs your approval.' }),
+      h('button', { type: 'button', class: 'wc-link', text: 'Review in Pro', onclick: () => switchView('pro') }),
+    ] : [h('span', { title: tip }, h('span', { class: 'wc-this', text: 'This model ' }), h('span', { class: 'wc-why', text: T.SPARE_PRICE(fmtMicro(asks.price.price_in), fmtMicro(asks.price.price_out)) })),
       h('button', { type: 'button', class: 'wc-link', 'aria-label': name, title: name, onclick: () => {
         agreeToPrice(asks.id, asks.price);
         state.asks = null;
@@ -1500,7 +1596,7 @@ function renderSpare(off) {
 
 /** The microphone in the message box (dictation-view.js): what is said is written into the box, never sent from there. */
 function startDictation() {
-  const entry = () => (state.session ? state.api.dictation() : null);
+  const entry = () => (state.session && !state.account?.trial ? state.api.dictation() : null);
   const dictation = createDictation({
     entry,
     async call(what, { signal } = {}) {
@@ -1525,37 +1621,103 @@ function startDictation() {
   });
 }
 
+// Old catalogs without either eligible family have only the original view.
+function simpleModels() {
+  return state.modelView === 'simple' && (!state.catalogRead || state.supportsSimple);
+}
+
+function switchView(view) {
+  if (!state.session || state.modelView === view) return;
+  act();
+  state.modelView = view;
+  saveView(state.session.account_id, view);
+  renderComposer();
+}
+
 function renderComposer() {
   const model = $('#model');
   if (!model) return;
   state.voice?.refresh();
-  // Themed lists draw the brain and the note; a plain system list shows only text, so there the score is a word.
+  // Only Pro shows the index, as a badge in themed lists and text in native ones.
   const themed = globalThis.CSS?.supports('appearance', 'base-select');
   const images = state.api.images();
-  const groups = groupModels(state.offerings);
+  const shortList = state.offerings.filter(simpleName);
+  const simple = simpleModels();
+  $('#model-view').hidden = !state.supportsSimple;
+  $('#view-simple').setAttribute('aria-pressed', String(simple));
+  $('#view-pro').setAttribute('aria-pressed', String(!simple));
+  model.classList.toggle('is-simple', simple);
+  const groups = groupModels(simple ? shortList : state.offerings);
   const inParts = groups.some((g) => g.section === 'open'); // two kinds: each under its own heading (R-O2)
   const names = (g) => (!inParts ? { label: g.title } : { label: `${PARTS[g.section].title} · ${g.title}`, 'aria-label': `${PARTS[g.section].title}: ${g.title}` });
-  const listOf = (section) => groups.filter((g) => g.section === section).map((g) => h('optgroup', { ...names(g), title: g.note || null },
-    themed ? h('legend', {}, g.title, g.note ? h('small', { text: g.note }) : null) : null,
-    g.items.map((o) => {
-      const score = scoreOf(o);
-      const facts = `${fmtMicro(o.price_in)} in · ${fmtMicro(o.price_out)} out`; // per 1M tokens
-      const props = { value: o.id, selected: o.id === state.pref.offering, disabled: !o.available };
-      if (!o.available) {
-        props.title = T.unavailableText(o);
-        if (!themed) return h('option', props, `${modelName(o)} (${T.unavailableShort(o)})`);
-        return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { dataset: { facts: T.unavailableShort(o) } })), scoreBadge(o));
-      }
-      if (!themed) return h('option', props, modelName(o) + (score === null ? '' : ` (intelligence ${score})`) + `, ${facts}${seesNow(o) ? `, ${T.SEES.toLowerCase()}` : ''}`);
-      if (inParts) return h('option', props, h('span', { class: 'wc-opt', dataset: { tip: PARTS[g.section].tip } }, h('span', { text: modelName(o) }), h('small', { dataset: { facts, tip: 'Prices per 1M tokens.' } })), sightMark(o), scoreBadge(o));
-      return h('option', props, h('span', { class: 'wc-opt' }, h('span', { text: modelName(o) }), h('small', { title: 'Prices per 1M tokens.', dataset: { facts } })), sightMark(o), scoreBadge(o));
-    })));
-  const heading = (section) => (inParts && themed ? [partHead(section)] : []);
-  const pictures = images ? [pictureOption(images, themed, names({ section: 'private', title: T.PICTURE_GROUP.title }))] : []; // made in a Trusted Execution Environment
+  const paid = state.account && !state.account.trial;
+  // R-FC7. The group already separates privacy and tier. Never borrow a missing price from a neighbour.
+  const compare = (items) => {
+    const best = items.find((o) => o.available && simpleName(o) === 'Best');
+    const everyday = items.find((o) => o.available && simpleName(o) === 'Everyday');
+    return pairPrice(best?.price_in, best?.price_out, everyday?.price_in, everyday?.price_out);
+  };
+  const listOf = (section) => groups.filter((g) => g.section === section).map((g) => {
+    const group = names(g);
+    const note = simple ? simpleTierHint(g.key) : g.note;
+    const pair = paid && simple ? compare(g.items) : null;
+    if (simple && !themed) {
+      const privacy = PARTS[section].title + ' · ' + simplePrivacy(section);
+      group.label = privacy + ' ' + g.title + ' — ' + note + (pair ? ' · ' + pair.label : '');
+      group['aria-label'] = group.label;
+    }
+    return h('optgroup', { ...group, title: simple ? null : g.note || null, class: simple ? 'is-' + section : null },
+      themed ? h('legend', {}, g.title, note ? h('small', { text: note }) : null,
+        pair ? h('span', { class: 'wc-pair-price', text: pair.label, title: pair.detail }) : null) : null,
+      g.items.map((o) => {
+        const props = { value: o.id, selected: o.id === state.pref.offering, disabled: !o.available };
+        if (!o.available) props.title = T.unavailableText(o);
+        if (simple) {
+          const label = simpleName(o);
+          const hint = o.available ? SIMPLE_TASK[label] : T.unavailableShort(o);
+          const title = label + ' · ' + g.title;
+          const aria = [title, PARTS[section].title, hint, pair?.detail].filter(Boolean).join(', ');
+          // Native menus use a single text label. The themed menu shows the hint inside
+          // the card, while the collapsed select keeps just the choice and tier.
+          return h('option', { ...props, 'aria-label': aria }, !themed ? title + ' — ' + hint :
+            h('span', { class: 'wc-opt', dataset: { task: hint } },
+              h('span', {}, label, h('span', { class: 'sr', text: ' · ' + g.title }))));
+        }
+        const name = modelName(o);
+        const rowName = () => h('span', { text: name });
+        const score = scoreOf(o);
+        const facts = `${fmtMicro(o.price_in)} in · ${fmtMicro(o.price_out)} out`; // per 1M tokens
+        if (!o.available) {
+          if (!themed) return h('option', props, `${name}${score === null ? '' : ' (intelligence ' + score + ')'} (${T.unavailableShort(o)})`);
+          return h('option', props, h('span', { class: 'wc-opt' }, rowName(), h('small', { dataset: { facts: T.unavailableShort(o) } })), scoreBadge(o));
+        }
+        const estimate = paid ? messagePrice(o.price_in, o.price_out) : null;
+        const tip = 'Prices per 1M tokens.' + (estimate ? ' ' + estimate.detail : '');
+        if (estimate) props['aria-description'] = facts + ' per 1M tokens. ' + estimate.detail;
+        if (!themed) {
+          const full = name + (score === null ? '' : ` (intelligence ${score})`) + `, ${facts}${seesNow(o) ? `, ${T.SEES.toLowerCase()}` : ''}`;
+          if (estimate) props.dataset = { compact: name };
+          return h('option', { ...props, title: tip }, full + (estimate ? ', ' + estimate.label : ''));
+        }
+        const data = { facts, tip, ...(estimate ? { estimate: estimate.label } : {}) };
+        return h('option', props, h('span', { class: 'wc-opt', ...(inParts ? { dataset: { tip: PARTS[g.section].tip } } : {}) },
+          rowName(), h('small', { dataset: data })), sightMark(o), scoreBadge(o));
+      }));
+  });
+  const heading = (section) => ((inParts || simple) && themed ? [partHead(section, {}, simple)] : []);
+  const pictures = images && !simple && !state.account?.trial ? [pictureOption(images, themed, names({ section: 'private', title: T.PICTURE_GROUP.title }))] : []; // made in a Trusted Execution Environment
   const privates = [...listOf('private'), ...pictures];
   model.replaceChildren(...(state.offerings.length ? [...(privates.length ? heading('private') : []), ...privates, ...(inParts ? [...heading('open'), ...listOf('open')] : [])] : [h('option', { value: '', text: state.catalogRead ? 'No models available' : 'Getting the models…' })]));
   const off = picked();
+  // Keep a Pro choice visible without turning it into an extra choice in Simple.
+  if (simple && off && !simpleName(off)) {
+    const privacy = isOpen(off) ? PARTS.open.title : PARTS.private.title;
+    const line = 'Current Pro model · ' + privacy + (off.tier === 'unrestricted' ? ' · Unrestricted' : '');
+    model.prepend(h('option', { value: off.id, selected: true, disabled: true, class: 'wc-current', text: line }));
+    model.value = off.id;
+  }
   if (!off && state.offerings.length) model.prepend(h('option', { value: '', selected: true, disabled: true, text: state.offerings.some((o) => o.available) ? 'Pick a model' : 'No model available' }));
+  $('#private-tag').hidden = !simple || !off || isOpen(off) || !simpleName(off);
   $('#open-tag').hidden = !isOpen(off);
   const empty = $('.wc-empty'); // what it says is true of one kind only
   if (empty && empty.dataset.open !== String(state.pref.open)) renderThread();
@@ -1569,7 +1731,7 @@ function renderComposer() {
   const asks = renderSpare(ask ? null : off);
   const was = !out && !asks && dearerThan(state.conv, off, off && agreedPrice(off.id));
   const prices = (p) => [p.price_in, p.price_cached, p.price_out].map(fmtMicro);
-  const dearer = was ? T.dearerText(modelName(off), prices(priceNow(off)), prices(was)) : null;
+  const dearer = !was ? null : simple ? 'This model costs more now. Switch to Pro to see prices.' : T.dearerText(modelName(off), prices(priceNow(off)), prices(was));
   headsUp('dearer', dearer && `${state.conv.id} ${dearer}`, dearer);
   const drawing = off?.kind === 'picture';
   $('#prompt').placeholder = drawing ? 'Describe the picture' : 'Message IDYL';
@@ -1580,6 +1742,7 @@ function renderComposer() {
   if (drawing) $('#effort').replaceChildren(...sizes.map((s) => h('option', { value: s, selected: s === state.pref.size, text: shapeOf(s), title: s.replace('x', ' × ') })));
   else $('#effort').replaceChildren(h('option', { value: '', text: 'Effort: auto' }), ...levels.map((l) => h('option', { value: l, selected: l === state.pref.effort, text: `Effort: ${l}` })));
   const cap = state.conv?.capMicro ?? state.pref.cap;
+  $('#cap').parentElement.hidden = Boolean(state.account?.trial);
   $('#cap').replaceChildren(...CAP_CHOICES.map((c) => h('option', { value: String(c), selected: c === cap, text: capText(c) })));
   const busy = Boolean(state.abort);
   const btn = $('#send');
@@ -1587,7 +1750,10 @@ function renderComposer() {
   btn.type = busy ? 'button' : 'submit';
   btn.onclick = busy ? () => state.abort?.abort() : null;
   renderFiles(off);
-  btn.disabled = !busy && (out || ask || asks || state.draft.reading || state.fileDraft.reading);
+  const trial = state.account?.trial;
+  const blocked = trial && (trial.state !== 'active' || !trial.remaining || (off && !trialModel(off)));
+  btn.disabled = !busy && (blocked || out || ask || asks || state.draft.reading || state.fileDraft.reading);
+  renderTrial();
   btn.classList.toggle('mo-wait', !busy); // while a person dictates Send waits, Stop does not
 }
 
@@ -1604,6 +1770,7 @@ function pictureOption(images, themed, names) {
 const saidYes = () => Boolean(state.account?.open_consent?.since);
 function setPick(id) {
   act();
+  state.trialRefused = null;
   Object.assign(state.pref, { offering: id, open: isOpen(state.offerings.find((o) => o.id === id)), pickedIn: state.conv?.id ?? null, own: null, chosen: true });
 }
 /** One that is not private only after the person's yes. → whether it may be picked now */
@@ -1705,8 +1872,9 @@ async function setCap(v) {
 
 /** again: { text, size } of a picture to be made once more; else what is in the box goes out. */
 async function send(again = null) {
+  const trial = Boolean(state.account?.trial); // preserve intent even if the account changes while the warning is open
   for (let asked = false; ; asked = true) {
-    if (state.abort) return;
+    if (state.abort || trial !== Boolean(state.account?.trial)) return;
     const wrote = [];
     let ask;
     try { ask = await sendNow(again, wrote); } finally { wrote.forEach(releaseAnswer); }
@@ -1719,17 +1887,27 @@ async function send(again = null) {
 /** wrote: takes the ids of the messages it adds. → 'send': the person's yes is missing, the text is in the box; 'ask': the same, but they have written something else there meanwhile. */
 async function sendNow(again, wrote) {
   const ta = $('#prompt');
-  const text = again?.text ?? ta.value.trim();
+  const draft = ta.value;
+  const text = again?.text ?? draft.trim();
   const waiting = again ? [] : state.draft.list;
   const off = picked();
   const drawing = off?.kind === 'picture';
   const attached = again || drawing ? [] : state.fileDraft.list; // the picture model gets words alone: they stay in the box
   if (!text && !waiting.length && !attached.length) return;
+  const trial = state.account?.trial;
+  if (trial && (trial.state !== 'active' || !trial.remaining || (off && !trialModel(off)))) {
+    renderTrial();
+    return;
+  }
+  if (trial && (again || waiting.length || attached.length || !plainHistory(state.conv?.messages ?? []))) return notice('The trial supports text only. Start a new chat without attachments.');
   if (state.gw.state === 'checking' || !state.catalogRead) { // just opened: goes out by itself in a moment
-    state.sendLater = { conv: state.conv?.id, open: state.pref.open };
+    if (trial) return notice('Wait for the model list, then send your message.');
+    if (!paidInTab() || waiting.length || attached.length) return notice('Checking your account. Send again when it is ready.');
+    state.sendLater = { conv: state.conv?.id, open: state.pref.open, draft };
     return notice(T.SEND_SOON);
   }
   if (state.gw.state !== 'verified') return notice(T.gatewayCheckText(state.gw.code));
+  if (!state.account) { refreshAccount({ told: true }); return notice('Checking your account. Send again when it is ready.'); }
   if (opening) return; // another conversation was clicked: the text stays in the box, for that one
   if (!off) return notice('Pick a model first.');
   if (!off.available) return; // the line beside the box says why; the text stays
@@ -1767,7 +1945,8 @@ async function sendNow(again, wrote) {
   for (const x of waiting) have.set(x.id, x.kept);
   state.abort = new AbortController();
   state.asks = null;
-  const yes = drawing ? null : agreedPrice(off.id);
+  state.trialRefused = null;
+  const yes = drawing || trial ? null : agreedPrice(off.id);
   if (waiting.length) state.draft.take();
   if (attached.length) { state.fileDraft.take(); state.files.taken(attached); }
   sayAttach(null);
@@ -1810,7 +1989,7 @@ async function sendNow(again, wrote) {
     await giveFiles();
   };
   const pending = state.chat[drawing ? 'sendPicture' : 'send']({
-    conv, offering: off, agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(),
+    conv, offering: off, trial: Boolean(trial), agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(),
     shown: waiting.map(({ id, type, w, h: high, name }) => ({ id, type, w, h: high, name })),
     attached,
     refusedOnce: waiting.some((x) => x.refusedIn === conv.id),
@@ -1864,6 +2043,12 @@ async function sendNow(again, wrote) {
   for (const m of conv.messages) if (m.refused) state.wrote.add(m.id); // so that the mark is kept on a message from before too
   await keep(conv).catch(() => { /* said below */ });
   await giveFiles(); // whatever came of it: the message stands in the conversation with them, or takes them back below
+  if (trial && state.session === session && reply?.error !== 'auth_failed') {
+    // Finish reading the shared allowance before another Send can start. A late trial settlement
+    // must never replace a fresh paid balance when a top-up arrived during an answer.
+    state.view.changed();
+    await refreshAccount({ sending: true });
+  }
   state.abort = null;
   if (state.session !== session) { // signed out meanwhile: keep the text in its own history, touch nothing on screen
     await keep(conv).catch(() => { /* there is nobody to tell */ });
@@ -1875,22 +2060,24 @@ async function sendNow(again, wrote) {
   }
   if (['price_changed', 'rate_limited', 'no_route', 'provider_check_failed', 'no_sight'].includes(reply?.error)) await refreshCatalog(); // the price now (another route may take over), with the line that says so; or the model turns grey
   else if (reply?.paidMore || reply?.pictures?.some((p) => p.state !== 'done')) await refreshCatalog(); // another provider is in use, at its price; pictures may not be available any more
-  const price = drawing ? null : askedPrice(reply, conv, state.offerings.find((o) => o.id === off.id)); // R-P7
+  const price = drawing || trial ? null : askedPrice(reply, conv, state.offerings.find((o) => o.id === off.id)); // R-P7
   delete reply?.spare;
   delete reply?.paidMore;
   const here = () => state.session === session && state.conv === conv; // another conversation may be opened from here on: its box and its place are not ours
   let ask = null;
+  const trialRefusal = trial && trialRefused(reply);
+  if (trial && here() && reply?.error === 'no_funds') state.trialRefused = off.id;
   if (reply?.error === 'consent_required') {
-    ask = ta.value ? 'ask' : 'send';
+    ask = trial ? null : ta.value ? 'ask' : 'send';
     state.account = { ...state.account, open_consent: { ...state.account?.open_consent, since: null } };
   }
   let takenBack = false;
   let undone = []; // the pictures of the message that is taken back: what was kept of them goes, after the conversation is kept without it
   const undo = async () => { if (undone.length) await state.pictures.remove(undone).catch(() => { /* with the conversation */ }); };
   // The model went away before it answered, takes no pictures now, or waits for the person's yes or for the yes to a price: the text and its pictures go back to the box
-  if (nothingCame(reply, waiting.length > 0, price) && !ta.value && !state.draft.list.length && !state.fileDraft.any && here()) {
+  if ((trialRefusal || nothingCame(reply, waiting.length > 0, price)) && !ta.value && !state.draft.list.length && !state.fileDraft.any && here()) {
     takenBack = true;
-    ta.value = text;
+    ta.value = trial ? draft : text;
     undone = waiting.map((x) => x.id);
     if (waiting.length) state.draft.back(waiting, { refusedIn: reply.error === 'picture_refused' && !reply.why ? conv.id : null });
     if (attached.length) {
@@ -1900,6 +2087,8 @@ async function sendNow(again, wrote) {
     for (const id of wrote) state.dropped.add(id);
     conv.messages = conv.messages.filter((m) => !state.dropped.has(m.id));
     if (price) state.asks = askedAgain({ id: off.id, price, sent: acceptedPrice(off, yes), at: Date.now() }, state.offerings.find((o) => o.id === off.id));
+    else if (trial && state.account?.trial?.state === 'busy') notice(null);
+    else if (trial && reply.error === 'no_funds') notice(state.account?.trial ? null : 'The trial ended. Review your balance before sending again.');
     else notice(T.replyRefusal(reply));
     if (!conv.messages.length) {
       // Kept before the picture was asked for: goes again, unless another tab wrote in it meanwhile.
@@ -1918,13 +2107,13 @@ async function sendNow(again, wrote) {
     }
   }
   if (state.session !== session) return keep(conv).catch(() => { /* as above */ }); // signed out while the prices were read
-  if (Number.isSafeInteger(reply?.balanceAfter) && state.account) {
+  if (!trial && Number.isSafeInteger(reply?.balanceAfter) && state.account) {
     const after = reply.balanceAfter; // 0 also when something is owed: what is known of that stays until the account is read again
     state.account = { ...state.account, balance_usd_micro: after, owed_micro: after > 0 ? 0 : state.account.owed_micro ?? 0 };
     balanceRead(true);
   }
-  state.view.changed(Number.isSafeInteger(reply?.balanceAfter) ? reply.balanceAfter : null, state.account?.owed_micro); // the sections ask again
-  if (reply?.balanceAfter === 0 || reply?.error === 'no_funds' || reply?.pictures?.some((p) => p.unsure || p.error === 'no_funds')) refreshAccount();
+  if (!trial) state.view.changed(Number.isSafeInteger(reply?.balanceAfter) ? reply.balanceAfter : null, state.account?.owed_micro); // the sections ask again
+  if (!trial && (reply?.balanceAfter === 0 || reply?.error === 'no_funds' || reply?.pictures?.some((p) => p.unsure || p.error === 'no_funds'))) refreshAccount();
   await save(conv, { quiet: takenBack });
   await undo();
   await readShown(conv.messages, have); // another tab may have sent some meanwhile

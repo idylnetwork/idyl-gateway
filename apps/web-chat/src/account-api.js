@@ -28,6 +28,12 @@ export const SIGN_OUT_WAIT = 10_000;
 /** What the account's requests cost, as the gateway counted it: { charged_micro, requests|null, recent: { days, requests, charged_micro }|null }; null from a gateway that does not say. Never added up here. */
 const usageOf = (u) => (u ? { charged_micro: u.charged, requests: u.requests, recent: u.recent && { days: u.recent.days, requests: u.recent.requests, charged_micro: u.recent.charged } } : null);
 
+/** Same header data whether it came from Chat, Home, Billing or Settings. */
+export const headerAccount = (a) => ({
+  account_id: a.account_id, balance_usd_micro: a.balance_micro, owed_micro: a.owed_micro,
+  login_methods: a.sign_in_methods, open_consent: a.open_consent, trial: a.trial,
+});
+
 /** The catalog's offerings as the Models page shows them (listModels). */
 export const modelsOf = (offerings) => offerings.map((o) => ({
   id: o.id, model: o.model, tier: o.tier, price_in_micro: o.price_in, price_cached_micro: o.price_cached ?? null, price_out_micro: o.price_out, context_window: o.context_window ?? null,
@@ -88,7 +94,7 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     const m = mem;
     const a = await answered((signal) => op('account', {}, signal)).catch((e) => { if (m === mem && e?.code !== 'auth_failed') onBalance(false); throw e; });
     if (m === mem) onBalance(true);
-    return { account_id: a.account_id, balance_micro: a.balance_usd_micro, owed_micro: a.owed_usd_micro ?? 0, sign_in_methods: a.login_methods, terms: a.terms ?? null, open_consent: a.open_consent ?? null, usage: usageOf(a.usage) };
+    return { account_id: a.account_id, balance_micro: a.balance_usd_micro, owed_micro: a.owed_usd_micro ?? 0, sign_in_methods: a.login_methods, terms: a.terms ?? null, open_consent: a.open_consent ?? null, ...(a.trial && { trial: a.trial }), usage: usageOf(a.usage) };
   });
 
   /**

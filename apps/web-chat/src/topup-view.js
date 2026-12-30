@@ -217,6 +217,7 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
   let deps = null;
   const vendored = () => (deps ??= loadDeps().catch((e) => { deps = null; throw e; }));
   const ended = (r) => r.state === 'refused' && r.code === 'auth_failed' && (signedOut(), true);
+  const estimate = h('p', { class: 'tu-estimate tu-lead muted' });
   const told = h('p', { class: 'sr', role: 'status' }); // what a screen reader hears; the same words stand on screen
   const say = (text) => { told.textContent = text; };
   const tryAgain = (fn) => h('button', { type: 'button', class: 'btn-ghost btn-sm', text: 'Try again', onclick: fn });
@@ -554,7 +555,7 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
     }
     function askAmount(title) {
       title.textContent = 'How much do you want to add?';
-      return [title, amounts({ labelled: title.id, onPick: (micro) => { amount = micro; answered.add('amount'); forward(); } })];
+      return [title, estimate, amounts({ labelled: title.id, onPick: (micro) => { amount = micro; answered.add('amount'); forward(); } })];
     }
     const row = ({ data, mark, name, sub, side, current, onclick }) => h('li', {}, h('button', { type: 'button', class: 'tu-choice', dataset: data, 'aria-current': current ? 'true' : null, onclick: once(onclick) },
       mark, h('span', { class: 'tu-choice-name' }, h('b', { text: name }), sub ? h('small', { text: sub }) : null),
@@ -880,6 +881,15 @@ export function createTopupView({ api, terms, table, onCredited, signedOut, aliv
   return {
     /** Nobody is choosing or paying here right now. */
     idle: () => idle(),
+    // Refresh just the example. Keep the amount, payment details and keyboard focus intact.
+    setEverydayPrice(priceIn, priceOut, pro) {
+      const n = W.everydayMessages(priceIn, priceOut);
+      const headline = n && `$10 of credit ≈ ${n.toLocaleString('en-US')} Everyday ${n === 1 ? 'message' : 'messages'}`;
+      const detail = 'Private · Standard. One question and reply per new chat. Length and rates vary.'
+        + (pro ? ' Assumes 700 uncached input tokens and 1,000 output tokens per message, including reasoning.' : '');
+      if (estimate.textContent === (n ? headline + ' ' + detail : '')) return;
+      estimate.replaceChildren(...(n ? [h('strong', { text: headline }), ' ' + detail] : []));
+    },
     cards(topup) {
       if (topup.up && topup.networks.some((n) => n.assets.length)) return addFunds(topup);
       return [h('section', { class: 'ac-card', id: 'add-balance' }, h('h2', { text: 'Top up' }),

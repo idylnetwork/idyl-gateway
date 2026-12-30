@@ -293,6 +293,13 @@ body { overflow: hidden; }
 .wc-sel:first-child { margin-left: auto; max-width: 315px; }
 @supports (field-sizing: content) { .wc-sel select { field-sizing: content; width: auto; max-width: min(100%, 315px); } }
 #model { color: var(--bone); }
+#model.native-compact { position: absolute; inset: 0; width: 100%; max-width: none; opacity: 0; }
+#native-model-name:not([hidden]) {
+  display: block; height: 34px; max-width: 100%; padding: 0 23px 0 6px; pointer-events: none;
+  color: var(--bone); font: 500 13px/34px var(--font-ui); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#model.native-compact:focus-visible + #native-model-name { outline: 2px solid var(--gold); border-radius: 8px; }
+#model.native-compact:hover + #native-model-name { background: var(--ink-800); border-radius: 8px; }
 #effort-wrap { flex: none; display: flex; align-items: center; }
 #effort-wrap::before {
   content: ''; pointer-events: none; position: absolute; left: 0; height: 16px; width: 28px;
@@ -330,8 +337,11 @@ body { overflow: hidden; }
   :is(#model, #effort) option:checked { color: var(--gold-2); }
   :is(#model, #effort) option::checkmark { order: 1; margin-left: auto; color: var(--gold); }
   #model .wc-opt { display: grid; gap: 1px; min-width: 0; }
+  #model:not(.is-simple) .wc-opt { white-space: normal; overflow-wrap: anywhere; }
   #model .wc-opt small { font: 400 11.5px/1.4 var(--font-ui); color: var(--mute); font-variant-numeric: tabular-nums; }
   #model .wc-opt small::after { content: attr(data-facts); } /* not text: the closed list shows the name alone */
+  #model .wc-opt small[data-estimate] { display: flex; flex-wrap: wrap; column-gap: 8px; }
+  #model .wc-opt small[data-estimate]::before { content: attr(data-estimate); order: 1; color: var(--bone-2); }
   #model option .wc-score, #model option .wc-sees { margin-left: auto; }
   #model option .wc-sees + .wc-score { margin-left: 0; }
   #model option .wc-sees:not(:has(+ .wc-score)) { margin-right: 44px; } /* a model without a score: its place stays free */
@@ -375,6 +385,7 @@ body { overflow: hidden; }
 .wc-part.is-open .wc-part-tag { color: #46dd90; }
 .wc-part p { margin: 0; font: 400 11.5px/1.45 var(--font-ui); color: var(--bone-2); white-space: normal; }
 #model .wc-part.is-open { margin-top: 12px; }
+#private-tag { color: var(--meadow); background: #3ee08e16; }
 .wc-open-tag { flex: none; margin-right: 24px; padding: 1px 7px; border-radius: 99px; font: 550 11px/1.5 var(--font-ui); color: var(--gold); background: rgba(242, 184, 91, .13); white-space: nowrap; cursor: default; }
 .wc-sel:has(.wc-open-tag:not([hidden])) { display: flex; align-items: center; max-width: 420px; }
 .wc-sel:has(.wc-open-tag:not([hidden])) select { padding-right: 6px; }
@@ -582,3 +593,54 @@ body { overflow: hidden; }
 .wc-pic .wc-pic-none { margin: 0; } /* below the dissolving field */
 #effort-wrap.is-size::before { background: none; }
 #effort-wrap.is-size #effort { padding-left: 12px; }
+
+/* A change of view never moves the controls under the message. */
+.wc-top { flex-wrap: wrap; }
+.wc-model-view { display: inline-flex; gap: 2px; padding: 3px; border-radius: 10px; border: 1px solid var(--line); background: var(--ink-850); }
+.wc-app:not(.is-chat) .wc-model-view, .wc-model-view[hidden] { display: none; }
+.wc-model-view button { border: 0; padding: 0 14px; min-height: 30px; border-radius: 7px; font: 500 13px var(--font-ui); color: var(--mute); background: none; cursor: pointer; }
+.wc-model-view button:hover { color: var(--bone); }
+.wc-model-view button[aria-pressed=true] { color: var(--gold-2); background: var(--ink-800); box-shadow: 0 1px 3px #0002; }
+@media (max-width: 760px) {
+  .wc-model-view button { min-height: 28px; padding: 0 11px; font-size: 12px; }
+}
+@supports (appearance: base-select) {
+  #model.is-simple::picker(select) { width: 388px; padding: 9px; }
+  #model.is-simple .wc-part { gap: 2px; padding: 7px 10px; }
+  #model.is-simple optgroup { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; }
+  #model.is-simple optgroup + optgroup { margin: 0; border: 0; padding: 0; }
+  #model.is-simple legend { display: flex; grid-column: 1 / -1; align-items: baseline; flex-wrap: wrap; gap: 8px; padding: 8px 5px 2px; color: var(--bone); }
+  #model.is-simple legend:has(.wc-pair-price) { row-gap: 1px; }
+  #model.is-simple .wc-pair-price { margin-left: auto; font: 480 11.5px/1.4 var(--font-ui); font-variant-numeric: tabular-nums; color: var(--bone-2); white-space: normal; }
+  #model.is-simple optgroup option { padding: 7px 10px; gap: 3px; border: 1px solid var(--line); background: #ffffff05; }
+  #model.is-simple optgroup option:not(:disabled):is(:hover, :focus-visible) { border-color: var(--mute); background: var(--ink-800); }
+  #model.is-simple optgroup option:checked { border-color: var(--gold); background: #f2b85b13; color: var(--bone); }
+  #model.is-simple optgroup.is-private option:checked { border-color: var(--meadow); background: #3ee08e12; }
+  #model.is-simple option::checkmark { margin-left: auto; width: 12px; }
+  #model.is-simple .is-private option::checkmark { color: var(--meadow); }
+  #model.is-simple .wc-opt { gap: 2px; font-weight: 600; }
+  #model.is-simple .wc-opt::after { content: attr(data-task); color: var(--mute); font: 400 11.5px/1.4 var(--font-ui); }
+  #model.is-simple :checked .wc-opt::after { color: var(--bone-2); }
+  @media (max-width: 360px) {
+    #model.is-simple optgroup option { padding-inline: 6px; }
+    #model.is-simple .wc-opt::after { font-size: 11px; }
+  }
+  #model.is-simple option { white-space: normal; overflow-wrap: anywhere; }
+  #model.is-simple option.wc-current { color: var(--bone-2); font-size: 12px; }
+}
+.wc-trial-card { display: flex; align-items: center; gap: 14px; justify-content: space-between; border-radius: 14px; padding: 16px 18px; background: var(--ink-850); border: 1px solid var(--line-strong); font-size: 14px; }
+.wc-trial-card strong { font-weight: 550; color: var(--bone); }
+.wc-trial-card p { color: var(--mute); font-size: 13px; margin: 4px 0 0; line-height: 1.5; }
+.wc-trial-card .btn-sm { flex-shrink: 0; }
+.wc-trial-card:has(+ .wc-empty) { width: min(100%, 600px); align-self: center; }
+@container (max-width: 450px) {
+  .wc-trial-card { align-items: flex-start; flex-direction: column; padding: 14px; gap: 10px; }
+}
+@container (max-width: 375px) {
+  .wc-controls .wc-sel:has(#model.is-simple) { max-width: 100%; }
+  .wc-controls:has(#model.is-simple) #effort-wrap:has(#effort:disabled) { display: none; }
+  .wc-controls:has(#effort:disabled) .wc-sel:has(#model.is-simple) { grid-column-end: -1; }
+  .wc-controls:has(#model.is-simple) #effort-wrap:not(.is-size) #effort { width: 44px; padding-inline: 26px 18px; color: transparent; }
+  .wc-controls:has(#model.is-simple) #effort-wrap:not(.is-size)::before { left: -3px; }
+  .wc-controls:has(#model.is-simple) .wc-open-tag { padding-inline: 5px; margin-right: 20px; }
+}

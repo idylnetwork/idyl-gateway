@@ -254,7 +254,7 @@ export function createMailCaps({ now = Date.now, perAddressNet = MAIL_PER_ADDRES
  */
 // webSigninDomain: the gateway's own public name (string, or a function giving it), named in the wallet message asked
 // with `surface: 'web'` (the web chat it serves); none → that field is refused (bad_request), nothing else changes.
-export function createLogin({ ledger, mailer = null, google = null, now = Date.now, timing = {}, mailCaps = {}, onMailCap = () => {}, onNewAccountsFull = () => {}, webSigninDomain = null, termsVersion = null }) {
+export function createLogin({ ledger, trial = false, trialsPerDay = Infinity, mailer = null, google = null, now = Date.now, timing = {}, mailCaps = {}, onMailCap = () => {}, onNewAccountsFull = () => {}, webSigninDomain = null, termsVersion = null }) {
   const salt = randomBytes(32);
   const h = (...parts) => {
     const x = createHash('sha256').update(salt);
@@ -277,6 +277,19 @@ export function createLogin({ ledger, mailer = null, google = null, now = Date.n
     if (over === 'all') onNewAccountsFull();
     if (over) throw new LedgerError('rate_limited');
   };
+
+  // The ledger applies this at creation only. A subsequent login never adds credit.
+  // R-FC2: at most trialsPerDay new accounts in 24 hours get the free chat, so a script that makes accounts cannot spend more
+  // of ours than that. The others are made all the same, without it. In memory: a new start begins at 0.
+  const free = [];
+  const oneMoreFree = () => {
+    const t = now();
+    while (free.length && free[0] <= t - DAY_MS) free.shift();
+    if (free.length >= trialsPerDay) return false;
+    free.push(t);
+    return true;
+  };
+  const enrollment = (group) => ({ admitNew: admitNew(group), ...(trial ? { trial: oneMoreFree } : {}) });
 
   /**
    * The gateway's limits, checked before the ledger sees the op. Returns an error code or null. Abuse bounds of
@@ -333,7 +346,7 @@ export function createLogin({ ledger, mailer = null, google = null, now = Date.n
           return { d: { challenge: r.challenge, expires_at: r.expires_at } };
         }
         case 'login.wallet.verify': {
-          const r = await call(() => ledger.login.wallet({ address: payload.address, challenge: payload.challenge, signature: payload.signature }, { admitNew: admitNew(group) }));
+          const r = await call(() => ledger.login.wallet({ address: payload.address, challenge: payload.challenge, signature: payload.signature }, enrollment(group)));
           return { d: session(r) };
         }
         case 'login.methods':
@@ -352,7 +365,7 @@ export function createLogin({ ledger, mailer = null, google = null, now = Date.n
             if (e?.reason === 'keys_unavailable') return { code: ERR.INTERNAL }; // Google's keys cannot be fetched now: nothing was refused, the nonce stays
             return { code: ERR.AUTH }; // which check failed is not told (G5)
           }
-          const r = await call(() => ledger.login.google({ ...claims, k: payload.k }, { admitNew: admitNew(group) }));
+          const r = await call(() => ledger.login.google({ ...claims, k: payload.k }, enrollment(group)));
           return { d: session(r) };
         }
         case 'login.email.start': {
@@ -383,7 +396,7 @@ export function createLogin({ ledger, mailer = null, google = null, now = Date.n
           return { d: { sent: true } };
         }
         case 'login.email.verify': {
-          const r = await call(() => ledger.login.emailFinish({ email: payload.email, code: payload.code }, group, { admitNew: admitNew(group) }));
+          const r = await call(() => ledger.login.emailFinish({ email: payload.email, code: payload.code }, group, enrollment(group)));
           return { d: session(r) };
         }
         default:

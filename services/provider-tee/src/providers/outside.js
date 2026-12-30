@@ -13,7 +13,7 @@
 import tls from 'node:tls';
 import { pqRequest, readBody, spkiSha256, BEFORE_WRITE_CODES } from '../pq-transport.js';
 import { CheckFailed, ProviderError, TransportError } from '../errors.js';
-import { upstreamBody, readChatStream, httpError, unreachableError, reportResponse } from '../openai-stream.js';
+import { upstreamBody, readChatStream, reportedUsage, streamError, httpError, unreachableError, reportResponse } from '../openai-stream.js';
 import { refusalCode } from '../balance.js';
 import { sightMessages } from '../sight.js';
 import { OWN_QUESTION } from '../sight-marks.js';
@@ -187,8 +187,8 @@ export function createModule({ host, connect = connectPublic } = {}) {
         }
         const { done, hash, state } = r.value;
         const cut = signal?.aborted === true;
-        if (!done && !cut) throw new ProviderError('error', state.usage ?? undefined);
-        yield { type: 'final', usage: state.usage ?? undefined, provider_request_id: id ?? state.id, ...(cut ? {} : { finish_reason: state.finish }), proof: cut ? PROOF.NONE_PARTIAL : PROOF.NONE, hashes: { response_sha256: hash } };
+        if (!done && !cut) throw streamError(state);
+        yield { type: 'final', ...reportedUsage(state), provider_request_id: id ?? state.id, ...(cut ? {} : { finish_reason: state.finish }), proof: cut ? PROOF.NONE_PARTIAL : PROOF.NONE, hashes: { response_sha256: hash } };
       })();
     },
   };

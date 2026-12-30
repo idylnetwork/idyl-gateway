@@ -24,6 +24,7 @@ import { usageFetchStreak } from './usage-streak.js';
 import { healthOf } from './health.js';
 import { createReplayStore } from './replay-store.js';
 import { createRouteSpeed } from './route-speed.js';
+import { firstChatsPerDay } from './first-chat.js';
 import { REPLAY_CACHE_MAX_BYTES, EVIDENCE_STORE_MAX_BYTES, OWN_REFUSALS_MAX } from './constants.js';
 
 const REPLAY_DISK_ENTRIES = Math.floor(REPLAY_CACHE_MAX_BYTES / 5500);
@@ -264,8 +265,9 @@ async function boot() {
   // used (routing.js); a route provider-tee does not know refuses boot
   const dRoutes = await providers.routes();
   let catalog;
+  const knownRoutes = new Map([...(dRoutes instanceof Map ? dRoutes.values() : dRoutes)].map((r) => [r.id, r]));
   try {
-    catalog = loadCatalog(config.catalog, { routeCosts: routePrices, knownRoutes: new Map([...(dRoutes instanceof Map ? dRoutes.values() : dRoutes)].map((r) => [r.id, r])) }); // R-O2, R-B0
+    catalog = loadCatalog(config.catalog, { routeCosts: routePrices, knownRoutes }); // R-O2, R-B0
   } catch (e) {
     throw new BootRefused(String(e.message).slice(0, 200)); // fixed text and config ids only
   }
@@ -373,7 +375,7 @@ async function boot() {
     log('alert', { alert: 'captcha_off' }); // as dictation_off, pictures_off: said once at boot, never pages
   }
   const captcha = puzzleSpec && !puzzleSpec.off ? createCaptcha({ spec: puzzleSpec, ledger, key: process.env[CAPTCHA_SECRET_NAME] || null }) : null;
-  const gateway = createGateway({ topup, pictures, dictation, captcha, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
+  const gateway = createGateway({ knownRoutes, trialCosts: config.first_chat === true ? routePrices : null, trialsPerDay: firstChatsPerDay(config), topup, pictures, dictation, captcha, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
   // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
   const probeTimer = setInterval(() => {
     try {

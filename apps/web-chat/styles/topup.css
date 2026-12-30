@@ -12,6 +12,7 @@
 .tu-step { display: flex; flex-direction: column; gap: 22px; min-width: 0; }
 .tu-step > :empty { display: none; }
 .tu-lead { margin-top: -10px !important; }
+.tu-estimate strong { display: block; color: var(--bone); font-size: 15px; font-weight: 550; margin-bottom: 3px; }
 .tu-mark { display: block; flex: none; width: 40px; height: 40px; border-radius: 50%; }
 .tu-mark.is-square { border-radius: 22%; }
 .tu-check, .tu-notice { flex: none; width: 18px; height: 18px; }

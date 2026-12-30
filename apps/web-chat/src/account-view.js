@@ -4,8 +4,10 @@
 import { h, fmtMicro, fmtBalance, fmtOwed, scoreBadge, copyValue, partHead } from './dom.js';
 import { createTopupView } from './topup-view.js';
 import { sightMark } from './sight-view.js';
+import { SIMPLE_TASK, simpleTierHint, simpleName } from './picker.js';
+import { trialStatus } from './trial.js';
 import { CAP_CHOICES, DEFAULT_CAP, NO_LIMIT } from './chat.js';
-import { modelsOf, topupWord } from './account-api.js';
+import { headerAccount, modelsOf, topupWord } from './account-api.js';
 import { dictationState } from './dictation.js';
 import * as T from './text.js';
 import { keysScreen } from './keys-view.js';
@@ -83,7 +85,7 @@ function horizon() {
   return svg;
 }
 
-function chargeChart(requests) {
+function chargeChart(requests, usageName) {
   if (!requests.length) return null;
   const rows = requests.slice(0, 25).reverse();
   const total = rows.reduce((n, row) => n + row.charge_micro, 0);
@@ -97,7 +99,7 @@ function chargeChart(requests) {
     const height = 80 * r.charge_micro / max;
     const bar = node('rect', { x: (i + .5) * step - width / 2, y: 86 - height, width, height, rx: 2, fill: 'currentColor' });
     const title = node('title', {});
-    title.textContent = [when(r.at), r.model, fmtMicro(r.charge_micro)].join(' · ');
+    title.textContent = [when(r.at), usageName(r), fmtMicro(r.charge_micro)].join(' · ');
     bar.append(title);
     svg.append(bar);
   });
@@ -112,6 +114,26 @@ function effortRange(levels) {
   if (!levels.length) return h('span', { class: 'muted', dataset: { tip: 'This model uses its own default.' }, text: 'Fixed' });
   const names = levels.map((l) => (levels.length === 2 && levels[0] === 'none' && l !== 'none' ? 'On' : EFFORT[l] ?? l));
   return h('span', { dataset: { tip: names.join(', ') }, text: names.length === 1 ? names[0] : names[0] + (names.length === 2 ? ' or ' : ' to ') + names.at(-1) });
+}
+
+/** Same groups and consent flow as Chat. Only the button, never the visible name, identifies a route. */
+function simpleCatalog(models, actions) {
+  const groups = groupModels(models.filter(simpleName));
+  return [
+    h('div', { class: 'ac-filters' },
+      h('button', { type: 'button', class: 'btn-ghost btn-sm', dataset: { showPro: '' }, onclick: actions.showPro, text: 'Switch to Pro' }),
+      note('See all models, their names and token prices.')),
+    groups.length ? h('div', { class: 'ac-groups' }, groups.map((g, i) => [
+      groups[i - 1]?.section !== g.section ? partHead(g.section, { role: 'heading', 'aria-level': 2 }, true) : null,
+      h('section', { class: 'ac-results', dataset: { group: g.key } },
+        h('div', { class: 'ac-group' }, h('h2', { text: g.title }), note(simpleTierHint(g.key))),
+        table(`${PARTS[g.section].title}: ${g.title} models`, ['Model', 'Good for', 'Status', 'Use'], g.items.map((m) => [
+          h('span', { class: 'ac-model ac-alias', text: simpleName(m) }), SIMPLE_TASK[simpleName(m)],
+          m.available ? h('span', { class: 'ac-ok', text: 'Available' }) : h('span', { class: 'ac-off', text: T.unavailableText(m) }),
+          m.available ? h('button', { type: 'button', class: 'btn-ghost btn-sm', 'aria-label': `Chat with ${simpleName(m)}, ${PARTS[g.section].title}, ${g.title}`, dataset: { offering: m.id }, onclick: () => actions.useModel(m.id), text: 'Chat' }) : '—',
+        ]))),
+    ])) : note('No Simple models are available right now.'),
+  ];
 }
 
 /** dictation(): dictationState(), or null. */
@@ -153,14 +175,14 @@ function catalogView(models, useModel, dictation) {
 
 /**
  * createAccountView({ api, actions, gatewayState }) → { show(section, box), leave(), forget() (signed out), changed(balance?, owed?) (after an answer), setCatalog(offerings) }
- *   actions: signOut (the button), signedOut(text, everywhere) (the sign-in is over already), signInKept() (for this browser, not this tab only), openVerify, setAccount(account op result), setTopup(api.getTopup's word), setOfferings(list), offerings() (the list the chat has), useModel(id), openTaken() (the yes to models that are not private was taken back), keepHistory(),
+ *   actions: signOut (the button), signedOut(text, everywhere) (the sign-in is over already), signInKept() (for this browser, not this tab only), openVerify, setAccount(account op result), setTopup(api.getTopup's word), setOfferings(list), offerings() (the list the chat has), simpleModels(), showPro(), useModel(id), openTaken() (the yes to models that are not private was taken back), keepHistory(),
  *            setKeepHistory(on, checkbox), deleteAllConversations
  */
 export function createAccountView({ api, actions, gatewayState }) {
   let turn = 0; // a slow answer for a section already left is not drawn
   let who = 0; // counts the accounts: an answer to the one before is dropped
   let changes = 0; // counts what may have changed the balance, the charges or the keys; an answer asked for before is not the last word
-  let open = null; // the section on screen: { id, refresh, redraw }
+  let open = null; // the section on screen: { id, refresh, redraw, onCatalog? }
   /** What each section showed last, for this account only and only in memory: { data, at, old }; old: known to have changed since. */
   const kept = new Map();
 
@@ -168,7 +190,7 @@ export function createAccountView({ api, actions, gatewayState }) {
   const problem = (r, retry) => h('div', { class: 'ac-problem', role: 'alert' },
     h('p', { text: r.message }),
     retry ? h('button', { type: 'button', class: 'btn-ghost btn-sm', onclick: retry, text: 'Try again' }) : null);
-  const setAccount = (a) => actions.setAccount({ account_id: a.account_id, balance_usd_micro: a.balance_micro, owed_micro: a.owed_micro, login_methods: a.sign_in_methods, open_consent: a.open_consent });
+  const setAccount = (a) => actions.setAccount(headerAccount(a));
 
   /** A fresh answer: kept for the next visit, and the account in it for every section and the top line. */
   function take(id, data, from) {
@@ -299,14 +321,23 @@ export function createAccountView({ api, actions, gatewayState }) {
   }
 
   const pieces = (n, one, many) => `${num(n)} ${n === 1 ? one : many}`;
+  // Activity may include an old model or an API request. Keep the records intact for Pro.
+  const usageName = (r) => {
+    if (!actions.simpleModels?.()) return r.model;
+    if (r.images) return 'Pictures';
+    if (r.dictations) return 'Dictation';
+    const match = actions.offerings().find((o) => o.id === r.model || modelName(o) === r.model);
+    return simpleName(match) ?? 'Pro model';
+  };
   const usageTable = (rows) => table('Requests and charges', ['When', 'Model', 'Tokens in / out', 'Result', 'Charged'], rows.map((r) => [
-    when(r.at), r.api_key_id ? h('span', {}, r.model, h('small', { class: 'ac-cached muted', text: `API key: ${r.key_name}` })) : r.model, r.images ? pieces(r.images, 'picture', 'pictures') : r.dictations ? pieces(r.dictations, 'dictation', 'dictations') : h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
+    when(r.at), r.api_key_id ? h('span', {}, usageName(r), h('small', { class: 'ac-cached muted', text: `API key: ${r.key_name}` })) : usageName(r), r.images ? pieces(r.images, 'picture', 'pictures') : r.dictations ? pieces(r.dictations, 'dictation', 'dictations') : h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
     h('span', { class: r.outcome === 'settled' ? 'ac-ok' : 'ac-warn', text: OUTCOME[r.outcome] ?? r.outcome }), `${fmtMicro(r.charge_micro)}${r.refund_pending ? ' (may be reduced)' : ''}`,
   ]));
   /** `add`: how balance is added: 'link' = in Billing, 'paused' = there, but it is credited later, 'here' = in the card below, null = not now. */
   const balanceCard = (a, add = null) => h('section', { class: `ac-card ac-balance${add === 'link' || add === 'here' ? '' : ' has-note'}` }, horizon(),
     h('h2', { text: 'Available balance' }),
     h('p', { class: 'ac-big tnum', text: fmtBalance(a.owed_micro ? -a.owed_micro : a.balance_micro) }),
+    a.trial ? note(h('a', { href: '#chat', text: trialStatus(a.trial) + ' →' })) : null,
     a.owed_micro ? h('p', { class: 'tu-note', role: 'status', text: `A payment that had been credited early did not arrive after all and was taken back. Paid requests work again once you add more than ${fmtOwed(a.owed_micro)}.` }) : null,
     add === 'link' ? h('a', { class: 'btn-gold btn-sm', href: '#billing', text: 'Top up →' })
       : add === 'paused' ? note(T.CREDIT_PAUSED, ' ', h('a', { href: '#billing', text: 'Billing →' }))
@@ -423,18 +454,21 @@ export function createAccountView({ api, actions, gatewayState }) {
     models: {
       seed: () => { const offerings = actions.offerings(); return offerings.length ? { models: modelsOf(offerings), offerings } : null; }, // the chat reads the same list
       load: () => api.listModels(),
-      took: ({ offerings }) => actions.setOfferings(offerings),
-      render: ({ models }) => (models.length ? catalogView(models, actions.useModel, () => dictationState(api.dictation())) : [note('No models are offered right now.')]),
+      took: ({ offerings }) => {
+        actions.setOfferings(offerings);
+        open?.onCatalog?.(); // Models may have finished loading after the user returned to Billing.
+      },
+      render: ({ models }) => actions.simpleModels?.() ? simpleCatalog(models, actions) : (models.length ? catalogView(models, actions.useModel, () => dictationState(api.dictation())) : [note('No models are offered right now.')]),
     },
     activity: {
       load: () => api.getUsage(),
       render: (page) => {
-        const chart = redrawn(chargeChart(page.requests) ?? none());
+        const chart = redrawn(chargeChart(page.requests, usageName) ?? none());
         const list = usageList(page);
         const sum = redrawn(totals(page.account));
         return {
           nodes: [chart.el, card('Request history', note('Token counts and charges are shown without your messages or replies.'), sum.el, list.el)],
-          update: (p) => { chart.update(chargeChart(p.requests) ?? none()); sum.update(totals(p.account)); list.got({ data: p }); },
+          update: (p) => { chart.update(chargeChart(p.requests, usageName) ?? none()); sum.update(totals(p.account)); list.got({ data: p }); },
         };
       },
     },
@@ -469,6 +503,13 @@ export function createAccountView({ api, actions, gatewayState }) {
       render: (first, refresh) => {
         const mine = turn;
         let drawn = null; // which cards for adding balance are on screen, and by what answer
+        // R-FC6. A catalog can arrive after Billing opens or while someone is entering an amount.
+        const updateEstimate = () => {
+          const o = actions.offerings().find((o) => o.available && !isOpen(o) && o.tier === 'standard'
+            && o.id === o.model + '-standard' && simpleName(o) === 'Everyday');
+          drawn.view.setEverydayPrice(o?.price_in, o?.price_out, !actions.simpleModels());
+        };
+        open.onCatalog = updateEstimate;
         const addCards = ({ account: { terms }, topup }) => {
           const now = JSON.stringify([terms, topup], (k, v) => (k === 'price' ? undefined : v)); // a price moves all the time: the open address reads it itself
           if (drawn?.now === now || (drawn && !drawn.view.idle())) return; // never under somebody's hands
@@ -477,6 +518,7 @@ export function createAccountView({ api, actions, gatewayState }) {
           const before = drawn?.cards;
           drawn = me;
           me.cards = me.view.cards(topup);
+          updateEstimate();
           if (!before) return;
           before[0].before(...me.cards);
           for (const c of before) c.remove();
@@ -540,6 +582,7 @@ export function createAccountView({ api, actions, gatewayState }) {
     setCatalog: (offerings) => {
       kept.set('models', { data: { models: modelsOf(offerings), offerings }, at: Date.now(), old: false });
       if (open?.id === 'models') open.redraw();
+      open?.onCatalog?.();
     },
   };
 }
