@@ -27,7 +27,7 @@ export const NO_SCORE = Object.freeze({
 });
 /** A fast version is the same model: some catalogs say so with the tier, some in the model's name. */
 const plain = (o) => String(o?.model ?? '').replace(/-fast$/, '');
-const isFast = (o) => o?.tier === 'fast' || /-fast$/.test(o?.model ?? '');
+export const isFast = (o) => o?.tier === 'fast' || /-fast$/.test(o?.model ?? '');
 const raw = (o) => (Object.hasOwn(SCORES, plain(o)) ? SCORES[plain(o)] : null);
 
 /** The score as shown, or null. */

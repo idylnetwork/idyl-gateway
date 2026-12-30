@@ -14,7 +14,7 @@ import { createStage, stageOf } from './picture-motion.js';
 import { groupModels, isOpen, modelName, scoreOf, SECTIONS as PARTS, OPEN_WARNING, OPEN_WARNING_VERSION, OPEN_TAG } from './model-info.js';
 import { SIMPLE_HINT, simpleTierHint, simpleName, initialModel, loadView, saveView, loadPick, savePick } from './picker.js';
 import { modelList } from './model-list.js';
-import { trialModel, trialRefused, trialStatus, trialCard, plainHistory } from './trial.js';
+import { trialModel, trialRefused, trialStatus, trialCard, trialHas, trialMore, needsBalance, plainHistory } from './trial.js';
 import { createAccountApi, headerAccount } from './account-api.js';
 import { codeLabel, createAccountView, SECTIONS, isSection, sectionOf } from './account-view.js';
 import { goToGoogle, googleOffered, takeAnswer } from './google.js';
@@ -393,12 +393,14 @@ function paidInTab(account) {
 function setAccount(account) {
   const first = !state.account;
   const previous = state.account?.trial;
+  const empty = (a) => a?.balance_usd_micro === 0; // which models are grey hangs on it (needsBalance)
+  const other = empty(state.account) !== empty(account);
   state.account = account;
   paidInTab(account);
   const trial = account.trial;
   if (!trial) state.trialRefused = null;
   renderTop();
-  if (first || previous?.state !== trial?.state) renderComposer();
+  if (first || other || previous?.state !== trial?.state) renderComposer();
 }
 
 /** The balance in the top line, read anew; null: no answer (told: and that is said), or signed out (a refused sign-in is over). */
@@ -1182,12 +1184,13 @@ function renderTrial() {
   const trial = state.account?.trial;
   const card = trialCard(trial, {
     refused: state.trialRefused === off?.id,
-    eligible: !off || trialModel(off),
+    eligible: !off || trialModel(off, trial),
+    picture: off?.kind === 'picture',
   });
   if (!card || state.abort) { old?.remove(); return; }
   const [title, detail] = card;
   const topup = state.topup !== false && state.topup !== 'paused';
-  const key = title + topup;
+  const key = title + detail + topup;
   if (old?.dataset.key === key) return;
   old?.remove();
   const empty = thread.querySelector('.wc-empty');
@@ -1278,7 +1281,7 @@ function pictureEl(p, again = false) {
     const place = picturePlace(w, high);
     const row = h('figcaption', { class: 'wc-foot' });
     const el = h('figure', { class: 'wc-pic', dataset: { picture: p.id } }, place, row);
-    return createStage(p.id, { el, place, row, startedAt: p.startedAt, words: T.PICTURE_MAKING, price: fmtMicro(p.price), from: again ? $('#send') : null }).el;
+    return createStage(p.id, { el, place, row, startedAt: p.startedAt, words: T.PICTURE_MAKING, price: p.trial ? '' : fmtMicro(p.price), from: again ? $('#send') : null }).el;
   }
   if (stage && !stage.watched) { stage.drop(); stage = null; }
   if (p.state !== 'done') {
@@ -1448,7 +1451,7 @@ function renderNotes() {
 /** → whether they are taken. Pictures also while a model that does not see is picked: then the box asks (R-V11). folders: the names of those that were dropped. */
 function attachFiles(files, folders = []) {
   if ((!files.length && !folders.length) || !state.session) return false;
-  if (state.account?.trial) { notice('The trial supports text only. Top up to attach files.'); return true; }
+  if (!trialMore(state.account?.trial)) { notice('Files need a balance. Top up to attach them.'); return true; }
   sayAttach(null);
   const pictures = someoneSees() ? files.filter(isPictureFile) : [];
   if (pictures.length) agree(null); // it was about the pictures before these
@@ -1541,7 +1544,7 @@ function renderSight(off) {
   const name = someoneSees() ? T.ATTACH_BOTH : T.ATTACH;
   const attach = $('#attach button');
   if (attach.title !== name) { attach.title = name; attach.setAttribute('aria-label', name); }
-  $('#attach').hidden = !state.session || Boolean(state.account?.trial) || off?.kind === 'picture';
+  $('#attach').hidden = !state.session || !trialMore(state.account?.trial) || off?.kind === 'picture';
   if (seesNow(off)) state.sawLast = off.id;
   const p = $('#sight');
   const word = sightWord(off);
@@ -1592,17 +1595,19 @@ function renderSpare(off) {
 
 /** The microphone in the message box (dictation-view.js): what is said is written into the box, never sent from there. */
 function startDictation() {
-  const entry = () => (state.session && !state.account?.trial ? state.api.dictation() : null);
+  const entry = () => (state.session && trialHas(state.account?.trial, 'dictation') ? state.api.dictation() : null);
   const dictation = createDictation({
     entry,
     async call(what, { signal } = {}) {
       const { session } = state;
+      const trial = Boolean(state.account?.trial);
       try {
-        return await state.gateway.transcribe(what, { credential: credential(), signal });
+        return await state.gateway.transcribe({ ...what, ...(trial ? { trial } : {}) }, { credential: credential(), signal });
       } catch (e) {
         if (state.session === session && e?.code === 'auth_failed') leaveAccount(T.refusalText('auth_failed'));
         if (['price_changed', 'no_route', 'relay_off'].includes(e?.code)) await refreshCatalog(); // read before the person decides
-        throw e;
+        const why = trial ? { no_funds: 'no_trial', rate_limited: 'trial_busy' }[e?.code] : null;
+        throw why ? Object.assign(new Error(why), { code: why }) : e;
       } finally {
         if (state.session && state.session === session) refreshAccount();
       }
@@ -1613,7 +1618,7 @@ function startDictation() {
   state.voice = dictationView({
     box: $('#composer'), button, text: $('#prompt'), line: null, dictation,
     limit: () => entry()?.max_seconds ?? 120,
-    offer: () => dictationState(entry()),
+    offer: () => dictationState(entry(), { trial: Boolean(state.account?.trial) }),
   });
 }
 
@@ -1636,7 +1641,7 @@ function renderModels(off) {
   const simple = simpleModels();
   const groups = groupModels(simple ? state.offerings.filter(simpleName) : state.offerings);
   const inParts = groups.some((g) => g.section === 'open'); // two kinds: each under its own heading (R-O2)
-  const option = (o, props, ...inside) => h('button', { type: 'button', role: 'option', tabindex: '-1', value: o.id, 'aria-selected': String(o.id === state.pref.offering), disabled: !o.available, title: o.available ? null : T.unavailableText(o), ...props }, ...inside);
+  const option = (o, props, ...inside) => h('button', { type: 'button', role: 'option', tabindex: '-1', value: o.id, 'aria-selected': String(o.id === state.pref.offering), disabled: !o.available || needsBalance(o, state.account), title: !o.available ? T.unavailableText(o) : needsBalance(o, state.account) ? T.NEEDS_BALANCE : null, ...props }, ...inside);
   const group = (section, title, note, rows) => h('div', { role: 'group', class: `is-${section}`, 'aria-label': inParts ? `${PARTS[section].title}: ${title}` : title },
     h('div', { class: 'wc-model-head', role: 'presentation' }, title, note ? h('small', { text: note }) : null), rows);
   // Only Pro shows the index and the prices (R-FC1).
@@ -1646,12 +1651,12 @@ function renderModels(off) {
       const hint = o.available ? SIMPLE_HINT[label] : T.unavailableShort(o);
       return option(o, { 'aria-label': [`${label} · ${g.title}`, PARTS[g.section].title, hint].filter(Boolean).join(', ') }, h('span', { class: 'wc-opt' }, h('span', { text: label }), h('small', { text: hint })));
     }
-    const facts = o.available ? h('small', { dataset: { tip: 'Prices per 1M tokens.' }, text: `${fmtMicro(o.price_in)} in · ${fmtMicro(o.price_out)} out` }) : h('small', { text: T.unavailableShort(o) });
+    const facts = o.available && needsBalance(o, state.account) ? h('small', { text: T.NEEDS_BALANCE }) : o.available ? h('small', { dataset: { tip: 'Prices per 1M tokens.' }, text: `${fmtMicro(o.price_in)} in · ${fmtMicro(o.price_out)} out` }) : h('small', { text: T.unavailableShort(o) });
     return option(o, {}, h('span', { class: 'wc-opt', dataset: inParts && o.available ? { tip: PARTS[g.section].tip } : null }, h('span', { text: modelName(o) }), facts), scoreBadge(o));
   };
   const listOf = (section) => groups.filter((g) => g.section === section).map((g) => group(section, g.title, simple ? simpleTierHint(g.key) : g.note, g.items.map((o) => row(o, g))));
   const privates = listOf('private');
-  if (images && !simple && !state.account?.trial) { // made in a Trusted Execution Environment; grey while they are not available
+  if (images && !simple && trialHas(state.account?.trial, 'pictures')) { // made in a Trusted Execution Environment; grey while they are not available
     const o = pictureModel(images);
     privates.push(group('private', T.PICTURE_GROUP.title, T.PICTURE_GROUP.note, option(o, {}, h('span', { class: 'wc-opt' }, h('span', { text: o.model }), h('small', { text: o.available ? `${fmtMicro(images.price_image)} per picture` : 'Not available now' })))));
   }
@@ -1707,7 +1712,7 @@ function renderComposer() {
   btn.onclick = busy ? () => state.abort?.abort() : null;
   renderFiles(off);
   const trial = state.account?.trial;
-  const blocked = trial && (trial.state !== 'active' || !trial.remaining || (off && !trialModel(off)));
+  const blocked = trial && (trial.state !== 'active' || !trial.remaining || (off && !trialModel(off, trial)));
   btn.disabled = !busy && (blocked || out || ask || asks || state.draft.reading || state.fileDraft.reading);
   renderTrial();
   btn.classList.toggle('mo-wait', !busy); // while a person dictates Send waits, Stop does not
@@ -1844,11 +1849,11 @@ async function sendNow(again, wrote) {
   const attached = again || drawing ? [] : state.fileDraft.list; // the picture model gets words alone: they stay in the box
   if (!text && !waiting.length && !attached.length) return;
   const trial = state.account?.trial;
-  if (trial && (trial.state !== 'active' || !trial.remaining || (off && !trialModel(off)))) {
+  if (trial && (trial.state !== 'active' || !trial.remaining || (off && !trialModel(off, trial)))) {
     renderTrial();
     return;
   }
-  if (trial && (again || waiting.length || attached.length || !plainHistory(state.conv?.messages ?? []))) return notice('The trial supports text only. Start a new chat without attachments.');
+  if (!trialMore(trial) && (again || waiting.length || attached.length || !plainHistory(state.conv?.messages ?? []))) return notice('Files and pictures need a balance. Start a new chat without them, or top up.');
   if (state.gw.state === 'checking' || !state.catalogRead) { // just opened: goes out by itself in a moment
     if (trial) return notice('Wait for the model list, then send your message.');
     if (!paidInTab() || waiting.length || attached.length) return notice('Checking your account. Send again when it is ready.');
@@ -1938,7 +1943,7 @@ async function sendNow(again, wrote) {
     await giveFiles();
   };
   const pending = state.chat[drawing ? 'sendPicture' : 'send']({
-    conv, offering: off, trial: Boolean(trial), agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(),
+    conv, offering: off, trial: trial ?? null, agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(),
     shown: waiting.map(({ id, type, w, h: high, name }) => ({ id, type, w, h: high, name })),
     attached,
     refusedOnce: waiting.some((x) => x.refusedIn === conv.id),

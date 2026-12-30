@@ -49,6 +49,8 @@ export const DRAIN_MAX_MS = DRAIN_PAUSE_MS + ABORT_READ_MAX_MS + 60_000;
 export const DOOR_CUT_MS = 150_000;
 /** A closed door opens by itself then: a release tool that dies never leaves the server closed. After the cut above and the read to its close. */
 export const DOOR_OPENS_MS = 240_000;
+/** R-U8: so long a new request waits while the gateway changes machines (it takes about a second), then "draining". */
+export const SWITCH_WAIT_MS = 20_000;
 
 /**
  * Input tokens held for an open offering on top of our own bound (R-B1): that provider puts text of its own before a question,

@@ -161,13 +161,14 @@ export const WARN_ALERTS = new Set([
   'captcha_off', 'captcha_out', // captcha: off since boot (bad config, no key, or no kind above its cost); the service has no balance or a bad key
   'sight_loss', 'sight_off', 'sight_paused', 'sight_left_uncounted', 'sight_marks_out', // pictures as input: text goes on
   'body_busy', 'body_slow', // large requests found no room: small ones go on
+  'update_stopped', 'reports_missing', 'report_refused', // a hand-over to the next machine that did not take place (this one goes on), or an answer whose end never came over
 ]);
 /** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
 export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'captcha_off', 'captcha_out', 'sight_off', 'sight_left_uncounted', 'sight_marks_out', 'body_busy', 'body_slow', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
 /** Told to a person at every rise, once each: something to look at now, which may well be fine (alert-causes.mjs: CHECK NOW). */
 export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_token_day_high']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */
-export const COUNT_ONLY_ALERTS = new Set(['route_probe_ok', 'provider_balance_back', 'sight_resumed']);
+export const COUNT_ONLY_ALERTS = new Set(['took_over', 'handed_over', 'opened_again', 'route_probe_ok', 'provider_balance_back', 'sight_resumed']);
 /** Refusal reasons that point at a provider (section 10: "any provider check failure spike"). */
 export const PROVIDER_REFUSALS = Object.freeze(['provider_check_failed', 'provider_refused', 'request_not_sent', 'provider_error', 'no_route', 'first_token_timeout']);
 
@@ -179,6 +180,7 @@ export function evaluateHealth(h, previous = null, now = h.at) {
   const out = [];
   const page = (what) => out.push({ level: 'page', what });
   const warn = (what) => out.push({ level: 'warn', what });
+  if (h.state === 'waiting') return out; // R-U7: a new machine beside the one that serves
   if (h.state === 'maintenance') {
     // the ledger did not open (recovery.js): only the admin endpoint serves until a restore/rollback and a restart
     page(`maintenance mode: no service, ledger refused to open (${h.reason ?? 'unknown'}): ${h.action ?? 'see runbook 8'}`);

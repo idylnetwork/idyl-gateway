@@ -119,6 +119,31 @@ export function publishWithAnchor({ lists, releases, anchor, counters, log }) {
   };
 }
 
+/**
+ * A release list that another machine brought (R-U8): looked at here only, neither kept nor passed on. The newer one of the two decides who
+ * is listed. → (doc | null) → { check(role, identity, tcb), take() }; take() publishes it, for when everything else of that machine
+ * was accepted. A list that does not verify is refused.
+ */
+export function broughtList({ C, P, releases, releaseKeys, threshold, publish }) {
+  return (doc) => {
+    const mine = { check: releases.check, take: async () => {} };
+    if (!doc) return mine;
+    const brought = releasesFrom({ C, P, list: doc, releaseKeys, threshold });
+    if (!brought.valid()) throw Object.assign(new Error('release list'), { code: 'list_refused' });
+    if (brought.version() <= releases.version()) return mine;
+    return {
+      check: brought.check,
+      take: async () => {
+        try {
+          await publish(doc);
+        } catch (e) {
+          if (e?.code !== 'list_version') throw e; // a newer one came meanwhile
+        }
+      },
+    };
+  };
+}
+
 /** Offer `doc` to the anchor when it supports it (the attested client); never throws. → true when accepted. */
 export async function offerToAnchor({ anchor, doc, counters, log }) {
   if (!doc || typeof anchor?.offerReleaseList !== 'function') return false;

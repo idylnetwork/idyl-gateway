@@ -77,6 +77,14 @@ export function createDcapQuoteVerifier({ collateralSource, now = Date.now, qvl 
   };
 }
 
+/**
+ * The report_data that a TDX quote says, hex, before anything of it is checked. Good for one thing: a quote that says something else than
+ * what is asked for can be refused without the work of a whole check.
+ */
+export function claimedReportData(quoteHex) {
+  return hx(tdBase(loadDcapQvl().Quote.parse(parseHex(quoteHex)).report).reportData, 64);
+}
+
 function parseHex(s) {
   if (typeof s !== 'string' || s.length === 0 || s.length % 2 || s.length > MAX_QUOTE_BYTES * 2 || !/^[0-9a-fA-F]+$/.test(s)) {
     throw new QuoteError('dcap: quote must be non-empty even-length hex');

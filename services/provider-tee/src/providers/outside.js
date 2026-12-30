@@ -92,6 +92,10 @@ function bodyOf(req, upstream, route, mark) {
     };
   };
   if (req.messages.length === 0) throw no('messages'); // it would answer, and bill it
+  // As at the other providers: functions of the client alone. A tool of the provider's own (a web search) costs a fee that no token count shows (2026-12-30).
+  const own = (t) => t?.type === 'function';
+  if (req.tools && !req.tools.every(own)) throw no('tools');
+  if (req.tool_choice !== null && typeof req.tool_choice === 'object' && !own(req.tool_choice)) throw no('tools');
   const effort = req.reasoning_effort;
   if (effort !== undefined && !EFFORTS.includes(effort)) throw no('effort');
   const only = {

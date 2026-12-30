@@ -209,7 +209,7 @@ const worse = (a, b) => (a && WORSE.indexOf(a.code) >= WORSE.indexOf(b.code) ? a
 
 /**
  * One captcha at the service: createTask, then getTaskResult every pollMs until it is ready, the signal says stop or
- * waitMs is over. → { value, taskId } ; throws { code: 'captcha_unsolvable' | 'captcha_out' | 'captcha_service' }.
+ * waitMs is over. → { value, taskId, orders } ; throws { code: 'captcha_unsolvable' | 'captcha_out' | 'captcha_service', orders }.
  *
  * R-CP7 (2026-12-30), secondMs: the same captcha is ordered again when the first order has no answer that long after it was made
  * (null: never; nor when `wanted` says that nobody waits any more). The first good answer counts and ends the other order, whose
@@ -220,12 +220,15 @@ export function solveAtService({ host, key, payload, signal, waitMs, secondMs = 
   const over = new AbortController(); // ends every order
   const end = () => over.abort();
   const goesOn = () => { if (over.signal.aborted) throw fail('stopped'); };
+  let orders = 0; // that the service may bill: every one asked for, less those it refused or could not solve, by its own word
   let until;
   let nextAsk; // when the service is asked about the first order again
 
   const order = async (task, isFirst, onMade) => {
     goesOn();
+    orders++; // before it is asked for: an order without an answer may have been made
     const made = await post(host, '/createTask', { clientKey: key, task }, { signal: over.signal });
+    if (made?.errorId) orders--;
     if (made?.errorId) throw fail(codeOf(made.errorCode), made.errorCode ?? 'createTask');
     const taskId = made?.taskId;
     if (taskId === undefined) throw fail('captcha_service', 'no taskId');
@@ -239,6 +242,7 @@ export function solveAtService({ host, key, payload, signal, waitMs, secondMs = 
       if (Date.now() > until) throw fail('captcha_service', 'not ready in time');
       const got = await post(host, '/getTaskResult', { clientKey: key, taskId }, { signal: over.signal });
       goesOn();
+      if (got?.errorId && got.errorCode === 'ERROR_CAPTCHA_UNSOLVABLE') orders--;
       if (got?.errorId) throw fail(codeOf(got.errorCode), got.errorCode ?? 'getTaskResult');
       if (got?.status === 'ready') {
         const value = captchaValueOf(got.solution, payload.kind);
@@ -263,10 +267,10 @@ export function solveAtService({ host, key, payload, signal, waitMs, secondMs = 
     const start = (isFirst, onMade) => {
       running++;
       order(task, isFirst, onMade).then(
-        (solved) => finish(resolve, solved),
+        (solved) => finish(resolve, { ...solved, orders }),
         (e) => {
           why = worse(why, e?.code ? e : fail(over.signal.aborted ? 'stopped' : 'captcha_service', String(e?.message ?? e)));
-          if (--running === 0) finish(reject, why);
+          if (--running === 0) finish(reject, Object.assign(why, { orders }));
         },
       );
     };
@@ -302,6 +306,8 @@ export function createCaptcha({ spec, ledger, key = null, post = httpsPost, now 
     /** Switched on and a key: a captcha may be asked for now. */
     ready: () => onNow() && !!key,
     priceFor: (kind) => spec.price[kind],
+    /** How often this one may be ordered (R-CP7). */
+    ordersOf: (payload) => (secondAfter(spec.twice, payload) === null ? 1 : 2),
     /** The kind's price, or null; the offering for the ledger. */
     catalog(account = {}) {
       if (!onNow()) return undefined;
@@ -321,7 +327,7 @@ export function createCaptcha({ spec, ledger, key = null, post = httpsPost, now 
         else running.delete(accountId);
       };
     },
-    /** One captcha at the service: → { value, taskId }. Throws { code }. wanted: whether somebody still waits for it. */
+    /** One captcha at the service: → { value, taskId, orders }. Throws { code }. wanted: whether somebody still waits for it. */
     async solve(payload, signal, wanted) {
       if (!key) throw fail('captcha_out', 'no key');
       const r = await solveAtService({ host: spec.host, key, payload, signal, waitMs: waitMs ?? spec.wait_seconds * 1000, secondMs: secondAfter(spec.twice, payload), wanted, post, pollMs });

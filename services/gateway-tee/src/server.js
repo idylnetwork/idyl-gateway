@@ -145,6 +145,8 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
     res.end(req.method === 'HEAD' ? undefined : b);
   }
   return async function handle(req, res) {
+    if (gateway.leaving) res.shouldKeepAlive = false; // R-U8: the caller's next request needs a connection of its own, to the next machine
+    else res.once('finish', () => gateway.leaving && req.socket?.end?.());
     try {
       const url = new URL(req.url, 'https://gateway.invalid');
       // By the name the TLS connection was made to, never by the Host header: a connection to another name cannot ask for
@@ -236,7 +238,9 @@ export function createMetricsServer(gateway) {
  *                  handshake (RFC 8737; acme.js). Same hybrid-only groups: the validator must speak them.
  *   namedCerts     Map of SNI name → certificate PEM over the same key (only with acme, which reads the ClientHello)
  *   namedGroups    Map of SNI name → its TLS groups when they differ from the hybrid-only ones (plain-api.js)
- * The returned server has updateCert(certPem): new connections use the new certificate (ACME renewal; same key).
+ *   places         who may hold a connection (places.js); socket.idylKnown() says that its caller has business here
+ * The returned server has updateCert(certPem): new connections use the new certificate (ACME renewal; same key), and
+ * stopListening() (R-U8 (7)): no new connection is taken and the idle ones are closed, the answers that run go on to their end.
  */
 /**
  * K8: the admin endpoint alone, for its own port (env.js adminListenOf): POST /v1/admin as on the public port, every
@@ -270,10 +274,11 @@ export function createAdminTlsServer({ key, cert, handler }) {
   return s;
 }
 
-export function createTlsServer({ key, cert, handler, proxyProtocol = false, acme = null, namedCerts = null, namedGroups = null, handshakeTimeoutMs, headerTimeoutMs, maxConnections, headersTimeoutMs } = {}) {
-  if (!proxyProtocol && !acme) {
+export function createTlsServer({ key, cert, handler, proxyProtocol = false, acme = null, namedCerts = null, namedGroups = null, places = null, handshakeTimeoutMs, headerTimeoutMs, maxConnections, headersTimeoutMs } = {}) {
+  if (!proxyProtocol && !acme && !places) {
     const s = https.createServer({ key, cert, minVersion: TLS_MIN_VERSION, ecdhCurve: TLS_GROUPS }, handler);
     s.updateCert = (c) => s.setSecureContext({ key, cert: c, minVersion: TLS_MIN_VERSION, ecdhCurve: TLS_GROUPS });
+    s.stopListening = () => s.close(); // closes what is idle; what runs goes on
     return s;
   }
   return createFrontedTlsServer({
@@ -284,6 +289,7 @@ export function createTlsServer({ key, cert, handler, proxyProtocol = false, acm
     acme,
     namedCerts,
     namedGroups,
+    places,
     handshakeTimeoutMs: handshakeTimeoutMs ?? TLS_HANDSHAKE_TIMEOUT_MS,
     headerTimeoutMs: headerTimeoutMs ?? PROXY_HEADER_TIMEOUT_MS,
     maxConnections: maxConnections ?? MAX_CONNECTIONS,
@@ -408,7 +414,7 @@ function clientHelloSni(buf) {
  * header (when proxyProtocol) and peeks at the ClientHello (when acme), then hands a TLS socket that carries
  * `idylPeer` to the HTTP server, or answers a TLS-ALPN-01 challenge. Returns a net.Server (listen/close as usual).
  */
-function createFrontedTlsServer({ key, cert, handler, proxyProtocol, acme, namedCerts, namedGroups, handshakeTimeoutMs, headerTimeoutMs, maxConnections, headersTimeoutMs }) {
+function createFrontedTlsServer({ key, cert, handler, proxyProtocol, acme, namedCerts, namedGroups, places, handshakeTimeoutMs, headerTimeoutMs, maxConnections, headersTimeoutMs }) {
   // namedGroups: only the OpenAI-compatible API's name can have more than the hybrid groups (plain-api.js plainApiOf)
   const ctx = (c, name = null) => tls.createSecureContext({ key, cert: c, minVersion: TLS_MIN_VERSION, ecdhCurve: (name !== null && namedGroups?.get(name)) || TLS_GROUPS });
   let secureContext = ctx(cert);
@@ -425,6 +431,9 @@ function createFrontedTlsServer({ key, cert, handler, proxyProtocol, acme, named
     let peer;
     let stage = proxyProtocol ? 'proxy' : acme ? 'hello' : 'done';
     if (!proxyProtocol) peer = undefined;
+    const place = places?.enter(raw);
+    if (!proxyProtocol) place?.from(raw.remoteAddress);
+    if (raw.destroyed) return;
     pending.add(raw); // not yet handed over: close() destroys these
     raw.once('close', () => pending.delete(raw));
     const timer = setTimeout(() => raw.destroy(), stage === 'proxy' ? headerTimeoutMs : handshakeTimeoutMs);
@@ -442,6 +451,8 @@ function createFrontedTlsServer({ key, cert, handler, proxyProtocol, acme, named
         }
         if (!h) return;
         peer = h.peer;
+        place?.from(peer);
+        if (raw.destroyed) return;
         buf = buf.subarray(h.length);
         stage = acme ? 'hello' : 'done';
       }
@@ -457,13 +468,15 @@ function createFrontedTlsServer({ key, cert, handler, proxyProtocol, acme, named
       clearTimeout(timer);
       raw.off('data', onData);
       raw.pause();
-      handOver(raw, buf, peer, challenge, sni);
+      handOver(raw, buf, peer, challenge, sni, place);
     };
-    if (stage === 'done') handOver(raw, buf, peer, null);
-    else raw.on('data', onData);
+    if (stage === 'done') {
+      clearTimeout(timer);
+      handOver(raw, buf, peer, null, null, place);
+    } else raw.on('data', onData);
   });
 
-  function handOver(raw, rest, peer, challenge, sni = null) {
+  function handOver(raw, rest, peer, challenge, sni = null, place = null) {
     const stream = new Duplex({
       read() {
         raw.resume();
@@ -494,6 +507,7 @@ function createFrontedTlsServer({ key, cert, handler, proxyProtocol, acme, named
     }
     const socket = new tls.TLSSocket(stream, { isServer: true, secureContext: context, requestCert: false, ALPNProtocols: challenge ? ['acme-tls/1'] : undefined });
     if (peer !== undefined) socket.idylPeer = peer;
+    if (place) socket.idylKnown = place.known;
     socket.idylName = named.has(sni) ? sni : null; // which certificate and groups this connection got
     socket.on('error', () => socket.destroy());
     // A hand-built TLSSocket has no handshake timeout (https.Server's 120 s does not apply): bound it here (review).
@@ -519,9 +533,13 @@ function createFrontedTlsServer({ key, cert, handler, proxyProtocol, acme, named
   server.updateNamedCert = (name, c) => {
     named.set(name, ctx(c, name));
   };
+  const netClose = server.close.bind(server);
+  server.stopListening = () => {
+    netClose();
+    httpServer.closeIdleConnections();
+  };
   // close(): stop the HTTP side first (idle keep-alive sockets closed now, timeout-check interval cleared), then
   // stop accepting; plain https.Server.close() behaves the same.
-  const netClose = server.close.bind(server);
   server.close = (cb) => {
     httpServer.close(); // also closes idle keep-alive sockets (Node >= 19) and stops the timeout checks
     for (const raw of pending) raw.destroy(); // still in the header / ClientHello stage

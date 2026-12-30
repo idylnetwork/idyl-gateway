@@ -90,14 +90,16 @@ export function snapshot(ledger, key) {
 /**
  * Restore into an empty state dir on a new gateway VM, with no gateway process running on that dir (no lock). `anchor` is the anchor client ({ head() }). Writes the
  * version as committed plus a restore marker; boot() then takes the epoch over. Nothing at the anchor changes here.
+ * `handed`: the version comes from the machine that hands over (R-U8), which sent the archive before it.
  */
-export async function restore({ dir, sealed, key, anchor, now = Date.now() }) {
+export async function restore({ dir, sealed, key, anchor, handed = false, now = Date.now() }) {
   const v = openSnapshot(sealed, key);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // A restore that crashed before boot (marker, maybe committed.json, no writer key yet) may be redone.
   const partial = fs.existsSync(path.join(dir, RESTORE_MARKER));
   for (const f of ['writer.json', 'committed.json', 'pending.json', 'journal.log', RESTORE_MARKER, 'archive']) { // archive/: archive.js ARCHIVE_DIR
     if (partial && (f === 'committed.json' || f === RESTORE_MARKER || f === 'writer.json')) continue; // checked below
+    if (handed && f === 'archive') continue;
     if (fs.existsSync(path.join(dir, f))) throw bad('dir_not_empty', `${f} exists: restore only into an empty state dir`);
   }
   let head;
@@ -117,7 +119,7 @@ export async function restore({ dir, sealed, key, anchor, now = Date.now() }) {
   if (v.n < head.n) throw bad('snapshot_older_than_anchor', `snapshot n=${v.n}, anchor n=${head.n}: restoring it would roll back`);
   if (v.n !== head.n || v.hash !== head.hash) throw bad('snapshot_not_anchor_head', 'snapshot is not the anchor\'s last checkpoint');
   // marker first: a crash between the two writes leaves a dir restore() may redo, never a bare committed.json
-  writeFileDurable(path.join(dir, RESTORE_MARKER), JSON.stringify({ from_epoch: head.epoch, n: v.n, hash: v.hash, created_at: now }));
+  writeFileDurable(path.join(dir, RESTORE_MARKER), JSON.stringify({ from_epoch: head.epoch, n: v.n, hash: v.hash, created_at: now, ...(handed ? { kind: 'handed' } : {}) }));
   writeFileDurable(path.join(dir, 'committed.json'), JSON.stringify({ epoch: head.epoch, n: v.n, hash: v.hash, state: v.state }));
   return { n: v.n, hash: v.hash, from_epoch: head.epoch };
 }

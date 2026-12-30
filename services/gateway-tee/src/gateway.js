@@ -45,6 +45,7 @@ import {
   DRAIN_PAUSE_MS,
   DOOR_CUT_MS,
   DOOR_OPENS_MS,
+  SWITCH_WAIT_MS,
   OPEN_ADDED_INPUT,
   PROVIDER_EVIDENCE_MAX_B64,
   EVIDENCE_GETS_PER_MINUTE,
@@ -55,7 +56,7 @@ import {
   OWN_REFUSALS_PER_ACCOUNT,
 } from './constants.js';
 import { createLogin } from './login.js';
-import { firstChatOffering, firstChatText, firstChatFloor } from './first-chat.js';
+import { COVERS_SINCE, trialOffering, trialCovers, pieceCost, captchaCostId, firstChatText, firstChatFloor } from './first-chat.js';
 import { wantedLength, fitWindow } from './answer-length.js';
 import { SESSION_TTL_MS, API_KEYS_ACTIVE_MAX } from '../../ledger/src/constants.js';
 import { RateLimiter } from './ratelimit.js';
@@ -106,6 +107,7 @@ const PRE_LEDGER = Object.freeze({
   fenced: ERR.ANCHOR, // R-G9: this VM lost the writer epoch; it stops admitting
   halted: ERR.ANCHOR,
   draining: ERR.ANCHOR, // the ledger drains with the gateway; "retry later" (the plain 503 is sent before this)
+  handed_over: ERR.ANCHOR, // R-U8: the last version is written; the apps ask again by themselves and reach the next machine
   rate_limited: ERR.RATE_LIMITED,
   cap_below_used: ERR.CAP_BELOW_USED, // task.update below what is spent and held
   unknown_key: ERR.UNKNOWN_KEY,
@@ -175,7 +177,7 @@ function bounded(promiseFn, ms, signal) {
  * @param {string|null} [o.openConsentOldest] a yes to a warning before this one counts no more; null → every yes counts
  * @param {object} [o.topup]     topup/topup.js: crypto top-ups (protocol v0.12); none → topup.networks says enabled false
  */
-export function createGateway({ keys, release, catalog, trialCosts = null, trialsPerDay = Infinity, knownRoutes = null, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, captcha = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
+export function createGateway({ keys, release, catalog, trialCosts = null, trialsPerDay = Infinity, knownRoutes = null, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, captcha = null, search = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
     total: TOTAL_TIMEOUT_MS, // pictures only
@@ -192,6 +194,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     drainPause: DRAIN_PAUSE_MS,
     doorCut: DOOR_CUT_MS,
     doorOpens: DOOR_OPENS_MS,
+    switchWait: SWITCH_WAIT_MS,
     opsSeenMax: OPS_SEEN_MAX,
     loginSeenMax: LOGIN_SEEN_MAX,
     ownRefusalsMax: OWN_REFUSALS_MAX,
@@ -269,7 +272,11 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
   let doorClosed = false; // by the operator, before an update; opens by itself
   let doorTimers = [];
   let answers = 0; // chats, pictures and dictations among `inflight`: what a person would lose
-  const shut = () => draining || fenced || doorClosed;
+  // R-U8 (1), (7): the hand-over to the next machine. New requests wait here, unopened, until it is known who goes on.
+  let waiting = null; // { promise, resolve(gone) } while it is not decided
+  let elsewhere = false; // another machine serves: everything new is sent there
+  const atWork = new Set(); // the requests that are being worked on
+  const shut = () => draining || fenced || doorClosed || waiting !== null || elsewhere;
   const alert = (what) => {
     counters.inc('alert', what);
     log('alert', { alert: what });
@@ -396,6 +403,8 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
   // One request
 
   async function handleSealed(bytes, sink) {
+    if (waiting && (await atDoor()) === 'late') return sink.plain(plainError(ERR.DRAINING));
+    if (elsewhere) return sink.plain(plainError(ERR.REVERIFY)); // the app checks the gateway again, finds the next machine and sends the same request
     const fsm = new RequestFsm();
     const opened = openEnvelope(keys, bytes);
     if (opened.plain) {
@@ -439,6 +448,10 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
    */
   async function handlePlain({ cred, payload, sink, info = {}, idempotencyKey = null, whole = false }) {
     if (cred?.kind !== 'api_key') throw new P.ProtocolError(ERR.AUTH);
+    if ((waiting && (await atDoor()) !== 'open') || elsewhere) { // "try again": the caller's next connection is to the next machine
+      sink.plain(plainError(ERR.DRAINING));
+      return {};
+    }
     let request_id = P.newRequestId();
     if (idempotencyKey !== null) {
       const known = await plainId(cred, idempotencyKey);
@@ -531,13 +544,15 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       sink.plain(plainError(ERR.DRAINING));
       return onEnd(ctx.requestId, fsm.state, fsm.path, sink);
     }
-    const p = handle(ctx).catch(() => internalEnd(ctx));
+    const p = handle(ctx).catch((e) => (e?.code === 'handed_over' && ctx.reserved && !ctx.ledgerEnded && !fsm.path.includes(S.Streaming) ? notSent(ctx) : internalEnd(ctx)));
     inflight.add(p);
+    atWork.add(ctx);
     if (answer) answers++;
     try {
       await p;
     } finally {
       inflight.delete(p);
+      atWork.delete(ctx);
       if (answer) answers--;
       onEnd(ctx.requestId, fsm.state, fsm.path, sink);
     }
@@ -558,7 +573,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       const images = pictures ? await bounded(() => pictures.catalog(who.account), t.providerCall).catch(() => undefined) : undefined; // whatever is wrong with pictures: the models stay
       const speech = dictation ? await bounded(() => dictation.catalog(who.account), t.providerCall).catch(() => undefined) : undefined;
       const puzzles = captcha ? captcha.catalog(who.account) : undefined;
-      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}), ...(speech ? { dictation: speech } : {}), ...(puzzles ? { captcha: puzzles } : {}) });
+      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}), ...(speech ? { dictation: speech } : {}), ...(puzzles ? { captcha: puzzles } : {}), ...(search ? { search: search.catalog } : {}) });
     }
     if (request.op.startsWith('login.')) return loginOnce(ctx);
 
@@ -575,7 +590,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     ctx.accountId = account.id;
 
     // a picture or a recording: { of: its module, run }, only in our own apps, never with an API key
-    const piece = { image: { of: pictures, run: runPicture }, transcribe: { of: dictation, run: runDictation }, captcha: { of: captcha, run: runCaptcha } }[request.op] ?? null;
+    const piece = { image: { of: pictures, run: runPicture }, transcribe: { of: dictation, run: runDictation }, captcha: { of: captcha, run: runCaptcha }, search: { of: search, run: runSearch } }[request.op] ?? null;
     if (piece && account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
     if (piece && !piece.of) return refuseEarly(ctx, ERR.UNKNOWN_OP);
     if (!piece && request.op !== 'chat') return opOnce(ctx, account);
@@ -598,7 +613,8 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     if (!offering) return refuseEarly(ctx, ERR.BAD_REQUEST);
     if (request.payload.trial === true) {
       if (ctx.plain || account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
-      if (request.op !== 'chat' || P.requestProto(request) < 29 || !firstChatText(request.payload)) return refuseEarly(ctx, ERR.BAD_REQUEST);
+      const proto = P.requestProto(request);
+      if (proto < 29 || (proto < COVERS_SINCE && (request.op !== 'chat' || !firstChatText(request.payload)))) return refuseEarly(ctx, ERR.BAD_REQUEST);
     }
     if (offering.min_grade === 'open') {
       if (P.requestProto(request) < P.OPEN_SINCE) return refuseEarly(ctx, ERR.BAD_REQUEST); // R-O12: to this client there is no such model
@@ -726,7 +742,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         return refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
       }
       if (ctx.info) ctx.info.rate = ctx.rate;
-      if (payload.trial && (!trialCosts || !firstChatOffering(offering))) return refuseUnreserved(ctx, account, ERR.NO_FUNDS);
+      if (payload.trial && (!trialCosts || !trialOffering(offering, P.requestProto(request)))) return refuseUnreserved(ctx, account, ERR.NO_FUNDS);
       let routes;
       try {
         routes = await bounded(() => routesMap(), t.providerCall, ac.signal);
@@ -809,7 +825,8 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         if (!route) return refuseUnreserved(ctx, account, rateLimitedOnly(offering, routes, account, choice) ? ERR.RATE_LIMITED : ERR.NO_ROUTE);
         const supplier_prices = trialCosts.get(route.id);
         if (!supplier_prices) return refuseUnreserved(ctx, account, ERR.NO_ROUTE);
-        sponsor = { trial: true, supplier_prices };
+        // R-FC3: one of the 20 is a text the person sends; a step of a task and the call after a tool are not
+        sponsor = { trial: true, supplier_prices, trial_text: payload.task_id === undefined && payload.messages.at(-1)?.role !== 'tool' };
       }
       // v0.13 max_price: the highest price the client accepts, e.g. the one its page still shows. Above it: refused before
       // anything is reserved, at no charge.
@@ -841,7 +858,8 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       // R-B3: the answer gets shorter where the window ends, then (in the ledger, in the tick that takes the money) where the money does
       const added = isOpen ? OPEN_ADDED_INPUT : 0;
       const fitted = (r) => fitWindow(length, { window: r?.context_window ?? largest, bound: inputTokens + added, about: () => countAbout(r ?? offering.routes.map((id) => routes.get(id)).find(mayServe), probe, inputTokens) + added, atLeast: (enough) => atLeast(probe, enough) });
-      const { first: max_tokens, then } = fitted(route);
+      const { first, then, once } = fitted(route);
+      const max_tokens = sponsor ? once : first; // it is not sent again when it is refused
       const fitOf = (most) => ({ least: length.least, usual: Math.min(length.usual, most), shared: length.shared, places: ANSWERS_SHARING_A_BALANCE });
       const res = await reserve(ctx, account, {
         offering_id: offering.id,
@@ -926,6 +944,16 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         return { route: next, enclave: entry, upstream: up, input_tokens: counted };
       }
     }
+  }
+
+  /**
+   * R-FC3: what a sponsored piece is reserved with, its most cost at the supplier: {} without `trial`; null: refused (the promotion is off,
+   * or the cost is not known), and never paid by the balance instead.
+   */
+  function sponsorOf(ctx, ids) {
+    if (ctx.request.payload.trial !== true) return {};
+    const trial_cost = pieceCost(trialCosts, ids);
+    return trial_cost === null ? null : { trial: true, trial_cost };
   }
 
   /** Holds the money (R-B1). → the ledger's answer, or null: the request is answered already (refused, or known). */
@@ -1158,7 +1186,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       refusal = chatRefusal(e, ctx.counted.input_tokens > room && (atLeast(upstream, room + 1) > room ? 'surely' : 'maybe'));
       if (ctx.request.payload.trial && e.usage_peak) ctx.trialLowerBound = safeUsage(e.usage_peak);
       // R-FC4: what R-P7 takes as "nothing billed": a provider's limit, or not reached at all, with the provider's own zero
-      ctx.trialUnbilled = ctx.request.payload.trial === true && (e.code === 'rate_limited' || e.unreachable === true) && e.usage?.input_tokens === 0 && e.usage.output_tokens === 0;
+      ctx.trialUnbilled = ctx.request.payload.trial === true && nothingBilled(e);
       const billed = safeUsage(e.usage); // U1: a malformed usage counts as absent
       if (e.usage && !billed) counters.inc('usage_malformed');
       if (billed && !final?.usage) final = { ...final, usage: billed }; // what the provider billed, if it said
@@ -1315,7 +1343,9 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         counters.inc('draining_refused');
         return refuseEarly(ctx, ERR.ANCHOR);
       }
-      const res = await reserve(ctx, account, { offering_id: offering.id, input_tokens: 0, max_tokens: P.PICTURE.UNITS, prices: { price_in: 0, price_out: price_image } });
+      const sponsor = sponsorOf(ctx, [route.id]);
+      if (!sponsor) return await refuseUnreserved(ctx, account, ERR.NO_FUNDS);
+      const res = await reserve(ctx, account, { offering_id: offering.id, input_tokens: 0, max_tokens: P.PICTURE.UNITS, prices: { price_in: 0, price_out: price_image }, ...sponsor });
       if (!res) return;
       fsm.to(S.RouteCheck);
       let enclave = null;
@@ -1338,6 +1368,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       let made = false;
       let final = null;
       let code = null;
+      let unbilled = false; // R-FC4: else a picture that was asked for counts as made
       const it = from.chat(route, { kind: 'image', prompt: payload.prompt, size: payload.size }, ac.signal, enclave, { account_id: account.id, key_id: ctx.providerKeyId ?? undefined, input_tokens: 0 })[Symbol.asyncIterator]();
       try {
         for (;;) {
@@ -1347,6 +1378,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
           } catch (e) {
             const why = chatRefusal(e);
             counters.inc('picture_failure', why);
+            unbilled = nothingBilled(e);
             code = e?.code === 'rate_limited' ? ERR.RATE_LIMITED : e?.code === 'unavailable' ? ERR.NO_ROUTE : refusedCode(why);
             break;
           }
@@ -1370,7 +1402,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         if (!cut && final?.proof === 'invalid') pictureProof(route, 'invalid');
         const why = cut === ERR.FIRST_TOKEN_TIMEOUT || OWN_CUTS.has(cut) ? cut : cut ? ERR.INTERNAL : code ?? (final?.proof === 'invalid' ? ERR.PROVIDER_CHECK : ERR.PROVIDER_REFUSED);
         fsm.to(S.Refused);
-        const s = await ledger.refuse({ request_id: requestId, reason: why, usage: NOTHING_BILLED });
+        const s = await ledger.refuse({ request_id: requestId, reason: why, usage: NOTHING_BILLED, trialCost: unbilled && !cut ? 0 : sponsor.trial_cost });
         ctx.ledgerEnded = true;
         return refusedAfterAdmission(ctx, why, s);
       }
@@ -1380,7 +1412,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       const end = proof === 'valid' ? S.Settled : S.Unverified;
       fsm.to(end);
       if (!cut) pictureProof(route, proof);
-      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, proof, outcome: end === S.Unverified ? 'unverified' : 'settled', provider_request_id: typeof final?.provider_request_id === 'string' ? final.provider_request_id : null });
+      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, trialCost: sponsor.trial_cost, proof, outcome: end === S.Unverified ? 'unverified' : 'settled', provider_request_id: typeof final?.provider_request_id === 'string' ? final.provider_request_id : null });
       ctx.ledgerEnded = true;
       counters.inc('pictures_made');
       return answered(ctx, s, proof, buildEvidence(ctx, proof), null);
@@ -1455,7 +1487,9 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         counters.inc('draining_refused');
         return refuseEarly(ctx, ERR.ANCHOR);
       }
-      const res = await reserve(ctx, account, { offering_id: offering.id, input_tokens: 0, max_tokens: P.DICTATION.UNITS, prices: { price_in: 0, price_out: price } });
+      const sponsor = sponsorOf(ctx, routes.map((r) => r.id));
+      if (!sponsor) return await refuseUnreserved(ctx, account, ERR.NO_FUNDS);
+      const res = await reserve(ctx, account, { offering_id: offering.id, input_tokens: 0, max_tokens: P.DICTATION.UNITS, prices: { price_in: 0, price_out: price }, ...sponsor });
       if (!res) return;
       fsm.to(S.RouteCheck);
       const from = dictation.providers;
@@ -1463,6 +1497,8 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       let code = ERR.PROVIDER_CHECK; // why there is no text; the last attempt's word stands
       let made = false;
       let final = null;
+      const asked = []; // R-FC4: every route that got the recording counts, whatever it answered
+      const trialCost = () => (sponsor.trial ? pieceCost(trialCosts, asked) : undefined);
       for (const [i, route] of routes.entries()) {
         const reserveLeft = i + 1 < routes.length;
         const ac = (current = new AbortController());
@@ -1489,6 +1525,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
           }
           Object.assign(ctx, { route, enclave, accountId: account.id, providerKeyId: from.keyIdFor(route, account.id) });
           ledger.markForwarded(requestId, { route_id: route.id, provider: route.provider, provider_key_id: ctx.providerKeyId });
+          asked.push(route.id);
           if (ctx.forwarded) dictation.noteSwitch();
           else fsm.to(S.Forwarding);
           ctx.forwarded = true;
@@ -1558,7 +1595,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         const why = OWN_CUTS.has(cut) ? cut : cut ? ERR.INTERNAL : code;
         if (!ctx.forwarded) return await refuseReserved(ctx, why);
         fsm.to(S.Refused);
-        const s = await ledger.refuse({ request_id: requestId, reason: why, usage: NOTHING_BILLED });
+        const s = await ledger.refuse({ request_id: requestId, reason: why, usage: NOTHING_BILLED, trialCost: trialCost() });
         ctx.ledgerEnded = true;
         return refusedAfterAdmission(ctx, why, s);
       }
@@ -1569,7 +1606,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       fsm.to(end);
       try { from.reportProof(ctx.route, proof); } catch { /* bookkeeping only */ }
       if (end === S.Unverified) alert('dictation_route');
-      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, proof, outcome: end === S.Unverified ? 'unverified' : 'settled', provider_request_id: null });
+      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, trialCost: trialCost(), proof, outcome: end === S.Unverified ? 'unverified' : 'settled', provider_request_id: null });
       ctx.ledgerEnded = true;
       counters.inc('dictations_made');
       return answered(ctx, s, proof, buildEvidence(ctx, proof), null);
@@ -1627,11 +1664,14 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       } catch (e) {
         return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
       }
-      if (draining || fenced) {
+      if (shut()) {
         counters.inc('draining_refused');
         return refuseEarly(ctx, ERR.ANCHOR);
       }
-      const res = await reserve(ctx, account, { offering_id: captcha.spec.offering.id, input_tokens: 0, max_tokens: P.CAPTCHA.UNITS, prices: { price_in: 0, price_out: price } });
+      const costId = captchaCostId(payload.kind);
+      const sponsor = sponsorOf(ctx, Array(captcha.ordersOf(payload)).fill(costId)); // R-CP7: both orders, where a second one may be made
+      if (!sponsor) return await refuseUnreserved(ctx, account, ERR.NO_FUNDS);
+      const res = await reserve(ctx, account, { offering_id: captcha.spec.offering.id, input_tokens: 0, max_tokens: P.CAPTCHA.UNITS, prices: { price_in: 0, price_out: price }, ...sponsor });
       if (!res) return;
       fsm.to(S.RouteCheck);
       fsm.to(S.Forwarding);
@@ -1643,12 +1683,16 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       ledger.markForwarded(requestId, { route_id: 'captcha', provider: 'captcha' });
       let solved;
       let why = null;
+      let orders; // R-FC4: how many the service may bill; not known: the ledger keeps the whole hold
+      const trialCost = () => (sponsor.trial && Number.isSafeInteger(orders) ? orders * pieceCost(trialCosts, [costId]) : undefined);
       const aliveTimer = setInterval(out.waiting, t.alive);
       try {
         solved = await bounded(() => captcha.solve(payload, ac.signal, () => !gone), captcha.spec.wait_seconds * 1000 + 5_000, ac.signal);
+        orders = solved.orders;
       } catch (e) {
         solved = null;
         why = e?.code ?? 'captcha_service';
+        orders = e?.orders;
       } finally {
         clearInterval(aliveTimer);
       }
@@ -1657,7 +1701,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         const code = cut ? (OWN_CUTS.has(cut) ? cut : ERR.INTERNAL) : why === 'captcha_unsolvable' ? ERR.CAPTCHA_UNSOLVABLE : why === 'captcha_out' ? ERR.PROVIDER_REFUSED : ERR.PROVIDER_REFUSED;
         if (why === 'captcha_out') alert('captcha_out');
         fsm.to(S.Refused);
-        const s = await ledger.refuse({ request_id: requestId, reason: code, usage: NOTHING_BILLED });
+        const s = await ledger.refuse({ request_id: requestId, reason: code, usage: NOTHING_BILLED, trialCost: trialCost() });
         ctx.ledgerEnded = true;
         return refusedAfterAdmission(ctx, code, s);
       }
@@ -1666,13 +1710,79 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       if (broken) throw new Error('captcha frame'); // not delivered: internalEnd, no charge
       ctx.billed = { input_tokens: 0, output_tokens: P.CAPTCHA.UNITS };
       fsm.to(S.Settled);
-      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, proof: 'none', outcome: 'settled', provider_request_id: null });
+      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, trialCost: trialCost(), proof: 'none', outcome: 'settled', provider_request_id: null });
       ctx.ledgerEnded = true;
       counters.inc('captchas_made');
       return answered(ctx, s, 'none', buildEvidence(ctx, 'none'), null);
     } finally {
       leave?.();
       clearTimeout(totalTimer);
+      cutters.delete(abort);
+      sink.offClose?.(onClose);
+    }
+  }
+
+  // R-WS2. Like a picture, the reservation and the final receipt belong to the parent task.
+  async function runSearch(ctx, account) {
+    const { fsm, out, sink, request, requestId } = ctx;
+    const { payload } = request;
+    const { id, price_out, default_max_tokens: units } = search.spec.offering;
+    ctx.refusals = 'search_refused';
+    if (payload.max_price < price_out) return refuseEarly(ctx, ERR.PRICE_CHANGED);
+    if (ownBlocked(account, request.issued_at) || (concurrent.get(account.id) ?? 0) >= ACCOUNT_CONCURRENT_REQUESTS ||
+        !limiter.take(account.id).ok) return refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
+    const ac = new AbortController();
+    const abort = (why) => ac.abort(why);
+    const onClose = () => { if (!ctx.forwarded) abort(ERR.INTERNAL); };
+    sink.onClose(onClose);
+    cutters.set(abort, () => false);
+    count(concurrent, account.id, 1);
+    let alive, deadline;
+    try {
+      try {
+        const again = ledger.authenticate(request.cred);
+        if (typeof again?.then === 'function') await again;
+      } catch (e) {
+        return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
+      }
+      if (draining || fenced) return refuseEarly(ctx, ERR.ANCHOR);
+      const res = await reserve(ctx, account, { offering_id: id, input_tokens: 0, max_tokens: units, prices: { price_in: 0, price_out } });
+      if (!res) return;
+      fsm.to(S.RouteCheck);
+      if (sink.closed || ac.signal.aborted) return await refuseReserved(ctx, ERR.INTERNAL);
+      if (!search.place()) return await refuseReserved(ctx, ERR.RATE_LIMITED);
+      ctx.route = { id: 'search', provider: 'search', grade: 'open' };
+      ctx.routeAlias = 'search';
+      ctx.accountId = account.id;
+      ctx.billed = NOTHING_BILLED;
+      ledger.markForwarded(requestId, { route_id: 'search', provider: 'search' });
+      ctx.forwarded = true;
+      fsm.to(S.Forwarding);
+      alive = setInterval(out.waiting, t.alive);
+      deadline = setTimeout(() => abort(ERR.TOTAL_TIMEOUT), 20_000);
+      let answer;
+      try {
+        answer = await bounded(() => search.run(payload.query, ac.signal), 21_000, ac.signal);
+      } catch {
+        const code = OWN_CUTS.has(ac.signal.reason) ? ac.signal.reason : ERR.PROVIDER_REFUSED;
+        fsm.to(S.Refused);
+        const s = await ledger.refuse({ request_id: requestId, reason: code, usage: NOTHING_BILLED });
+        ctx.ledgerEnded = true;
+        return refusedAfterAdmission(ctx, code, s);
+      } finally {
+        clearInterval(alive);
+        clearTimeout(deadline);
+      }
+      if (answer.billable) ctx.billed = { input_tokens: 0, output_tokens: units };
+      out.onFirstData = () => fsm.to(S.Streaming);
+      out.data({ search: { results: answer.results } });
+      fsm.to(S.Settled);
+      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, proof: 'none', outcome: 'settled', provider_request_id: null });
+      ctx.ledgerEnded = true;
+      if (answer.billable) counters.inc('searches_made');
+      return answered(ctx, s, 'none', buildEvidence(ctx, 'none'), null);
+    } finally {
+      count(concurrent, account.id, -1);
       cutters.delete(abort);
       sink.offClose?.(onClose);
     }
@@ -2100,10 +2210,12 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     // v0.11: the account's history and sign-ins belong to a signed-in person, never to an API key; v0.14: nor its balance
     if (P.SESSION_OPS.includes(ctx.request.op) && account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
     if (ctx.request.op === 'account') {
-      const trialFloor = (margin) => firstChatFloor(catalog, trialCosts, margin, knownRoutes, account);
+      const proto = P.requestProto(ctx.request);
+      const trialFloor = (margin) => firstChatFloor(catalog, trialCosts, margin, knownRoutes, account, proto);
       const a = await ledger.account(account.id, { trialFloor });
       const openConsent = openConsentVersion && { version: openConsentVersion, since: saidYes(a.open_consent?.version) ? a.open_consent.since : null };
-      return opResultFrame(ctx, accountResult(trialCosts ? a : { ...a, trial: undefined }, P.requestProto(ctx.request), termsVersion, ledger.usageTotals?.(account.id), openConsent));
+      const covers = trialCosts && a.trial && proto >= COVERS_SINCE ? trialCovers({ catalog, prices: trialCosts, pictures: pictures?.spec, captcha: captcha?.spec, dictation: dictation?.spec }) : undefined;
+      return opResultFrame(ctx, accountResult(trialCosts ? { ...a, covers } : { ...a, trial: undefined }, proto, termsVersion, ledger.usageTotals?.(account.id), openConsent));
     }
     if (ctx.request.op === 'evidence.get') return opEvidencePart(ctx, account);
     if (ctx.request.op === 'task.get') return opTaskGet(ctx, account);
@@ -2459,6 +2571,63 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     return { closed: doorClosed, answers };
   }
 
+  /** A new request during the switch: 'open' (served here), 'gone' (the next machine serves), 'late' (not decided in time). */
+  function atDoor() {
+    let timer;
+    return Promise.race([waiting.promise, new Promise((r) => { timer = setTimeout(() => r('late'), t.switchWait); })]).finally(() => clearTimeout(timer));
+  }
+
+  /**
+   * R-U8: reserved, and the last version was written before it was sent: it ends here at no cost and the app asks again by itself. The same
+   * for the second way of a request whose first one gave nothing and bills nothing (a recording); that one had been sent, and the ledger wants to be told.
+   */
+  function notSent(ctx) {
+    ledger.refuse({ request_id: ctx.requestId, reason: ERR.ANCHOR, usage: ctx.forwarded ? NOTHING_BILLED : null }).catch(() => {}); // a report: the next machine gives the money free
+    ctx.ledgerEnded = true;
+    return refuseEarly(ctx, ERR.ANCHOR);
+  }
+
+  /** What the hand-over needs of the gateway (handover-give.js). */
+  const switching = {
+    /** (1) From now on a new request waits at the door. */
+    hold() {
+      if (waiting || elsewhere) return;
+      door(false); // its times end here: nothing is cut by them any more
+      waiting = {};
+      waiting.promise = new Promise((r) => (waiting.resolve = r));
+    },
+    /** Until nothing is half done: what still runs is at a provider and ends by itself. At most ms. */
+    async halfDone(ms) {
+      const until = performance.now() + ms;
+      while ([...atWork].some((c) => !c.forwarded) && performance.now() < until) await new Promise((r) => setTimeout(r, 5));
+    },
+    /** It is decided: those who wait are served here, or sent to the next machine. */
+    release(moved) {
+      elsewhere = moved;
+      waiting?.resolve(moved ? 'gone' : 'open');
+      waiting = null;
+    },
+    /** R-U10: the time for the running answers is over; each is told why and paid as far as it was written. */
+    cutAll() {
+      for (const [abort, may] of cutters) if (may()) abort(ERR.GATEWAY_UPDATE);
+    },
+    /** A record that another machine wrote (handover-take.js). */
+    takeRecords({ records = [], evidence = [] }) {
+      for (const [h, b64] of evidence) if (typeof b64 === 'string') storeEvidence(h, b64);
+      for (const [which, id, v] of records) {
+        if (typeof id !== 'string' || !v || typeof v !== 'object') continue;
+        if (which === 'own') {
+          if (!v.own) continue;
+          loadOwnRefusal(id, v.own);
+          if (ownStore) durably('own', () => ownStore.append(id, v));
+        } else {
+          if (replayStore) durably('record', () => replayStore.append(id, v));
+          keep(id, v);
+        }
+      }
+    },
+  };
+
   /** Providers that refuse for lack of our balance (provider-tee balance.js): for the operator only. */
   function noBalance() {
     try {
@@ -2502,6 +2671,11 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     rateLimit: { perMinute: t.keysRequestsPerMinute, burst: keysLimiter.capacity, refillPerSec: keysLimiter.refillPerSec },
     drain,
     door,
+    ...switching,
+    /** R-U8: a connection made now is not kept for a second request: that one may belong to the next machine. */
+    get leaving() {
+      return waiting !== null || elsewhere;
+    },
     counters,
     get draining() {
       return draining || doorClosed;
@@ -2565,10 +2739,13 @@ function accountResult(a, proto, termsVersion, usage, openConsent) {
     blocked_providers: a.blocked_providers ?? [],
     ...(terms ? { terms } : {}),
     ...(openConsent ? { open_consent: openConsent } : {}),
-    ...(a.trial ? { trial: { state: a.trial.state, remaining: a.trial.remaining } } : {}),
+    ...(a.trial ? { trial: { state: a.trial.state, remaining: a.trial.remaining, ...(a.covers ? { covers: a.covers } : {}) } } : {}),
     ...(proto >= 18 && usage?.charged >= 0 ? { usage } : {}),
   };
 }
+
+/** The provider refused before a word, or was never reached, and says itself that it bills nothing (R-P7, R-FC4). */
+const nothingBilled = (e) => (e?.code === 'rate_limited' || e?.unreachable === true) && e.usage?.input_tokens === 0 && e.usage.output_tokens === 0;
 
 /** The cuts of the gateway's own that a person is told by their own code, before the first word and after it. */
 const OWN_CUTS = new Set([ERR.TOTAL_TIMEOUT, ERR.GATEWAY_UPDATE]);

@@ -54,6 +54,8 @@
 //   health         section 10: content-free state for the operator's alert script (health.js)
 //   door           before an update: { closed: true } refuses new questions ("draining", free) while what runs goes on, false opens,
 //                  {} asks → { closed, answers: how many still run }. It opens by itself after DOOR_OPENS_MS and at every start
+//   handover       R-U8: this machine hands over to the next one: { to: address of its own port } copies ahead and has it check itself,
+//                  { go: true } switches (handover-give.js), {} asks → { phase, why?, to, answers, reports, at }
 //   publishAcceptedList  G4/R-G7: { document } a signed AcceptedList, loaded by provider-tee (same checks there) and
 //                  kept on the encrypted volume for the next boot; GET /v1/accepted-list serves it
 //   recoveryInfo, snapshotList, snapshotExport, snapshotImportPart, moveStateAside, restoreFromSink, prepareRollback
@@ -85,7 +87,7 @@ import { nearRulePayloadOk } from './near-rule.js';
 import { PROVIDERS } from '../../provider-tee/src/constants.js';
 
 export const ADMIN_PATH = '/v1/admin';
-export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'door', 'pictures', 'dictation', 'captcha', 'nearRule', 'errors', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'door', 'handover', 'pictures', 'dictation', 'captcha', 'nearRule', 'errors', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
 /** Ledger refusal codes passed back to the operator (anything else is `internal`). */
 export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_key', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
 /** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
@@ -108,7 +110,9 @@ export const ADMIN_NEAR_RULE_CODES = Object.freeze(['text_not_signed']);
 export const ADMIN_SIGHT_CODES = Object.freeze(['no_such_route']);
 /** grant: a new event id must say whether the credit was paid for. */
 export const ADMIN_GRANT_CODES = Object.freeze(['event_id_unmarked']);
-export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_PICTURE_CODES, ...ADMIN_SIGHT_CODES, ...ADMIN_DICTATION_CODES, ...ADMIN_NEAR_RULE_CODES, ...ADMIN_GRANT_CODES]);
+/** handover: { go } before the next machine is ready. */
+export const ADMIN_HANDOVER_CODES = Object.freeze(['not_ready']);
+export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_HANDOVER_CODES, ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_PICTURE_CODES, ...ADMIN_SIGHT_CODES, ...ADMIN_DICTATION_CODES, ...ADMIN_NEAR_RULE_CODES, ...ADMIN_GRANT_CODES]);
 
 const str = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/; // The ledger's account ids (randomId: 16 random bytes, hex)
@@ -250,6 +254,9 @@ function plan(op, p) {
     case 'door':
       if (!only('closed') || (p.closed !== undefined && typeof p.closed !== 'boolean')) return null;
       return (_l, x) => x.door(p);
+    case 'handover':
+      if (!only('to', 'go') || (p.to !== undefined && !(str(p.to, 300) && p.to.startsWith('https://'))) || (p.go !== undefined && p.go !== true) || (p.go && p.to !== undefined)) return null;
+      return (_l, x) => x.handover(p);
     case 'publishReleaseList':
     case 'publishAcceptedList':
       if (!only('document') || !p.document || typeof p.document !== 'object') return null;
@@ -349,7 +356,7 @@ export function createAdmin({ ledger, tokenSha256, log = () => {}, now = Date.no
       const result = await run(ledger, extra);
       return answer(op, 200, 'ok', result);
     } catch (e) {
-      const code = ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) || ADMIN_TOPUP_CODES.includes(e?.code) || ADMIN_PICTURE_CODES.includes(e?.code) || ADMIN_SIGHT_CODES.includes(e?.code) || ADMIN_DICTATION_CODES.includes(e?.code) || ADMIN_GRANT_CODES.includes(e?.code) ? e.code : 'internal';
+      const code = ADMIN_HANDOVER_CODES.includes(e?.code) || ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) || ADMIN_TOPUP_CODES.includes(e?.code) || ADMIN_PICTURE_CODES.includes(e?.code) || ADMIN_SIGHT_CODES.includes(e?.code) || ADMIN_DICTATION_CODES.includes(e?.code) || ADMIN_GRANT_CODES.includes(e?.code) ? e.code : 'internal';
       return answer(op, code === 'internal' ? 500 : 409, code);
     }
   }

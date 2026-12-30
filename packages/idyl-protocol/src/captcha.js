@@ -48,6 +48,7 @@ const PayloadShape = T.obj({
   pageAction: T.opt(T.nonEmpty(128)),  // recaptcha-v3 only: the action the site named
   extra: T.opt(T.obj(Object.fromEntries(CAPTCHA.EXTRA_KEYS.map((k) => [k, T.opt(Extra)])))), // what a kind needs beside the sitekey (geetest's challenge, amazon's iv and context…)
   max_price: T.opt(T.int(1)),
+  trial: T.opt(T.lit(true)), // v0.31 (ops.js)
 });
 export const CaptchaPayload = (v, p) => {
   PayloadShape(v, p);

@@ -25,6 +25,8 @@ const SAY = {
   rate_limited: 'Too many recordings at once. You were not charged.',
   busy: 'No room for it right now. You were not charged.',
   no_funds: 'Your balance is too low for a recording. Nothing was charged.',
+  no_trial: 'The rest of your trial does not cover a recording. Top up to dictate.',
+  trial_busy: 'Your trial is in use. Wait for the answer, then try again.', // one free request at a time (R-FC3)
   price_changed: 'The price of dictation has changed. Nothing was charged.',
   first_token_timeout: 'Writing it down took too long. You were not charged.',
   total_timeout: 'Writing it down took too long. You were not charged.',
@@ -51,12 +53,14 @@ const dollars = (micro) => `$${(micro / 1e6).toFixed(6).replace(/0{1,4}$/, '')}`
  * What the page shows, from the catalog's `dictation`: null (switched off, or a gateway that does not know it: no button), or
  * { available, line, price }: line is the price in a sentence, for the button's name and tip, or why there is none now.
  */
-export function dictationState(entry) {
+export function dictationState(entry, { trial = false } = {}) {
   if (!entry) return null;
   if (!entry.available) return { available: false, line: entry.unavailable_reason ? 'Dictation is not available right now.' : SAY.relay_off };
   const minutes = entry.max_seconds / 60;
   const price = dollars(entry.price);
-  return { available: true, price, line: `${price} for each recording of up to ${minutes === 1 ? 'a minute' : `${minutes} minutes`}. Charged only when text comes back. It does not count toward the conversation’s cap.` };
+  const long = minutes === 1 ? 'a minute' : `${minutes} minutes`;
+  if (trial) return { available: true, price, line: `Up to ${long} for each recording, within your free trial.` };
+  return { available: true, price, line: `${price} for each recording of up to ${long}. Charged only when text comes back. It does not count toward the conversation’s cap.` };
 }
 
 /** The whole text from an answer's checked frames (idyl-verify's iterator); reader: createDictationReader() of idyl-protocol. */

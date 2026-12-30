@@ -83,8 +83,9 @@ export function blameOf(e) {
  * @param {object} o.spec       dictationOf(...) result with an offering
  * @param {object} o.providers  a provider-tee API of its own that knows only the dictation routes
  * @param {object} o.ledger     keeps the operator's switch (anchored)
+ * @param {object} o.checked    route id → whether its check passed before this machine took over (R-U7); without it each route waits for its first check
  */
-export function createDictation({ spec, providers, ledger, now = Date.now, firstMs = DICTATION_FIRST_MS }) {
+export function createDictation({ spec, providers, ledger, checked = {}, now = Date.now, firstMs = DICTATION_FIRST_MS }) {
   const minute = RateLimiter.perMinute(DICTATIONS_PER_MINUTE, undefined, { now });
   const running = new Map(); // account id → recordings on their way
   let all = 0;
@@ -93,7 +94,7 @@ export function createDictation({ spec, providers, ledger, now = Date.now, first
   let reserveSince = null; // the main one takes nothing, the reserve does
   let switched = 0;
   /** passed: its last check left a machine to ask. until: paused until then; fails: failures in a row. */
-  const state = new Map(spec.routes.map((r) => [r.id, { passed: false, until: 0, fails: 0, doubt: false, done: 0, checkedAt: -Infinity, checking: null, trying: false, last: { up: false, cause: 'not_checked' } }]));
+  const state = new Map(spec.routes.map((r) => [r.id, { passed: checked[r.id] === true, until: 0, fails: 0, doubt: false, done: 0, checkedAt: -Infinity, checking: null, trying: false, last: { up: false, cause: 'not_checked' } }]));
   const onNow = () => ledger.dictation?.()?.on === true;
   const isPaused = (s) => s.fails > 0; // until an answer, the gateway's own try or, without a probe key, the end of the pause
 

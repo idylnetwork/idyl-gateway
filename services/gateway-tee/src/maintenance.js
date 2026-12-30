@@ -9,6 +9,7 @@
 //   no restore applies (a human decides; the runbook says what to check): not_writer, disk_not_anchor_state
 import { createAdmin } from './admin.js';
 import { noServiceLedger, TRANSIENT_REASONS } from './recovery.js';
+import { standIn } from './stand-in.js';
 
 export { TRANSIENT_REASONS };
 export const NO_SERVICE_REASONS = Object.freeze([
@@ -31,6 +32,9 @@ export const REASON_ACTION = Object.freeze({
   disk_not_anchor_state: 'the state dir is not a version the anchor recorded: stop, a human decides (runbook 8)',
   other: 'the ledger refused to open for a reason this release does not know: stop, a human decides (runbook 8)',
 });
+
+/** The same for a machine with an empty disk, which waits (R-U7). */
+export const WAITING_ACTION = 'an empty disk: it waits for the files of the machine that serves (an update with a second machine). If there is no other machine, the disk is lost: runbook 8, procedure A (publish-list, snapshot-import, restore-from-sink, then restart)';
 
 export const BOOT_RETRY_WINDOW_MS = 10 * 60_000; // then maintenance mode, which pages
 const BOOT_RETRY_FIRST_MS = 1000;
@@ -60,10 +64,13 @@ export async function openWithRetry(open, { log = () => {}, counters, windowMs =
 /**
  * Maintenance mode's admin endpoint and gateway: the recovery ops and health, every ledger op no_service, every
  * client request 503 no_service. main.js serves both on the same TLS key and port.
+ * waiting: () → how far the hand-over to this new machine is (R-U7): nothing is wrong, it only does not serve yet.
  */
-export function maintenanceApp({ reason, recovery, counters, tokenSha256, log = () => {}, now = Date.now, publishReleaseList = null }) {
-  counters.inc('alert', 'maintenance_mode');
-  log('alert', { alert: 'maintenance_mode' });
+export function maintenanceApp({ reason, recovery, counters, tokenSha256, log = () => {}, now = Date.now, publishReleaseList = null, waiting = null }) {
+  if (!waiting) {
+    counters.inc('alert', 'maintenance_mode');
+    log('alert', { alert: 'maintenance_mode' });
+  }
   const startedAt = now();
   const alerts = () => Object.fromEntries(Object.entries(counters.snapshot()).filter(([k]) => k.startsWith('alert{')).map(([k, v]) => [k.slice(6, -1), v]));
   const refuse = async () => {
@@ -74,8 +81,7 @@ export function maintenanceApp({ reason, recovery, counters, tokenSha256, log = 
     tokenSha256,
     log,
     now,
-    extra: { reconcile: refuse, door: refuse, publishReleaseList: publishReleaseList ?? refuse, publishAcceptedList: refuse, ...recovery, health: () => ({ at: now(), started_at: startedAt, state: 'maintenance', reason, action: REASON_ACTION[reason] ?? REASON_ACTION.other, alerts: alerts() }) },
+    extra: { reconcile: refuse, door: refuse, handover: refuse, publishReleaseList: publishReleaseList ?? refuse, publishAcceptedList: refuse, ...recovery, health: () => (waiting ? { at: now(), started_at: startedAt, state: 'waiting', action: WAITING_ACTION, handover: waiting(), alerts: alerts() } : { at: now(), started_at: startedAt, state: 'maintenance', reason, action: REASON_ACTION[reason] ?? REASON_ACTION.other, alerts: alerts() }) },
   });
-  const gateway = { handleSealed: async (_body, sink) => sink.plain({ status: 503, body: { code: 'no_service' } }) };
-  return { admin, gateway };
+  return { admin, gateway: standIn({ status: 503, body: { code: 'no_service' } }) };
 }

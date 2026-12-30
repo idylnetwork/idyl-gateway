@@ -170,7 +170,7 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     return {
       requests: rows.map((e) => ({
         id: e.request_id, at: e.finished_at, model: m.models?.get(e.offering) ?? e.offering ?? 'Unknown model', tokens_in: e.tokens_in, tokens_cached: e.tokens_cached ?? 0, tokens_out: e.tokens_out,
-        ...(e.images ? { model: PICTURE_NAME, images: e.images } : {}), ...(e.dictations ? { model: 'Dictation', dictations: e.dictations } : {}), charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending, api_key_id: e.api_key_id ?? null, ...(e.api_key_id ? { key_name: m.names.get(e.api_key_id) ?? e.api_key_id.slice(0, 8) } : {}),
+        ...(e.images ? { model: PICTURE_NAME, images: e.images } : {}), ...(e.offering === 'web-search' ? { model: 'Web search', searches: e.searches ?? 0 } : {}), ...(e.dictations ? { model: 'Dictation', dictations: e.dictations } : {}), charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending, api_key_id: e.api_key_id ?? null, ...(e.api_key_id ? { key_name: m.names.get(e.api_key_id) ?? e.api_key_id.slice(0, 8) } : {}),
       })),
       cursor: next,
     };

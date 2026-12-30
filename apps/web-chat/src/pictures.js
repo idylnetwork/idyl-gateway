@@ -71,12 +71,14 @@ export const TOOL_RESULT = Object.freeze({
   bad_call: 'Not created: the call needs a "prompt" text.',
   no_tool: 'There is no such tool.',
   no_funds: 'Not created: the user’s balance is too low for a picture. Tell the user briefly.',
+  no_trial: 'Not created: the rest of the user’s free trial does not cover a picture. Tell the user briefly; a top-up makes it possible.',
   agent_cap: 'Not created: this conversation’s spending cap is reached. Tell the user briefly.',
   no_route: 'Not created: pictures are not available right now. Tell the user briefly.',
   failed: 'Not created, and nothing was charged. Do not try again by yourself. Tell the user briefly.',
   lost: 'The picture did not arrive. Do not try again by yourself. Tell the user briefly.',
 });
-export const resultFor = (code) => TOOL_RESULT[{ provider_check_failed: 'no_route', draining: 'no_route', anchor_unavailable: 'no_route' }[code] ?? code] ?? TOOL_RESULT.failed;
+/** trial: paid by the free trial, not by a balance. */
+export const resultFor = (code, trial = null) => (trial && code === 'no_funds' ? TOOL_RESULT.no_trial : null) ?? TOOL_RESULT[{ provider_check_failed: 'no_route', draining: 'no_route', anchor_unavailable: 'no_route' }[code] ?? code] ?? TOOL_RESULT.failed;
 
 /** Adds streamed pieces of tool calls (OpenAI deltas) to `calls`. */
 export function addToolCalls(calls, deltas) {

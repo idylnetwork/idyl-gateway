@@ -50,9 +50,10 @@ export const MAIL_SECRET_NAME = 'IDYL_MAIL_KEY';
 export const TOPUP_SECRET_NAME = 'IDYL_TOPUP_KEY';
 
 /** The captcha service's API key (captcha.js): one key of ours for every customer. Unset or '' → captchas are off, whatever the config says. */
+export const SEARCH_SECRET_NAME = 'IDYL_SEARCH_KEY';
 export const CAPTCHA_SECRET_NAME = 'IDYL_CAPTCHA_KEY';
 
-export const SECRET_NAMES = Object.freeze([...PROVIDER_SECRET_NAMES, ADMIN_SECRET_NAME, ...PROBE_SECRET_NAMES, ...BILLING_SECRET_NAMES, ALERT_SECRET_NAME, PRICES_SECRET_NAME, MAIL_SECRET_NAME, TOPUP_SECRET_NAME, CAPTCHA_SECRET_NAME]);
+export const SECRET_NAMES = Object.freeze([...PROVIDER_SECRET_NAMES, ADMIN_SECRET_NAME, ...PROBE_SECRET_NAMES, ...BILLING_SECRET_NAMES, ALERT_SECRET_NAME, PRICES_SECRET_NAME, MAIL_SECRET_NAME, TOPUP_SECRET_NAME, CAPTCHA_SECRET_NAME, SEARCH_SECRET_NAME]);
 
 /**
  * The one non-secret env value, set LITERALLY in the measured compose (`- IDYL_ENV=production`, never `${IDYL_ENV}`: a
@@ -115,7 +116,7 @@ export function checkTeeMode(env, { markers = TEE_MARKERS, exists = existsSync, 
 export function adminListenOf(config, { reserved = [8443, 9100] } = {}) {
   const a = config?.admin;
   if (a === undefined) return null;
-  const policy = APP_SETTINGS.port_policy.ports.map((p) => p.port);
+  const policy = [...APP_SETTINGS.port_policy.ports.map((p) => p.port), OWN_PORT]; // this machine listens on OWN_PORT, forwarded or not
   const ok =
     a !== null && typeof a === 'object' && !Array.isArray(a) &&
     Object.keys(a).every((k) => k === 'port' || k === 'host') &&
@@ -190,7 +191,7 @@ export function validateEnv(env) {
     const keys = String(env[name]).split(',');
     if (!keys.every((k) => KEY_RE.test(k)) || new Set(keys).size !== keys.length || keys.some((k) => poolKeys.has(k))) bad.push(name); // never a pool key (provider-tee)
   }
-  for (const name of [...BILLING_SECRET_NAMES, MAIL_SECRET_NAME, TOPUP_SECRET_NAME, CAPTCHA_SECRET_NAME]) if (name in env && env[name] !== '' && !KEY_RE.test(String(env[name]))) bad.push(name);
+  for (const name of [...BILLING_SECRET_NAMES, MAIL_SECRET_NAME, TOPUP_SECRET_NAME, CAPTCHA_SECRET_NAME, SEARCH_SECRET_NAME]) if (name in env && env[name] !== '' && !KEY_RE.test(String(env[name]))) bad.push(name);
   if (!alertWebhookOk(env[ALERT_SECRET_NAME])) bad.push(ALERT_SECRET_NAME);
   if (bad.length) throw new BootRefused('bad secret', bad);
   return pools;
@@ -328,6 +329,21 @@ export const PLACEHOLDER_CODE_SHA256 = '0'.repeat(64);
 const CODE_RE = /^[0-9a-f]{64}$/;
 
 /**
+ * The port of this one machine (own-port.js, R-U7, R-U8): two machines of the app may run side by side while one hands over
+ * to the next, and 8443 is the gateway's. Here the operator and the other machine reach a certain one.
+ */
+export const OWN_PORT = 8444;
+/**
+ * Whether anybody outside reaches OWN_PORT: the measured app-compose says which ports the hosting forwards. On a machine whose
+ * ports were not changed with the release, everything stays where it was before there was this port: also a machine that
+ * cannot serve is reached at the public one.
+ */
+export function ownPortOpen(appCompose) {
+  const p = JSON.parse(appCompose).port_policy;
+  return p?.restrict_mode !== true || p.ports.some((x) => x.port === OWN_PORT);
+}
+
+/**
  * R-G5 / R-G3.6: the ONE allowed measured compose. Its only parameter is the pinned image digest; the env
  * is the literal `- IDYL_ENV=production` plus `${NAME}` references to SECRET_NAMES in that order (allowed_envs); the
  * dstack socket is mounted; the service keys are image, restart, ports, volumes, environment, ulimits, mem_limit,
@@ -356,6 +372,7 @@ export function renderCompose({ image_digest, code_sha256 = PLACEHOLDER_CODE_SHA
     '    restart: "no"',
     '    ports:',
     '      - "8443:8443"',
+    `      - "${OWN_PORT}:${OWN_PORT}"`,
     '    volumes:',
     '      - /var/run/dstack.sock:/var/run/dstack.sock',
     '      - gateway-data:/data',
@@ -376,7 +393,7 @@ export function renderCompose({ image_digest, code_sha256 = PLACEHOLDER_CODE_SHA
 /**
  * The dstack app settings of the measured app-compose, the only accepted ones (deploy/gateway-tee/
  * app-settings.json without its `_comment` keys must equal this; release-entry.mjs builds app-compose.json from it).
- * Spike S1/S2: port 8443 with PROXY v2 (config proxy_protocol), 8090 for the guest agent.
+ * Spike S1/S2: port 8443 with PROXY v2 (config proxy_protocol), 8090 for the guest agent. OWN_PORT the same way (R-U8).
  */
 export const APP_SETTINGS = Object.freeze({
   public_logs: false,
@@ -384,7 +401,7 @@ export const APP_SETTINGS = Object.freeze({
   kms_enabled: true,
   gateway_enabled: true,
   public_tcbinfo: false,
-  port_policy: { restrict_mode: true, ports: [{ port: 8090, pp: false }, { port: 8443, pp: true }] },
+  port_policy: { restrict_mode: true, ports: [{ port: 8090, pp: false }, { port: 8443, pp: true }, { port: OWN_PORT, pp: true }] },
 });
 
 /** Sorted keys at every level, no whitespace (release-entry.mjs canonicalJson, the bytes dstack hashes). */

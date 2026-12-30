@@ -67,12 +67,13 @@ const fail = (code) => { throw Object.assign(new Error(code), { code }); };
  * @param {object} o.spec       picturesOf(...) result with an offering
  * @param {object} o.providers  a provider-tee API of its own that knows only the picture route
  * @param {object} o.ledger     keeps the operator's setting (anchored)
+ * @param {object} o.checked    route id → whether its check passed before this machine took over (R-U7); without it each route waits for its first check
  */
-export function createPictures({ spec, providers, ledger, now = Date.now }) {
+export function createPictures({ spec, providers, ledger, checked = {}, now = Date.now }) {
   const minute = RateLimiter.perMinute(PICTURES_PER_MINUTE, undefined, { now });
   const running = new Map(); // account id → pictures being made
   let all = 0;
-  let passed = false; // the last check of the route left a machine a request may go to
+  let passed = checked[spec.route.id] === true; // the last check of the route left a machine a request may go to
   let outSince = null;
   let checking = null;
   let checkedAt = -Infinity;

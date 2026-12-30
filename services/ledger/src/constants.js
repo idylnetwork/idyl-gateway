@@ -128,3 +128,12 @@ export const ABUSE_REPORTS_PER_PROVIDER = 10_000;
  */
 export const API_KEYS_ACTIVE_MAX = 20;
 export const API_KEYS_TOTAL_MAX = 200;
+
+/**
+ * R-U10, R-U12: how long after its last version the old machine may report the answers it still wrote then. The time stands in
+ * that version. The old machine cuts what still runs HANDOVER_CUT_MS after it, so that the last report has minutes to arrive.
+ */
+export const HANDOVER_ANSWERS_MS = 60 * 60 * 1000;
+export const HANDOVER_CUT_MS = 50 * 60 * 1000;
+/** A report is counts and names; evidence goes beside it. */
+export const HANDOVER_REPORT_MAX = 16_384;

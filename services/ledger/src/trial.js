@@ -1,6 +1,8 @@
 // R-FC2–4. A trial is never a payment or a balance. Its two counters include the
 // single open reservation, so a restart cannot expose an unfinished call's room.
-// The gateway supplies prices only for eligible text models on the chosen route.
+// The gateway supplies prices only for eligible models on the chosen route.
+// Besides texts it covers the steps of a task and what is sold by the piece (2026-12-30): a picture, a captcha, a recording. Each of
+// these holds a place while it runs and gives it back, so that the money alone bounds them; the 20th text ends the allowance for all.
 import { isAmount, isCount, maxCost, outputHeldBy, exactCost, cachedOf, inputBound } from './money.js';
 import { LedgerError } from './errors.js';
 
@@ -44,24 +46,43 @@ export function trialPrice(p) {
   return { price_in: p.price_in, price_out: p.price_out, price_cached: p.price_cached ?? p.price_in };
 }
 
-/** Called inside reserve's mutation, with no changes until all admission checks pass. */
-export function fitTrial(s, acct, prices, input, wanted, margin) {
+/** What is left for a call now, or null: the account has none. */
+function roomOf(s, acct) {
   const view = trialView(s, acct);
   if (view?.state === 'busy') throw new LedgerError('rate_limited');
   if (view?.state !== 'active' || acct.balance_usd_micro !== 0) return null;
-  const room = BUDGET - trialOf(acct).spent;
-  const most = Math.max(MAX_OUTPUT, Math.min(MAX_OUTPUT_CHEAP, outputHeldBy(BUDGET / 3, prices, input, margin)));
+  return BUDGET - trialOf(acct).spent;
+}
+
+/** A piece: `most` is what it can cost at the supplier, every order of it included. All of it fits, or it is not made. */
+export function fitPiece(s, acct, most, units) {
+  const room = roomOf(s, acct);
+  return room === null || most > room ? null : { tokens: units, hold: most };
+}
+
+/** Called inside reserve's mutation, with no changes until all admission checks pass. `text`: one of the 20; else a step, which may write a file. */
+export function fitTrial(s, acct, prices, input, wanted, margin, text = true) {
+  const room = roomOf(s, acct);
+  if (room === null) return null;
+  const most = Math.max(MAX_OUTPUT, text ? Math.min(MAX_OUTPUT_CHEAP, outputHeldBy(BUDGET / 3, prices, input, margin)) : outputHeldBy(BUDGET / 2, prices, input, margin));
   const tokens = Math.min(wanted, most, outputHeldBy(room, prices, input, margin));
   if (tokens < MIN_OUTPUT) return null;
   return { tokens, hold: maxCost(prices, input, tokens, margin) };
 }
 
-export function holdTrial(acct, res, prices, fit) {
+export function holdTrial(acct, res, prices, fit, text = true) {
   acct.trial = trialOf(acct);
   acct.trial.used++;
   acct.trial.spent += fit.hold;
   res.trial_hold = fit.hold;
-  supplierRates.set(res, prices);
+  if (!text) res.trial_step = true; // gives its place back; an older release, which does not know it, keeps the place of a call that was sent
+  if (prices) supplierRates.set(res, prices);
+}
+
+/** R-U10: the call ends on another machine than the one that settles it, which has the reservation from a version, without its rates. */
+export const ratesOf = (res) => supplierRates.get(res);
+export function takeRates(res, prices) {
+  if (res.trial_hold && prices) supplierRates.set(res, trialPrice(prices));
 }
 
 /**
@@ -70,8 +91,9 @@ export function holdTrial(acct, res, prices, fit) {
  * disconnect, or a crash with no trusted count keeps the full reservation.
  * Only a measured cost may explain an actual provider bill at reconciliation.
  * `unbilled`: the provider refused the call before a word and says itself that it bills nothing (R-P7). The slot stays used.
+ * `piece`: it has no count of tokens. `cost` says what of it was really ordered; left out, nobody knows, and all of it stays spent.
  */
-export function finishTrial(acct, res, forwarded, usage, alert, { outcome, proof, trialLowerBound, unbilled = false, estimate, journalOut } = {}) {
+export function finishTrial(acct, res, forwarded, usage, alert, { outcome, proof, trialLowerBound, unbilled = false, estimate, journalOut, piece = false, cost } = {}) {
   const t = acct.trial;
   const held = res.trial_hold;
   if (!forwarded) {
@@ -79,11 +101,18 @@ export function finishTrial(acct, res, forwarded, usage, alert, { outcome, proof
     t.used--;
     return 0;
   }
+  if (res.trial_step) t.used--;
   const breach = () => {
     t.closed = true;
     alert({ type: 'provider_billed_beyond_reservation', offering_id: res.offering_id });
     return 0;
   };
+  if (piece) {
+    if (!isCount(cost)) return 0;
+    if (cost > held) return breach();
+    t.spent -= held - cost;
+    return cost;
+  }
   // Check hard limits before discarding implausible usage, even if the stream later failed.
   // An interim count can prove an overrun, never a saving.
   for (const count of [usage, trialLowerBound]) {

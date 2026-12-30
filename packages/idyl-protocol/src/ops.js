@@ -65,6 +65,9 @@ export const TOPUP_NETWORK_STATES = Object.freeze(['ok', 'delayed', 'off']);
 /** Prices of a model as `max_price` and an error's `spare` name them: catalog fields and units; price_cached absent = price_in. */
 export const Price = T.obj({ price_in: T.int(0), price_out: T.int(0), price_cached: T.opt(T.int(0)) });
 
+/** Paid by the account's allowance or refused, never by its balance (R-FC2). On image, transcribe and captcha since v0.31: only a client whose account view says `covers` sends it there. */
+const Trial = T.opt(T.lit(true));
+
 export const OPS = Object.freeze({
   chat: {
     stream: true,
@@ -78,19 +81,20 @@ export const OPS = Object.freeze({
       // offering dearer now for any of them: refused with price_changed before admission, at no charge. An older gateway
       // refuses the field (closed shape), so only a client that knows its gateway is v0.13 sends it.
       max_price: T.opt(Price),
-      // v0.29, R-FC2. An explicit sponsored chat must never fall through to the paid balance.
-      trial: T.opt(T.lit(true)),
+      // v0.29, R-FC2. An explicit sponsored chat must never fall through to the paid balance. Since v0.31 also with task_id, tools, files and pictures.
+      trial: Trial,
     }),
   },
   // v0.21: one picture from a prompt, for a signed-in person in IDYL's own apps (session only). Answered like a chat: the
   // picture as data frames (pictures.js), settlement, evidence. offering, size: the catalog's `images`. max_price: the
   // highest price for one picture the client accepts; dearer now: price_changed before admission, at no charge.
-  image: { payload: T.obj({ offering: T.nonEmpty(128), prompt: T.nonEmpty(PICTURE.PROMPT_MAX), size: PictureSize, task_id: T.opt(T.hex(16)), max_price: T.opt(T.int(0)) }) },
+  image: { payload: T.obj({ offering: T.nonEmpty(128), prompt: T.nonEmpty(PICTURE.PROMPT_MAX), size: PictureSize, task_id: T.opt(T.hex(16)), max_price: T.opt(T.int(0)), trial: Trial }) },
   // v0.22: the text of one recording, for a signed-in person in IDYL's own apps (session only). Answered like a chat: one data
   // frame { text } (dictation.js), settlement, evidence. offering, limits: the catalog's `dictation`. max_price as for `image`.
-  transcribe: { payload: T.obj({ offering: T.nonEmpty(128), audio: T.obj({ type: T.oneOf(...AUDIO_TYPES), data: Recording }), max_price: T.opt(T.int(0)) }) },
+  transcribe: { payload: T.obj({ offering: T.nonEmpty(128), audio: T.obj({ type: T.oneOf(...AUDIO_TYPES), data: Recording }), max_price: T.opt(T.int(0)), trial: Trial }) },
   // v0.27: one captcha solved by our captcha service (captcha.js). Answered like a chat: one data frame { captcha } with
   // the value, settlement, evidence. Session only. max_price as for `image`.
+  search: { payload: T.obj({ offering: T.nonEmpty(128), query: T.nonEmpty(500), task_id: T.hex(16), max_price: T.int(0) }) },
   captcha: { payload: CaptchaPayload },
   result: { payload: T.obj({ request_id: T.hex(16) }) },
   // v0.2 (R-K2, 2026-12-15): part `part` of the provider evidence whose sha256 is the
@@ -345,11 +349,13 @@ const OpenConsent = (v, p) => {
 
 /** Result shapes ('result' frame d). */
 export const RESULTS = Object.freeze({
-  catalog: T.obj({ offerings: T.arr(Offering, 1024), images: T.opt(Images), dictation: T.opt(Dictation), captcha: T.opt(Captcha) }),
+  catalog: T.obj({ offerings: T.arr(Offering, 1024), images: T.opt(Images), dictation: T.opt(Dictation), captcha: T.opt(Captcha), search: T.opt(T.obj({ offering: T.nonEmpty(128), price: T.int(1) })) }),
   // owed_usd_micro (v0.12): how far below zero the balance is, only when it is (a top-up was taken back); the balance then reads 0.
   account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), owed_usd_micro: T.opt(T.int(1)), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16), terms: T.opt(T.obj({ version: TermsVersion, sign_in: T.bool(), top_up: T.bool() })), usage: T.opt(AccountUsage),
     // v0.29. Remaining request slots are an upper bound. Cost may end the trial earlier.
-    trial: T.opt(T.obj({ remaining: T.int(0, 20), state: T.oneOf('active', 'busy', 'ended') })),
+    // `covers` (v0.31): the offerings a sponsored chat may name, and what else may carry `trial`. Absent: an older gateway, plain text alone.
+    trial: T.opt(T.obj({ remaining: T.int(0, 20), state: T.oneOf('active', 'busy', 'ended'),
+      covers: T.opt(T.obj({ offerings: T.arr(T.nonEmpty(128), 1024), tasks: T.bool(), pictures: T.bool(), captchas: T.bool(), dictation: T.bool() })) })),
     // v0.23 (R-O4), while the gateway has models of grade `open`: the version of the warning in force, and since when this account's yes stands; null: ask.
     open_consent: T.opt(T.obj({ version: TermsVersion, since: T.nullable(T.int(0)) })) }),
   task: T.obj({ task_id: T.hex(16), budget_cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0), closed: T.bool() }),
@@ -383,6 +389,7 @@ export const RESULTS = Object.freeze({
       tokens_cached: T.opt(T.int(0)), // v0.13: the part of tokens_in charged at the cached price (price_cached)
       images: T.opt(T.int(1)), // v0.21: pictures made; tokens are then 0
       dictations: T.opt(T.int(1)), // v0.22: recordings turned into text; tokens are then 0
+      searches: T.opt(T.int(1)), // v0.32: web searches with results
       captchas: T.opt(T.int(1)), // v0.27: captchas solved; tokens are then 0
     }), LIMITS.ACCOUNT_LIST_MAX),
     next: T.nullable(Cursor),
@@ -468,7 +475,7 @@ export const RESULT_OF = Object.freeze({
 /** v0.12: the top-up ops. */
 export const TOPUP_OPS = Object.freeze(['topup.networks', 'topup.address', 'topup.deposits', 'topup.transfer']);
 /** v0.11, keys.* and account v0.14, terms.accept v0.15: ops that take a session credential only (an API key gets session_required). */
-export const SESSION_OPS = Object.freeze(['image', 'transcribe', 'captcha', 'account', 'keys.list', 'keys.create', 'keys.update', 'keys.revoke', 'usage.list', 'credits.list', 'sessions.list', 'session.end', 'sessions.end_all', 'terms.accept', 'open.consent', 'errors.report', ...TOPUP_OPS]);
+export const SESSION_OPS = Object.freeze(['image', 'transcribe', 'captcha', 'search', 'account', 'keys.list', 'keys.create', 'keys.update', 'keys.revoke', 'usage.list', 'credits.list', 'sessions.list', 'session.end', 'sessions.end_all', 'terms.accept', 'open.consent', 'errors.report', ...TOPUP_OPS]);
 /**
  * Compatibility (v0.4, 2026-12-15): result fields added after v0.3, with the minor version that added them.
  * Path segments: a key, or '*' for every element of an array. A gateway strips, for a client of version p, every
@@ -476,18 +483,18 @@ export const SESSION_OPS = Object.freeze(['image', 'transcribe', 'captcha', 'acc
  * so every shape stays closed per version. Every future result field is added here.
  */
 export const RESULT_FIELDS_SINCE = Object.freeze({
-  account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }, { path: ['open_consent'], since: 23 }, { path: ['trial'], since: 29 }],
+  account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }, { path: ['open_consent'], since: 23 }, { path: ['trial', 'covers'], since: 31 }, { path: ['trial'], since: 29 }],
   'login.methods': [{ path: ['terms_version'], since: 15 }],
   'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }, { path: ['credits', '*', 'bonus'], since: 20 }],
-  catalog: [{ path: ['offerings', '*', 'sees'], since: 25 }, ...CAPTCHA.KINDS_28.map((k) => ({ path: ['captcha', 'price', k], since: 28 })), { path: ['captcha'], since: 27 }, { path: ['dictation'], since: 22 }, { path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
-  'usage.list': [{ path: ['entries', '*', 'captchas'], since: 27 }, { path: ['entries', '*', 'dictations'], since: 22 }, { path: ['entries', '*', 'images'], since: 21 }, { path: ['entries', '*', 'tokens_cached'], since: 13 }, { path: ['entries', '*', 'api_key_id'], since: 14 }],
+  catalog: [{ path: ['search'], since: 32 }, { path: ['offerings', '*', 'sees'], since: 25 }, ...CAPTCHA.KINDS_28.map((k) => ({ path: ['captcha', 'price', k], since: 28 })), { path: ['captcha'], since: 27 }, { path: ['dictation'], since: 22 }, { path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
+  'usage.list': [{ path: ['entries', '*', 'searches'], since: 32 }, { path: ['entries', '*', 'captchas'], since: 27 }, { path: ['entries', '*', 'dictations'], since: 22 }, { path: ['entries', '*', 'images'], since: 21 }, { path: ['entries', '*', 'tokens_cached'], since: 13 }, { path: ['entries', '*', 'api_key_id'], since: 14 }],
   'topup.networks': [{ path: ['before_final_usd_micro'], since: 17 }, { path: ['account_day_usd_micro'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'price'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'own'], since: 20 }],
   'topup.address': [{ path: ['day'], since: 17 }],
   'topup.deposits': [{ path: ['deposits', '*', 'final'], since: 17 }, { path: ['deposits', '*', 'waits_final'], since: 17 }, { path: ['deposits', '*', 'bonus_usd_micro'], since: 20 }],
   limits: [{ path: ['error_counts'], since: 28 }, { path: ['active_api_keys'], since: 14 }, { path: ['api_keys_requests_per_minute'], since: 14 }, { path: ['api_keys_concurrent_requests'], since: 14 }, { path: ['api_url'], since: 14 }, { path: ['answer_max_tokens'], since: 24 }, { path: ['silence_timeout_ms'], since: 24 }],
 });
 /** Ops added after v0.3 (a gateway refuses them from an older client with unknown_op). */
-export const OPS_SINCE = Object.freeze({ 'errors.report': 28, 'open.consent': 23, captcha: 27, transcribe: 22, image: 21, 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11, 'topup.networks': 12, 'topup.address': 12, 'topup.deposits': 12, 'topup.transfer': 12, 'keys.list': 14, 'keys.create': 14, 'keys.update': 14, 'keys.revoke': 14, 'terms.accept': 15 });
+export const OPS_SINCE = Object.freeze({ 'errors.report': 28, 'open.consent': 23, search: 32, captcha: 27, transcribe: 22, image: 21, 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11, 'topup.networks': 12, 'topup.address': 12, 'topup.deposits': 12, 'topup.transfer': 12, 'keys.list': 14, 'keys.create': 14, 'keys.update': 14, 'keys.revoke': 14, 'terms.accept': 15 });
 /** Whether a client of protocol minor version `proto` may use op (gateway: otherwise answer unknown_op). */
 export const opAllowed = (op, proto) => Object.hasOwn(OPS, op) && (OPS_SINCE[op] ?? 0) <= proto;
 

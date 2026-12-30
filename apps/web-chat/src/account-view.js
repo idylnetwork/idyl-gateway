@@ -324,12 +324,13 @@ export function createAccountView({ api, actions, gatewayState }) {
   const usageName = (r) => {
     if (!actions.simpleModels?.()) return r.model;
     if (r.images) return 'Pictures';
+    if (r.searches != null) return 'Web search';
     if (r.dictations) return 'Dictation';
     const match = actions.offerings().find((o) => o.id === r.model || modelName(o) === r.model);
     return simpleName(match) ?? 'Pro model';
   };
   const usageTable = (rows) => table('Requests and charges', ['When', 'Model', 'Tokens in / out', 'Result', 'Charged'], rows.map((r) => [
-    when(r.at), r.api_key_id ? h('span', {}, usageName(r), h('small', { class: 'ac-cached muted', text: `API key: ${r.key_name}` })) : usageName(r), r.images ? pieces(r.images, 'picture', 'pictures') : r.dictations ? pieces(r.dictations, 'dictation', 'dictations') : h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
+    when(r.at), r.api_key_id ? h('span', {}, usageName(r), h('small', { class: 'ac-cached muted', text: `API key: ${r.key_name}` })) : usageName(r), r.searches != null ? pieces(r.searches, 'search', 'searches') : r.images ? pieces(r.images, 'picture', 'pictures') : r.dictations ? pieces(r.dictations, 'dictation', 'dictations') : h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
     h('span', { class: r.outcome === 'settled' ? 'ac-ok' : 'ac-warn', text: OUTCOME[r.outcome] ?? r.outcome }), `${fmtMicro(r.charge_micro)}${r.refund_pending ? ' (may be reduced)' : ''}`,
   ]));
   /** `add`: how balance is added: 'link' = in Billing, 'paused' = there, but it is credited later, 'here' = in the card below, null = not now. */

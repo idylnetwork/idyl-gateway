@@ -12,7 +12,7 @@
 
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { validateEnv, providerPricesOf, adminTokenSha256, BootRefused, probePoolsOf, probeKeyMissing, billingKeyOf, tinfoilBilling, checkTeeMode, checkTeeProxy, checkDataWritable, adminListenOf, CAPTCHA_SECRET_NAME } from './env.js';
+import { validateEnv, providerPricesOf, adminTokenSha256, BootRefused, probePoolsOf, probeKeyMissing, billingKeyOf, tinfoilBilling, checkTeeMode, checkTeeProxy, checkDataWritable, adminListenOf, CAPTCHA_SECRET_NAME, SEARCH_SECRET_NAME, OWN_PORT, ownPortOpen } from './env.js';
 import { providerStateStore } from './provider-state.js';
 import { acceptedArchive } from './accepted-archive.js';
 import { recoveryOps, readVmBootId, SNAPSHOT_SINK_DIR } from './recovery.js';
@@ -30,19 +30,20 @@ import { REPLAY_CACHE_MAX_BYTES, EVIDENCE_STORE_MAX_BYTES, OWN_REFUSALS_MAX } fr
 
 const REPLAY_DISK_ENTRIES = Math.floor(REPLAY_CACHE_MAX_BYTES / 5500);
 import { createBootKeys, P } from './protocol.js';
-import { ANCHOR_TLS_DIR, loadOrCreateAnchorIdentity, createAnchorClient, productionVerifiers, releasesFrom, dcapVerifierFrom, publishWithAnchor, offerToAnchor } from './anchor-wiring.js';
+import { ANCHOR_TLS_DIR, loadOrCreateAnchorIdentity, createAnchorClient, productionVerifiers, releasesFrom, broughtList, dcapVerifierFrom, publishWithAnchor, offerToAnchor } from './anchor-wiring.js';
 import { loadCatalog, bootPriceCheck, routePreferenceOf } from './routing.js';
 import { routeSpeedsOf } from './fast.js';
 import { createGateway } from './gateway.js';
 import { bootPictures, createPictures } from './pictures.js';
 import { bootDictation, createDictation } from './dictation.js';
+import { createSearch } from './search.js';
 import { captchaOf, createCaptcha } from './captcha.js';
 import { mailerOf } from './mailer.js';
 import { googleVerifierOf } from './google.js';
 import { topupOf } from './topup/index.js';
 import { topupConfigProblem } from './topup/config.js';
 import { createLogger, createCounters } from './observe.js';
-import { loadOrCreateTlsKey, spkiOfCert, certMatchesKey, dstackQuoter, releaseOf } from './tee.js';
+import { loadOrCreateTlsKey, spkiOfCert, tlsSpkiSha256, certMatchesKey, dstackQuoter, releaseOf } from './tee.js';
 import { bootCodeCheck, APP_ROOT } from './code-hash.js';
 import { loadWebFiles, createWebHandler } from './web.js';
 import { createHandler, createTlsServer, createMetricsServer, createAdminHandler, createAdminTlsServer } from './server.js';
@@ -52,6 +53,12 @@ import { mainName, extraNames, webName, createExtraCerts } from './extra-names.j
 import { plainApiOf, createPlainApi } from './plain-api.js';
 import { termsVersionOf } from './terms.js';
 import { openProviderOf } from './open.js';
+import { createOwnPort } from './own-port.js';
+import { APP_KEY_PATH, connectNext } from './handover-channel.js';
+import { createTap } from './handover-files.js';
+import { createTaker } from './handover-take.js';
+import { createGiver } from './handover-give.js';
+import { OWN_PORT_ONLY, checkRoutes, isNew, readAhead, routesUp, takeOver } from './handover-boot.js';
 
 const STARTED_AT = Date.now(); // health: alert counters restart from 0 with the process
 
@@ -135,8 +142,62 @@ async function boot() {
   // (label idyl.code_sha256), or an old container kept under a newly attested compose would serve; refused by name.
   // A TEST staging compose is the one exception: its code is inline, not an image layer (code-hash.js bootCodeCheck).
   const codeSha256 = bootCodeCheck(info, { root: APP_ROOT, log });
+  const ownPort = ownPortOpen(info.app_compose);
 
   const keys = createBootKeys();
+  // The ledger and provider-tee, imported by fixed path; until they exist boot is refused.
+  const C = await import('../../ledger/src/index.js');
+  const { bootLedger } = await import('./ledger-boot.js');
+  const { createProviders, createNearBuilds } = await import('../../provider-tee/index.js');
+  if (!config.anchor_url) throw new BootRefused('no anchor_url in the measured config (R-G3)');
+  const counters = createCounters();
+  // Before the ledger opens: compressing the files blocks for seconds, which no anchor call may be waiting behind.
+  const web = webOf(APP_ROOT, counters); // the web chat's files, from the same /app the code hash covers
+  const ledgerDir = join(DATA_DIR, 'ledger');
+  // R-G1 lists first: the attested anchor checks the anchor's identity against the signed release list (R-G3.6)
+  const lists = releaseListStore({ path: join(DATA_DIR, 'release-list.json'), releaseKeys: config.release_keys ?? [], threshold: config.release_threshold ?? 1 });
+  const releases = releasesFrom({ C, P, list: lists.current(), releaseKeys: config.release_keys ?? [], threshold: config.release_threshold ?? 1 });
+  // R-G3.6: the ledger's attested channel; plain anchor only for an http:// URL its guard allows (never in a TEE)
+  const { plainAnchorAllowed } = await import('../../ledger/src/anchor-client.js');
+  const machine = loadOrCreateAnchorIdentity(join(DATA_DIR, ANCHOR_TLS_DIR), { selfSignedCert: C.selfSignedCert }); // this machine's own TLS key: to the anchor, and on its own port
+  const verifiers = productionVerifiers({ C, P, quoteVerifier: await anchorQuoteVerifier(), releases });
+  const { anchor, attested } = createAnchorClient({
+    url: config.anchor_url,
+    C,
+    plainAnchorAllowed,
+    identity: machine,
+    quoter,
+    ...verifiers,
+  });
+  if (attested) await offerToAnchor({ anchor, doc: lists.current(), counters, log }); // keeps the anchor current; bootstraps one with no list
+  const snapshotKey = await quoter.getKey(C.SNAPSHOT_KEY_PATH);
+  const sink = new C.FileSink(join(DATA_DIR, SNAPSHOT_SINK_DIR));
+  const recovery = (reason, head) => recoveryOps({ dir: ledgerDir, sink, key: snapshotKey, anchor, C, reason, ...(head ? { head } : {}) });
+  const publishReleaseList = publishWithAnchor({ lists, releases, anchor, counters, log });
+  // R-U7, R-U8: this machine's own port, where the operator and the other machine of a hand-over reach it. A new machine (an
+  // empty disk) serves nobody: it waits here for the files of the one that serves now, or for a restore (runbook 8), and only
+  // then goes on with its start.
+  const { claimedReportData } = await import('../../../packages/idyl-verify/src/quote/dcap.js');
+  const peer = { quoter, appId: identity.app_id, appKey: await quoter.getKey(APP_KEY_PATH), claimed: claimedReportData, ...verifiers };
+  const taker = createTaker({
+    root: DATA_DIR,
+    tlsSpki: tlsSpkiSha256(spkiOfCert(machine.cert)),
+    ...peer,
+    openList: broughtList({ C, P, releases, releaseKeys: config.release_keys ?? [], threshold: config.release_threshold ?? 1, publish: publishReleaseList }),
+    fresh: ownPort && isNew(ledgerDir) && config.ledger_genesis !== true,
+    log,
+  });
+  const own = createOwnPort({ identity: machine, taker, keys, quoter, codeSha256, proxyProtocol: config.proxy_protocol === true });
+  const openOwnPortOnce = () => own.server.listening || own.server.listen(OWN_PORT, () => log('listening', { port: OWN_PORT }));
+  const fresh = taker.phase === 'empty';
+  const leaveAtOnce = () => process.exit(0); // nothing here is anybody's yet
+  if (fresh) {
+    process.on('SIGTERM', leaveAtOnce);
+    own.use({ releaseList: () => lists.current(), admin: maintenanceApp({ reason: 'no_writer_key', waiting: taker.state, recovery: recovery('no_writer_key'), counters, tokenSha256: adminTokenSha256(process.env), log, publishReleaseList }).admin });
+    openOwnPortOnce();
+    await taker.first;
+  }
+
   const tls = loadOrCreateTlsKey(join(DATA_DIR, 'tls'));
   // R-G4: the certificate comes from ACME inside the CVM (acme.js, TLS-ALPN-01 on this port). Until the first one
   // is issued the gateway serves a self-signed certificate over the SAME key: tls_spki (G0) is identical, so
@@ -172,14 +233,6 @@ async function boot() {
   const stored = existsSync(certPath) ? readFileSync(certPath) : null;
   const cert = stored && certMatchesKey(stored, tls.key) && certNames(stored, domain) ? stored : selfSignedCert(tls.key, domain);
 
-  // The ledger and provider-tee, imported by fixed path; until they exist boot is refused.
-  const C = await import('../../ledger/src/index.js');
-  const { bootLedger } = await import('./ledger-boot.js');
-  const { createProviders, createNearBuilds } = await import('../../provider-tee/index.js');
-  if (!config.anchor_url) throw new BootRefused('no anchor_url in the measured config (R-G3)');
-  const counters = createCounters();
-  // Before the ledger opens: compressing the files blocks for seconds, which no anchor call may be waiting behind.
-  const web = webOf(APP_ROOT, counters); // the web chat's files, from the same /app the code hash covers
   // O4: the gateway pushes no alert itself (alert-sink.js): the operator's cron check reads these counters through
   // health and owns every message; IDYL_ALERT_WEBHOOK is still validated at boot (env.js)
   // provider-tee (G4, R-G7): the AcceptedList is signed by the same release key(s) as the release list; the latest one
@@ -286,30 +339,12 @@ async function boot() {
   if (providers.acceptedList?.()) archiveList(providers.acceptedList()); // the list in force at boot, D-checked
   // Policy (12)/(15): continuous snapshots into a FileSink on the encrypted disk, a sibling of the state dir,
   // sealed with the KMS key of this app identity (dstack GetKey); R-B4 (c): the VM's boot id from the kernel.
-  const ledgerDir = join(DATA_DIR, 'ledger');
   let abuseReportKeys;
   try {
     abuseReportKeys = loadAbuseReportKeys(config.abuse_report_keys); // malformed → boot refused (R-P5)
   } catch (e) {
     throw new BootRefused(e.message);
   }
-  // R-G1 lists first: the attested anchor checks the anchor's identity against the signed release list (R-G3.6)
-  const lists = releaseListStore({ path: join(DATA_DIR, 'release-list.json'), releaseKeys: config.release_keys ?? [], threshold: config.release_threshold ?? 1 });
-  const releases = releasesFrom({ C, P, list: lists.current(), releaseKeys: config.release_keys ?? [], threshold: config.release_threshold ?? 1 });
-  // R-G3.6: the ledger's attested channel; plain anchor only for an http:// URL its guard allows (never in a TEE)
-  const { plainAnchorAllowed } = await import('../../ledger/src/anchor-client.js');
-  const attestedUrl = typeof config.anchor_url === 'string' && config.anchor_url.startsWith('https://');
-  const { anchor, attested } = createAnchorClient({
-    url: config.anchor_url,
-    C,
-    plainAnchorAllowed,
-    identity: attestedUrl ? loadOrCreateAnchorIdentity(join(DATA_DIR, ANCHOR_TLS_DIR), { selfSignedCert: C.selfSignedCert }) : null,
-    quoter,
-    ...(attestedUrl ? productionVerifiers({ C, P, quoteVerifier: await anchorQuoteVerifier(), releases }) : {}),
-  });
-  if (attested) await offerToAnchor({ anchor, doc: lists.current(), counters, log }); // keeps the anchor current; bootstraps one with no list
-  const snapshotKey = await quoter.getKey(C.SNAPSHOT_KEY_PATH);
-  const sink = new C.FileSink(join(DATA_DIR, SNAPSHOT_SINK_DIR));
   const vmBootId = readVmBootId();
   if (!vmBootId) {
     counters.inc('alert', 'vm_boot_id_missing'); // R-B4 (c) never applies on this VM
@@ -317,53 +352,77 @@ async function boot() {
   }
   // Captcha (captcha.js): no provider, no check; the service is called by the gateway with the key of the CVM secret.
   // Its offering is known here, so the ledger prices a captcha with the kind's price (R-CP7) as it does a picture.
+  const search = createSearch({ key: process.env[SEARCH_SECRET_NAME] });
+  if (search && (catalog.has('web-search') || [pics, speech].some((s) => s?.spec?.offering.id === 'web-search') || config.captcha?.offering === 'web-search')) throw new Error('duplicate search offering');
   const puzzleSpec = captchaOf(config, routePrices);
-  const recovery = (reason, head) => recoveryOps({ dir: ledgerDir, sink, key: snapshotKey, anchor, C, reason, ...(head ? { head } : {}) });
   // The ledger refuses to serve (`no_service`): transient reasons are retried (maintenance.js), the others (empty or
   // lost state dir, a disk the anchor does not know, a rollback not approved yet) start maintenance mode: the admin
   // endpoint only, with the recovery ops (runbook 8); nothing else is served.
-  const opened = await openWithRetry(
-    () =>
-      bootLedger({
-        dir: ledgerDir,
-        anchor,
-        snapshots: { sink, key: snapshotKey },
-        vmBootId,
-        catalog: { get: (id) => [pics, speech, { spec: puzzleSpec }].find((x) => x?.spec?.offering.id === id)?.spec.offering ?? catalog.get(id) },
-        providers: fetchStreak.wrap(providers), // The ledger's R-B4 (b) usageRecord calls end a fetch-failure streak
-        bootId: keys.bootId,
-        // Measured config: true only in the first release, so the ledger creates the writer on a fresh anchor (n = 0,
-        // no writer). The ledger refuses genesis on any anchor that already has a writer or a version.
-        genesis: config.ledger_genesis === true,
-        abuseReportKeys, // R-P5: providers' report keys (measured config), checked at boot
-        counters,
-        log,
-      }),
-    { log, counters },
-  );
-  const publishReleaseList = publishWithAnchor({ lists, releases, anchor, counters, log });
-  if (opened.reason) return maintenance({ reason: opened.reason, recovery: recovery(opened.reason), keys, tls, cert, quoter, config, counters, lists, publishReleaseList, anchor, codeSha256 });
-  const { ledger } = opened;
-  nearRule.open(ledger, [providers, pics?.providers, speech?.providers]);
-
-  // Without a mailer login.email.start answers `internal` and creates no code; wallet login works.
+  let writerKey = null;
+  const open = () =>
+    bootLedger({
+      dir: ledgerDir,
+      anchor,
+      snapshots: { sink, key: snapshotKey },
+      vmBootId,
+      catalog: { get: (id) => [pics, speech, search, { spec: puzzleSpec }].find((x) => x?.spec?.offering.id === id)?.spec.offering ?? catalog.get(id) },
+      providers: fetchStreak.wrap(providers), // The ledger's R-B4 (b) usageRecord calls end a fetch-failure streak
+      bootId: keys.bootId,
+      // Measured config: true only in the first release, so the ledger creates the writer on a fresh anchor (n = 0,
+      // no writer). The ledger refuses genesis on any anchor that already has a writer or a version.
+      genesis: config.ledger_genesis === true,
+      abuseReportKeys, // R-P5: providers' report keys (measured config), checked at boot
+      writerKey,
+      counters,
+      log,
+    });
   // R-G8/R-B7 across restarts: recorded outcomes and provider evidence on the encrypted volume (replay-store.js).
   // As many records as memory keeps by bytes (~5.5 KB each: REPLAY_CACHE_MAX_BYTES / 5.5 KB ≈ 48k, ~270 MB, plus one
   // segment), provider evidence as in memory.
-  const replayStore = createReplayStore({ dir: join(DATA_DIR, 'replay'), maxEntries: REPLAY_DISK_ENTRIES, maxEvidenceBytes: EVIDENCE_STORE_MAX_BYTES });
-  // The gateway's own R-P7 refusals in a store of their own: a refusal flood never evicts chat records.
-  // Room for every refusal memory keeps (OWN_REFUSALS_MAX) twice over. Their watermarks are memory only (gateway.js:
-  // boot keys).
-  const ownStore = createReplayStore({ dir: join(DATA_DIR, 'own-refusals'), maxEntries: 2 * OWN_REFUSALS_MAX, maxEvidenceBytes: 0 });
+  const tap = createTap(); // what is written after a copy for the next machine began (handover-files.js)
+  const openStores = () => ({
+    replay: tap.over(createReplayStore({ dir: join(DATA_DIR, 'replay'), maxEntries: REPLAY_DISK_ENTRIES, maxEvidenceBytes: EVIDENCE_STORE_MAX_BYTES }), 'replay'),
+    // The gateway's own R-P7 refusals in a store of their own: a refusal flood never evicts chat records.
+    // Room for every refusal memory keeps (OWN_REFUSALS_MAX) twice over. Their watermarks are memory only (gateway.js:
+    // boot keys).
+    own: tap.over(createReplayStore({ dir: join(DATA_DIR, 'own-refusals'), maxEntries: 2 * OWN_REFUSALS_MAX, maxEvidenceBytes: 0 }), 'own'),
+  });
+  const layers = [providers, pics?.providers, speech?.providers];
+  let opened;
+  let stores;
+  let found; // route id → passed
+  if (fresh) {
+    // R-U7: everything is checked and read before the machine that serves now writes its last version (handover-boot.js)
+    found = await checkRoutes(layers);
+    await taker.all;
+    stores = openStores();
+    for (const k of Object.keys(stores)) stores[k] = readAhead(stores[k]);
+    writerKey = C.newWriterKey();
+    await anchor.connect?.(writerKey.pub).catch(() => {}); // a hello takes a quote and its check: not in the switch
+    opened = await takeOver({ ...(await taker.ready(found)), root: DATA_DIR, dir: ledgerDir, key: snapshotKey, anchor, open, log, counters });
+    if (opened.reason) {
+      taker.fail(opened.reason); // it never serves; the machine before it goes on (R-U9)
+      return opened.refused();
+    }
+    process.off('SIGTERM', leaveAtOnce);
+    for (const [k, pairs] of Object.entries(taker.early(stores))) stores[k].more(pairs);
+  } else opened = await openWithRetry(open, { log, counters });
+  stores ??= openStores();
+  const { replay: replayStore, own: ownStore } = stores;
+  if (opened.reason) return maintenance({ own, openOwnPort: openOwnPortOnce, ownOnly: ownPort && OWN_PORT_ONLY.has(opened.reason), reason: opened.reason, recovery: recovery(opened.reason), keys, tls, cert, quoter, config, counters, lists, publishReleaseList, anchor, codeSha256 });
+  const { ledger } = opened;
+  nearRule.open(ledger, layers);
+
   // R-C3: per-route speed from real traffic (7 days, content-free counts), kept across restarts on the encrypted disk
   const routeSpeed = createRouteSpeed({ path: join(DATA_DIR, 'route-speed.json') });
-  setInterval(() => {
+  const saveSpeed = () => {
     try {
       routeSpeed.save();
     } catch {
       log('route_speed_save_failed', {});
     }
-  }, 10 * 60_000).unref();
+  };
+  setInterval(saveSpeed, 10 * 60_000).unref();
   // Crypto top-ups (R-B8): null unless the measured config names the payment service and its secret is set
   const topup = topupOf(config, process.env, {
     ledger,
@@ -373,14 +432,15 @@ async function boot() {
       log('alert', { alert: what });
     },
   });
-  const pictures = pics?.spec ? createPictures({ ...pics, ledger }) : null;
-  const dictation = speech?.spec ? createDictation({ ...speech, ledger }) : null;
+  const pictures = pics?.spec ? createPictures({ ...pics, ledger, checked: found }) : null;
+  const dictation = speech?.spec ? createDictation({ ...speech, ledger, checked: found }) : null;
   if (puzzleSpec?.off) {
     counters.inc('alert', 'captcha_off');
     log('alert', { alert: 'captcha_off' }); // as dictation_off, pictures_off: said once at boot, never pages
   }
   const captcha = puzzleSpec && !puzzleSpec.off ? createCaptcha({ spec: puzzleSpec, ledger, key: process.env[CAPTCHA_SECRET_NAME] || null }) : null;
-  const gateway = createGateway({ knownRoutes, trialCosts: config.first_chat === true ? routePrices : null, trialsPerDay: firstChatsPerDay(config), topup, pictures, dictation, captcha, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
+  // Without a mailer login.email.start answers `internal` and creates no code; wallet login works.
+  const gateway = createGateway({ knownRoutes, trialCosts: config.first_chat === true ? routePrices : null, trialsPerDay: firstChatsPerDay(config), topup, pictures, dictation, captcha, search, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
   // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
   const probeTimer = setInterval(() => {
     try {
@@ -428,6 +488,7 @@ async function boot() {
       ...providerOps(providers, pics?.spec ? pics : null, speech?.spec ? speech : null), // R-K1 clearReview, E6/R-P4 banKey: provider-tee's calls (admin.js)
       ...recovery(null, () => ({ n: ledger.n, hash: ledger.committedHash })), // export default: the anchored head; recoveryInfo, snapshotList, snapshotExport (the rest refuse: not_in_maintenance)
       door: (p) => gateway.door(p.closed),
+      handover: (p) => giver.admin(p), // R-U8
       health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: [pics?.providers, speech?.providers], nearRule, captchaOff: puzzleSpec?.off ?? null }),
       publishAcceptedList: (doc) => {
         // a failed write answers internal and the next boot loads the previous stored list (a lower version than
@@ -475,7 +536,13 @@ async function boot() {
     namedCerts: extra.certs,
     namedGroups: plain ? new Map([[plain.name, plain.groups]]) : null,
   });
-  server.listen(PORT, () => log('listening', { port: PORT }));
+  server.listen(PORT, () => {
+    log('listening', { port: PORT });
+    taker.serve({ ledger, takeRecords: gateway.takeRecords });
+    opened.listening?.(); // R-U8 (6): now the machine before this one may stop listening
+  });
+  own.use({ releaseList: () => lists.current(), acceptedList: () => providers.acceptedList?.() ?? null, admin });
+  openOwnPortOnce();
   topup?.start();
   const adminServer = listenAdmin(adminListen, { admin, key: tls.key, cert });
   const certs = createCertManager({
@@ -496,6 +563,30 @@ async function boot() {
   const learnAccount = () => accountClient.account().then((url) => { acmeAccount = { account_url: url, directory: config.tls.acme_directory }; }, () => setTimeout(learnAccount, 3_600_000).unref());
   learnAccount();
   extra.start((name, pem) => server.updateNamedCert(name, pem));
+  const giver = createGiver({
+    root: DATA_DIR,
+    ledger,
+    gateway,
+    topup,
+    tap,
+    taker,
+    connect: (url) => connectNext(url, { ...peer, releaseList: () => lists.current() }),
+    seal: (v) => C.sealVersion(v, snapshotKey),
+    routesUp: routesUp(layers),
+    stopListening: () => server.stopListening(),
+    onMoved: () => { // probes, certificates: the next machine's now
+      clearInterval(probeTimer);
+      gateway.stopProbes();
+      certs.stop();
+      extra.stop();
+    },
+    saveSpeed,
+    log,
+    alert: (what) => {
+      counters.inc('alert', what);
+      log('alert', { alert: what });
+    },
+  });
   const metrics = createMetricsServer(gateway);
   metrics.listen(METRICS_PORT, METRICS_HOST);
 
@@ -506,14 +597,7 @@ async function boot() {
     // gateway.drain() ends with the ledger's drain, which returns only when no reservation is held and the last
     // checkpoint is anchored (section 4 Draining). Exit only after it: an anchor outage keeps the VM up, never
     // exits with a reservation held (the compose's stop_grace_period is the hard bound, then R-B4 at next boot).
-    // R-C3: the route speed bins of this run go to disk before exit (also when the drain fails)
-    const saveSpeed = () => {
-      try {
-        routeSpeed.save();
-      } catch {
-        log('route_speed_save_failed', {});
-      }
-    };
+    // R-C3: the route speed bins of this run go to disk before exit (saveSpeed; also when the drain fails)
     clearInterval(probeTimer);
     gateway.stopProbes();
     try {
@@ -555,22 +639,26 @@ function webOf(root, counters) {
 
 /**
  * Maintenance mode (maintenance.js): the admin endpoint (recovery ops, health) and nothing else, on the same TLS key
- * and port. No metrics listener and no ACME renewal here (runbook 8): the boot certificate serves.
+ * and port and on this machine's own port; only there when another machine may be the one that serves. No metrics
+ * listener and no ACME renewal here (runbook 8): the boot certificate serves.
  */
-function maintenance({ reason, recovery, keys, tls, cert, quoter, config, counters, lists, publishReleaseList, anchor, codeSha256 }) {
+function maintenance({ own, openOwnPort, ownOnly, reason, recovery, keys, tls, cert, quoter, config, counters, lists, publishReleaseList, anchor, codeSha256 }) {
   // publishReleaseList stays open here: a fresh volume holds no list, so the attested anchor cannot be verified and the
   // ledger cannot open; the operator publishes the list (stored + offered to the anchor) and restarts (runbook 8)
   const { admin, gateway } = maintenanceApp({ reason, recovery, counters, tokenSha256: adminTokenSha256(process.env), log, publishReleaseList });
   // the stored release list still serves: ops.mjs --g0-release-key runs G0 against it before sending the token
   const adminListen = adminListenOf(config); // K8: checked at boot already
   const handler = createHandler({ gateway, keys, tlsSpki: spkiOfCert(cert), quoter, releaseList: () => lists.current(), acceptedList: () => null, admin: adminListen ? null : admin, codeSha256 });
-  const server = createTlsServer({ key: tls.key, cert, handler, proxyProtocol: config.proxy_protocol === true });
+  own.use({ releaseList: () => lists.current(), admin });
+  openOwnPort();
+  // R-U7: another machine may be serving; then nobody may be sent to this one
+  const server = ownOnly ? null : createTlsServer({ key: tls.key, cert, handler, proxyProtocol: config.proxy_protocol === true });
   const adminServer = listenAdmin(adminListen, { admin, key: tls.key, cert });
-  server.listen(PORT, () => log('listening', { port: PORT })); // the alert maintenance_mode says which mode
+  server?.listen(PORT, () => log('listening', { port: PORT })); // the alert maintenance_mode says which mode
   process.on('SIGTERM', () => {
     anchor?.close?.();
     adminServer?.close();
-    server.close();
+    server?.close();
     process.exit(0);
   });
 }

@@ -31,6 +31,10 @@ export const SIGHT_ALERTS = Object.freeze(['sight_loss', 'sight_off', 'sight_pau
 /** Large request bodies (body-budget.js): no room for one, or it came too slowly. A few addresses can fill the budget for everybody. */
 export const BODY_ALERTS = Object.freeze(['body_busy', 'body_slow']);
 /** Captcha (captcha.js): off since boot (bad config, no key, or no kind above its cost), or the service has no balance or a bad key. They inform, never page. */
+// one machine hands over to the next (R-U8 to R-U11): it has the epoch, or gave it away; it goes on after a hand-over that did not
+// take place; ends that never came, or that the other machine refused
+export const HANDOVER_ALERTS = Object.freeze(['took_over', 'handed_over', 'opened_again', 'update_stopped', 'reports_missing', 'report_refused']);
+export const HANDOVER_PHASES = Object.freeze(['files', 'taking', 'serving', 'failed', 'copying', 'checking', 'ready', 'switching', 'moved', 'empty', 'stopped']); // handover-take.js, handover-give.js
 export const CAPTCHA_ALERTS = Object.freeze(['captcha_off', 'captcha_out']);
 /** Crypto top-ups (topup/topup.js, main.js); health.js says which of them page. */
 export const TOPUP_ALERTS = Object.freeze([
@@ -75,6 +79,8 @@ const COUNTERS = Object.freeze({
   dictation_refused: REASONS, // dictation (dictation.js), apart too; a failure is one of an attempt: the reserve may have answered
   dictation_failure: new Set([...CHAT_REFUSALS, 'late', 'length', 'long_text']),
   dictations_made: null,
+  search_refused: REASONS,
+  searches_made: null,
   captcha_refused: REASONS, // captcha (captcha.js), apart too
   captchas_made: null,
   chat_refusal: new Set(CHAT_REFUSALS), // why a provider call failed before any answer: our own rule, or the provider's HTTP status
@@ -122,6 +128,7 @@ const COUNTERS = Object.freeze({
     ...DICTATION_ALERTS,
     ...SIGHT_ALERTS,
     ...CAPTCHA_ALERTS,
+    ...HANDOVER_ALERTS,
     ...BODY_ALERTS,
     'web_chat_off', // web.js: the image's web chat files were refused at boot (main.js webOf); the API serves without it
     // provider-tee, stack outage drill: were counted as dropped_field
@@ -182,6 +189,7 @@ const EVENTS = new Set([
   'drained',
   'door_closed', // the operator's door before an update (gateway.js door)
   'door_opened',
+  'handover', // one machine hands over to the next: how far it is
   'boot_refused',
   'alert',
   'internal_error',
@@ -198,6 +206,7 @@ const FIELD_ENUMS = Object.freeze({
   admin_op: new Set(ADMIN_OPS),
   admin_result: new Set(ADMIN_RESULTS),
   code_check: new Set(['staging']),
+  handover: new Set(HANDOVER_PHASES),
   phase: new Set(['open', 'auth', 'reserve', 'route', 'verify', 'forward', 'stream', 'settle', 'boot', 'drain', 'admin_listen']),
 });
 // R-P3: a measurement admitted by a release rule is logged with its public release; only with that alert, strict shapes

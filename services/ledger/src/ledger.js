@@ -21,9 +21,10 @@ import { readRestoreMarker, clearRestoreMarker, RESTORE_MARKER, RESTORE_MARKER_T
 import { NO_CHARGES, addTotals, chargedOf, countCharge, heldOf, proveTotals, recentOf, wellFormed } from './usage-totals.js';
 import { canonicalWithParts, changedAccounts, sealNote } from './snapshots.js';
 import { LedgerError, SimulatedCrash } from './errors.js';
+import { elsewhere, openReport, signReport } from './handover.js';
 import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, plausibleUsage, isCount, isAmount, inputBound, answerLength } from './money.js';
 import { isSightCount, setSightIn, sightAsAllIn, sightCharge, sightOffIn, switchOffAfterLoss } from './sight.js';
-import { trialOf, trialView, trialPrice, fitTrial, holdTrial, finishTrial } from './trial.js';
+import { trialOf, trialView, trialPrice, fitTrial, fitPiece, holdTrial, finishTrial, ratesOf, takeRates } from './trial.js';
 import * as B from './bonus.js';
 import * as C from './constants.js';
 import * as A from './accounts.js';
@@ -121,17 +122,18 @@ export function emptyState() {
     tail_factors: {}, // route_id → R-B4 (c) tail factor permille, raised by R-B6
     refusals: {}, // request_id → refused-at-reserve record (R-B7), kept for the replay window only
     usage_totals: { n: 0, done: true, accounts: Object.create(null) }, // totals of the charged requests (usage-totals.js)
+    // handed: { [writer_pub]: { at, until } }, only once a machine has handed the ledger over (handover.js); a reservation it held then has `with: writer_pub`
     losses: [], // { request_id, offering_id, amount, out_of_range?, amount_exact? (decimal string), at }   (I4); of a request with pictures also { sight: true, route_id, account_id, seen? }
   };
 }
 
 /** What is sold by the piece and not by tokens: kind of offering → the field that counts it. */
-const PIECES = Object.freeze({ image: 'images', speech: 'dictations', captcha: 'captchas' });
-const pieceOf = (r) => (r.images ? 'images' : r.dictations ? 'dictations' : r.captchas ? 'captchas' : null);
+const PIECES = Object.freeze({ image: 'images', speech: 'dictations', captcha: 'captchas', search: 'searches' });
+const pieceOf = (r) => (r.images ? 'images' : r.dictations ? 'dictations' : r.captchas ? 'captchas' : r.searches ? 'searches' : null);
 
 /** R-B7 settlement content; shape of idyl-protocol v0 frames.js SETTLEMENT_FIELDS. */
 function settlementOf(rec) {
-  const out = { request_id: rec.request_id, charge: rec.amount, quota_after: 0, balance_after: rec.balance_after, proof: rec.proof, usage: { tokens_in: rec.tokens_in, tokens_out: rec.tokens_out, source: rec.usage_source, ...(rec.tokens_cached > 0 ? { tokens_cached: rec.tokens_cached } : {}), ...(rec.images > 0 ? { images: rec.images } : {}), ...(rec.dictations > 0 ? { dictations: rec.dictations } : {}), ...(rec.captchas > 0 ? { captchas: rec.captchas } : {}) } };
+  const out = { request_id: rec.request_id, charge: rec.amount, quota_after: 0, balance_after: rec.balance_after, proof: rec.proof, usage: { tokens_in: rec.tokens_in, tokens_out: rec.tokens_out, source: rec.usage_source, ...(rec.tokens_cached > 0 ? { tokens_cached: rec.tokens_cached } : {}), ...(rec.images > 0 ? { images: rec.images } : {}), ...(rec.dictations > 0 ? { dictations: rec.dictations } : {}), ...(rec.captchas > 0 ? { captchas: rec.captchas } : {}), ...(rec.searches > 0 ? { searches: rec.searches } : {}) } };
   if (rec.task_after) out.task = { ...rec.task_after }; // the agent task after this charge (R-A2)
   return out;
 }
@@ -172,14 +174,14 @@ const keyView = (s, k, now) => ({ id: k.id, label: k.label, created_at: k.create
 const taskSnapshot = (t) => (t ? { task_id: t.task_id, budget_cap: t.budget_cap, spent: t.spent, held: t.held } : undefined);
 
 export class Ledger {
-  constructor({ dir, anchor, catalog, providers = null, bootId, vmBootId = readVmBootId(), now = Date.now, genesis = false, onAlert = () => {}, faults = {}, signinDomain = 'idylnetwork.com', abuseReportKeys = {}, abuseReportsPerProvider = C.ABUSE_REPORTS_PER_PROVIDER, snapshots = null, archive = {}, checkpointIntervalMs = C.CHECKPOINT_INTERVAL_MS, journalIntervalMs = C.JOURNAL_INTERVAL_MS, anchorRetryMs = C.ANCHOR_RETRY_MS, recoveryRecheckMs = C.RECOVERY_RECHECK_MS, headCheckMs = C.HEAD_CHECK_MS, totalsRetryMs = C.TOTALS_RETRY_MS, totalsDayMs = C.TOTALS_DAY_MS }) {
+  constructor({ dir, anchor, catalog, providers = null, bootId, vmBootId = readVmBootId(), now = Date.now, genesis = false, writerKey = null, onAlert = () => {}, faults = {}, signinDomain = 'idylnetwork.com', abuseReportKeys = {}, abuseReportsPerProvider = C.ABUSE_REPORTS_PER_PROVIDER, snapshots = null, archive = {}, checkpointIntervalMs = C.CHECKPOINT_INTERVAL_MS, journalIntervalMs = C.JOURNAL_INTERVAL_MS, anchorRetryMs = C.ANCHOR_RETRY_MS, recoveryRecheckMs = C.RECOVERY_RECHECK_MS, headCheckMs = C.HEAD_CHECK_MS, totalsRetryMs = C.TOTALS_RETRY_MS, totalsDayMs = C.TOTALS_DAY_MS }) {
     if (!dir || !anchor || !catalog) throw new TypeError('dir, anchor and catalog are required');
     if (typeof bootId !== 'string' || !bootId) throw new TypeError('bootId (the VM boot id) is required');
     // R-B4 (c) "only the process died, the VM lived": keyed on the VM's boot id (the kernel's, same for every
     // process of one VM boot), not on the gateway's per-process boot id (the gateway makes new R-G2 keys at each
     // start).
     if (vmBootId !== null && (typeof vmBootId !== 'string' || !vmBootId)) throw new TypeError('vmBootId: string or null');
-    Object.assign(this, { dir, anchor, catalog, providers, bootId, vmBootId: vmBootId ?? null, now, genesis, onAlert, faults, signinDomain });
+    Object.assign(this, { dir, anchor, catalog, providers, bootId, vmBootId: vmBootId ?? null, now, genesis, writerKey, onAlert, faults, signinDomain });
     // R-P5: each provider's pre-agreed report key(s), ed25519 public hex (an array during a key change)
     this.abuseReportKeys = abuseReportKeysOf(abuseReportKeys);
     if (!Number.isSafeInteger(abuseReportsPerProvider) || abuseReportsPerProvider < 1) throw new TypeError('abuseReportsPerProvider ≥ 1');
@@ -213,6 +215,8 @@ export class Ledger {
     this.timeMatchUnsafe = new Set(); // R-B4 (b) time-matched requests that can never be matched safely (cache)
     this.fenced = null; // reason, once fenced: nothing more is written or admitted (I6, I13)
     this.halted = false; // simulated crash (tests)
+    this.handing = null; // from the last version on (handOff): nothing changes the state any more, ends become reports (R-U8, R-U10)
+    this.onReport = null; // called with a request_id: a report waits to be sent
     this.draining = false;
     this.anchorDown = false;
     this.snapshotDown = false; // Policy (12): the sink failed; handled like R-G3.5, alerted on its own
@@ -323,7 +327,7 @@ export class Ledger {
     if (!writer) {
       if (restored && !restoreOk) throw noService('restore_not_anchor_head');
       if (!restoreOk && (!this.genesis || head.n !== 0 || head.writer_pub || committed || pending)) throw noService('no_writer_key');
-      writer = newWriterKey();
+      writer = this.writerKey ?? newWriterKey(); // writerKey: made before the switch, so that the anchor knows this machine already (R-U8)
       this.disk.writeWriter(writer); // durable before the anchor learns the key, so a crash cannot lose it
     }
     this.writer = writer;
@@ -343,7 +347,7 @@ export class Ledger {
         throw noService('takeover_failed');
       }
       if (restored) {
-        this.#emit({ type: 'restored_from_snapshot', n: head.n, epoch: head.epoch });
+        this.#emit({ type: restored.kind === 'handed' ? 'took_over' : 'restored_from_snapshot', n: head.n, epoch: head.epoch });
         restoreCtx = { kind: 'head', snapshot_at: null, restored_at: restoredAt };
       }
     }
@@ -391,6 +395,10 @@ export class Ledger {
       await this.#anchored(seq);
     }
     await this.#recoverOrphans(restoreCtx); // R-B4 (policy (14) for a restored snapshot's held reservations)
+    // R-U9: this machine wrote a last version and started again before anybody took it over. A version of its own comes
+    // first, so that no copy of the last one is the newest any more; refused, somebody has taken over, and this one does not serve.
+    if (this.working.handed?.[writer.pub]) await this.#anchored(this.#mutate((s) => this.#takeMarksOff(s)).seq);
+    await this.#giveUp();
     if (restoreCtx) {
       this.#fault('before_restore_marker_clear');
       clearRestoreMarker(this.dir); // durable (dir fsync) before serving
@@ -478,7 +486,7 @@ export class Ledger {
         if (!batch.length) break;
         await this.archive.append(batch);
         this.#fault('after_archive_write');
-        if (this.halted || this.fenced || this.closed || !this.serving) break;
+        if (this.halted || this.fenced || this.closed || this.handing || !this.serving) break;
         const { result: removed } = this.#mutate((s) => {
           let n = 0;
           for (const r of batch) {
@@ -520,7 +528,7 @@ export class Ledger {
 
   /** I6: a serving ledger still holds the epoch, also with no traffic; lost → fenced. Unreachable → R-G3.5. */
   async checkHead() {
-    if (this.halted || this.fenced || !this.serving) return;
+    if (this.halted || this.fenced || this.handing || !this.serving) return;
     let head;
     try {
       head = await this.anchor.head();
@@ -528,7 +536,7 @@ export class Ledger {
       this.#anchorFailed();
       return;
     }
-    if (this.halted || this.fenced) return;
+    if (this.halted || this.fenced || this.handing) return;
     if (head.writer_pub !== this.writer.pub || head.epoch !== this.epoch) return this.#fence('epoch_lost');
     // I6: the anchor's version must be ours (or the one we have in flight); a newer one means another writer
     const ours = (head.n === this.n && head.hash === this.committedHash) || (head.n < this.n) || (this.inflight && head.n === this.inflight.n && head.hash === this.inflight.hash);
@@ -563,7 +571,7 @@ export class Ledger {
 
   #every(ms, fn) {
     const t = setInterval(() => {
-      if (this.halted || this.fenced) return;
+      if (this.halted || this.fenced || this.handing) return;
       try {
         fn();
       } catch (e) {
@@ -586,6 +594,7 @@ export class Ledger {
     if (this.halted) throw new LedgerError('halted');
     if (this.closed) throw new LedgerError('closed');
     if (this.fenced) throw new LedgerError('fenced', this.fenced);
+    if (this.handing && !this.handing.writes) throw new LedgerError('handed_over'); // the last version is the last
     const result = fn(this.working);
     const seq = ++this.seq;
     this.#schedule(this.intervals.checkpoint);
@@ -670,6 +679,7 @@ export class Ledger {
         if (ans?.epoch !== this.epoch || ans?.n !== n || ans?.hash !== hash || ans?.writer_pub !== this.writer.pub) throw new AnchorRefused('answer_mismatch');
       } catch (e) {
         if (this.halted) return;
+        if (e instanceof AnchorRefused && this.handing?.opening) return this.#handedOver(); // R-U9: the next one was faster
         if (e instanceof AnchorRefused) return this.#fence(`anchor_${e.code}`); // I13: another writer holds the epoch
         this.#anchorFailed();
         return;
@@ -759,6 +769,7 @@ export class Ledger {
     if (this.fenced) throw new LedgerError('fenced', this.fenced);
     if (!this.serving) throw new LedgerError('no_service');
     if (this.draining) throw new LedgerError('draining');
+    if (this.handing) throw new LedgerError('handed_over');
     if (this.anchorDown || this.snapshotDown) throw new LedgerError('anchor_unavailable'); // R-G3.5 (sink: policy (12))
   }
 
@@ -853,8 +864,11 @@ export class Ledger {
     return { status: 'in_progress' };
   }
 
-  /** `sight`: the request has pictures as input (R-V6): one yes, and nothing about them. `fit`: the answer may be shorter where the money ends (R-B3). */
-  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null, sight = false, fit = null, trial = false, supplier_prices = null } = {}) {
+  /**
+   * `sight`: the request has pictures as input (R-V6): one yes, and nothing about them. `fit`: the answer may be shorter where the money ends (R-B3).
+   * `trial` (R-FC2): paid by the allowance, at `supplier_prices`, or for a piece at `trial_cost`, the most it can cost. `trial_text`: one of the 20 texts.
+   */
+  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null, sight = false, fit = null, trial = false, supplier_prices = null, trial_cost = null, trial_text = true } = {}) {
     if (typeof request_id !== 'string' || !REQUEST_ID.test(request_id)) throw new LedgerError('bad_request', 'request_id');
     id32(account_id, 'account_id');
     if (api_key_id !== null) id32(api_key_id, 'api_key_id');
@@ -872,9 +886,11 @@ export class Ledger {
     const margin = offering ? this.#marginOf(this.working, offering) : 0;
     // R-C1: the price of the route the gateway picked at admission; it stays with the reservation, whatever the catalog says later
     if (admitted !== null && !isPrice(admitted)) throw new LedgerError('bad_request', 'prices');
-    if (typeof trial !== 'boolean' || (!trial && supplier_prices !== null)) throw new LedgerError('bad_request', 'trial');
-    if (trial && (api_key_id !== null || task_id !== null || sight || Object.hasOwn(PIECES, offering?.kind ?? ''))) throw new LedgerError('bad_request', 'trial');
-    const rates = trial ? trialPrice(supplier_prices) : null;
+    const piece = Object.hasOwn(PIECES, offering?.kind ?? '');
+    if (typeof trial !== 'boolean' || typeof trial_text !== 'boolean' || (!trial && (supplier_prices !== null || trial_cost !== null))) throw new LedgerError('bad_request', 'trial');
+    if (trial && (api_key_id !== null || (piece ? supplier_prices !== null || !isAmount(trial_cost) : trial_cost !== null))) throw new LedgerError('bad_request', 'trial');
+    const rates = trial && !piece ? trialPrice(supplier_prices) : null;
+    const isText = trial_text && !piece && task_id === null;
     // R-FC2: the user's price is zero. No supplier rate enters the durable record.
     const from = trial ? { price_in: 0, price_out: 0 } : admitted ?? offering;
     const prices = offering ? { price_in: from.price_in, price_out: from.price_out, ...cachedPriceField(from) } : null;
@@ -906,7 +922,8 @@ export class Ledger {
       // After admission (section 4 "Admitted --> Refused: no funds / agent cap reached"): recorded for R-B7.
       const key = apiKeyOf(s, account_id, api_key_id);
       const keyLeft = keyRoom(s, key, this.now());
-      const sponsor = trial && !this.eventsOf.get(account_id)?.length ? fitTrial(s, acct, rates, input_tokens, maxTokens, margin) : null;
+      const sponsor = !trial || this.eventsOf.get(account_id)?.length ? null
+        : piece ? fitPiece(s, acct, trial_cost, maxTokens) : fitTrial(s, acct, rates, input_tokens, maxTokens, margin, isText);
       if (sponsor) maxTokens = sponsor.tokens;
       if (fit && !trial) {
         const room = roomFor(acct, task, keyLeft);
@@ -957,22 +974,16 @@ export class Ledger {
         started_at: this.now(),
         state: 'held',
       };
-      if (sponsor) holdTrial(acct, s.reservations[request_id], rates, sponsor);
+      if (sponsor) holdTrial(acct, s.reservations[request_id], rates, sponsor, isText);
     });
     if (refusal) {
       try {
         await this.#anchored(seq, { failFast: true }); // R-G3.3: shown only once anchored; anchor down → anchor_unavailable
       } catch (e) {
         // never shown: drop it, so a resend after the anchor returns is decided afresh (anchor_unavailable = nothing admitted)
-        if (e.code === 'anchor_unavailable') {
-          try {
-            this.#mutate((st) => {
-              if (st.refusals?.[request_id]) delete st.refusals[request_id];
-            });
-          } catch {
-            /* fenced or halted meanwhile */
-          }
-        }
+        if (e.code === 'anchor_unavailable') this.#undo((st) => {
+          if (st.refusals?.[request_id]) delete st.refusals[request_id];
+        });
         throw e;
       }
       const err = new LedgerError(refusal);
@@ -985,22 +996,28 @@ export class Ledger {
       if (e.code === 'anchor_unavailable') {
         // R-G3.5 nothing new is admitted; R-G3.3 never acted on: drop the reservation entirely (balance and task
         // held restored, no record), so a resend with the same request_id is decided afresh.
-        try {
-          this.#mutate((st) => {
-            const r = st.reservations[request_id];
-            if (!r || this.journalFile.get(request_id)) return; // already gone, or (cannot happen) forwarded
-            if (r.trial_hold) finishTrial(st.accounts[r.account_id], r, false);
-            st.accounts[r.account_id].balance_usd_micro += r.max_cost;
-            if (r.agent_task_id && st.tasks[r.agent_task_id]) st.tasks[r.agent_task_id].held -= r.max_cost;
-            delete st.reservations[request_id];
-          });
-        } catch {
-          /* fenced or halted meanwhile */
-        }
+        this.#undo((st) => {
+          const r = st.reservations[request_id];
+          if (!r || this.journalFile.get(request_id)) return; // already gone, or (cannot happen) forwarded
+          if (r.trial_hold) finishTrial(st.accounts[r.account_id], r, false);
+          st.accounts[r.account_id].balance_usd_micro += r.max_cost;
+          if (r.agent_task_id && st.tasks[r.agent_task_id]) st.tasks[r.agent_task_id].held -= r.max_cost;
+          delete st.reservations[request_id];
+        });
       }
       throw e;
     }
     return { status: 'reserved', max_cost: cost, max_tokens: maxTokens };
+  }
+
+  /** Takes back what was reserved and never acted on; during a hand-over only once this machine has opened again. */
+  #undo(fn) {
+    if (this.handing) return void this.handing.undo.push(fn);
+    try {
+      this.#mutate(fn);
+    } catch {
+      /* fenced or halted meanwhile */
+    }
   }
 
   /** R-B1 margin of an offering: its own (or the default), raised after losses (I4). */
@@ -1048,6 +1065,7 @@ export class Ledger {
     id32(request_id, 'request_id');
     if (!isPrice(prices) || !isAmount(max_tokens) || !isFit(fit)) throw new LedgerError('bad_request', 'moveOn');
     if (this.halted || this.fenced) throw new LedgerError(this.halted ? 'halted' : 'fenced');
+    if (this.handing) throw new LedgerError('handed_over'); // R-U10: the last version says what was sent; nothing leaves after it
     const res = this.working.reservations[request_id];
     if (!res || this.committed.reservations[request_id]?.state !== 'held') throw new LedgerError('not_reserved');
     if (res.trial_hold || res.moved || pieceOf(res)) throw new LedgerError('already_forwarded'); // R-P1: two routes at most; a recording has its own way (markForwarded)
@@ -1080,6 +1098,7 @@ export class Ledger {
     safeKey(provider, 'provider');
     if (provider_key_id !== null) safeKey(provider_key_id, 'provider_key_id');
     if (this.halted || this.fenced) throw new LedgerError(this.halted ? 'halted' : 'fenced');
+    if (this.handing) throw new LedgerError('handed_over'); // R-U10: as in moveOn
     const anchoredRes = this.committed.reservations[request_id];
     const res = this.working.reservations[request_id];
     if (!res || !anchoredRes || anchoredRes.state !== 'held') throw new LedgerError('not_reserved'); // R-G3.3
@@ -1108,7 +1127,7 @@ export class Ledger {
     const ok = this.journalFile.progress(request_id, { out_tokens, provider_request_id });
     // Policy (14): the first provider_request_id also goes into the anchored forward mark (one mutation per request)
     const f = provider_request_id != null ? this.working.reservations[request_id]?.forwarded : null;
-    if (f && !f.provider_request_id && !this.fenced && !this.closed) {
+    if (f && !f.provider_request_id && !this.fenced && !this.closed && !this.handing) {
       this.#mutate((st) => {
         const g = st.reservations[request_id]?.forwarded;
         if (g && !g.provider_request_id) g.provider_request_id = provider_request_id;
@@ -1152,8 +1171,8 @@ export class Ledger {
     return { usage: used, usage_source, charge, loss, loss_exact: p.out_of_range ? (BigInt(p.exact) - BigInt(charge)).toString() : null };
   }
 
-  #closeReservation(request_id, { outcome, reason = null, forwarded, usage = null, trialLowerBound, trialUnbilled = false, estimate = null, proof = null, provider_request_id = null }) {
-    const j = this.journalFile.get(request_id);
+  #closeReservation(request_id, { outcome, reason = null, forwarded, usage = null, trialLowerBound, trialUnbilled = false, trialCost, estimate = null, proof = null, provider_request_id = null, sent = undefined }) {
+    const j = sent === undefined ? this.journalFile.get(request_id) : sent; // `sent`: what another machine sent (takeReport)
     const { result, seq } = this.#mutate((s) => {
       const res = s.reservations[request_id];
       if (!res) throw new LedgerError('unknown_request');
@@ -1167,7 +1186,7 @@ export class Ledger {
       }
       keyCharge(apiKeyOf(s, res.account_id, res.api_key_id), c.charge, this.now());
       if (c.loss > 0) this.#recordLoss(s, { request_id, offering_id: res.offering_id, loss: c.loss, loss_exact: c.loss_exact, margin_permille: res.margin_permille, price_in: res.price_in, input_tokens: res.input_tokens, sight: res.sight, route_id: j?.route_id ?? null, account_id: res.account_id });
-      const sponsored = res.trial_hold ? finishTrial(acct, res, forwarded, usage, (e) => this.#emit(e), { outcome, proof, trialLowerBound, unbilled: trialUnbilled, estimate, journalOut: j?.out_tokens }) : 0;
+      const sponsored = res.trial_hold ? finishTrial(acct, res, forwarded, usage, (e) => this.#emit(e), { outcome, proof, trialLowerBound, unbilled: trialUnbilled, estimate, journalOut: j?.out_tokens, piece: pieceOf(res) !== null, cost: trialCost }) : 0;
       const prid = provider_request_id ?? j?.provider_request_id ?? null;
       const rec = {
         request_id,
@@ -1227,21 +1246,192 @@ export class Ledger {
     // Section 4/7: a refusal after forwarding is charged what the provider billed (usually 0). The ledger cannot
     // know that: the caller passes it (usage {0, 0} when the provider billed nothing). No guessing on refusals.
     if (opts.outcome === 'refused' && forwarded && !this.working.reservations[request_id]?.trial_hold && !hasCount(opts.usage) && !hasCount(opts.estimate)) throw new LedgerError('bad_request', 'refused after forwarding: usage required');
+    if (this.handing) return this.#report(request_id, opts);
     const { seq } = this.#closeReservation(request_id, { ...opts, forwarded });
     await this.#anchored(seq); // R-G3.5: in flight settles when the anchor answers again
     this.journalFile.settled(request_id); // journal entry removed at settle (R-B4)
     return settlementOf(this.committed.records[request_id]);
   }
 
-  /** R-B2 / R-B3 / R-K1: usage = provider usage or null; estimate = our own count. → R-B7 settlement content. */
-  settle({ request_id, usage = null, trialLowerBound, estimate = null, proof, outcome = 'settled', provider_request_id = null } = {}) {
+  /** trialCost: what of a sponsored piece was really ordered (R-FC4). R-B2 / R-B3 / R-K1: usage = provider usage or null; estimate = our own count. → R-B7 settlement content. */
+  settle({ request_id, usage = null, trialLowerBound, trialCost, estimate = null, proof, outcome = 'settled', provider_request_id = null } = {}) {
     if (!PROOFS.has(proof)) return Promise.reject(new LedgerError('bad_request', 'proof'));
-    return this.#end(request_id, { outcome: outcome === 'unverified' ? 'unverified' : 'settled', usage, trialLowerBound, estimate, proof, provider_request_id });
+    return this.#end(request_id, { outcome: outcome === 'unverified' ? 'unverified' : 'settled', usage, trialLowerBound, trialCost, estimate, proof, provider_request_id });
   }
 
   /** Refused: charge 0 unless forwarded; after forwarding, what the provider billed (R-B0). */
-  refuse({ request_id, reason = 'refused', usage = null, trialLowerBound, trialUnbilled = false, estimate = null } = {}) {
-    return this.#end(request_id, { outcome: 'refused', reason: String(reason).slice(0, 64), usage, trialLowerBound, trialUnbilled, estimate, proof: null });
+  refuse({ request_id, reason = 'refused', usage = null, trialLowerBound, trialUnbilled = false, trialCost, estimate = null } = {}) {
+    return this.#end(request_id, { outcome: 'refused', reason: String(reason).slice(0, 64), usage, trialLowerBound, trialUnbilled, trialCost, estimate, proof: null });
+  }
+
+  // ---------------------------------------------------------------- hand-over to the next machine (R-U8 to R-U11)
+
+  /**
+   * R-U8 (3): the last version. From this tick on nothing changes the state here: what runs is marked as this machine's
+   * and its end becomes a report. → { epoch, n, hash, state, until }, committed, so it is the anchor's head. It throws when
+   * the anchor does not answer; then openAgain() is the only way on.
+   */
+  async handOff() {
+    if (this.handing) throw new LedgerError('handed_over');
+    this.#admitting();
+    const at = this.now();
+    const until = at + C.HANDOVER_ANSWERS_MS;
+    const { pub } = this.writer;
+    const { seq } = this.#mutate((s) => {
+      s.handed = { ...s.handed, [pub]: { at, until } };
+      for (const r of Object.values(s.reservations)) if (!elsewhere(s, r, pub)) r.with = pub;
+    });
+    this.handing = { seq, at, until, reports: new Map(), undo: [], opening: null, writes: false, moved: false };
+    await this.#anchored(seq, { failFast: true });
+    const v = this.disk.read('committed');
+    if (v?.n !== this.n || v.hash !== this.committedHash) throw new LedgerError('internal', 'the last version is not on the disk');
+    return { ...v, until };
+  }
+
+  /** The marks of this machine's own hand-over, taken off: what it held is its own again. */
+  #takeMarksOff(s) {
+    const { pub } = this.writer;
+    delete s.handed[pub];
+    for (const r of Object.values(s.reservations)) if (r.with === pub) delete r.with;
+  }
+
+  /** R-U9: only the anchor says who goes on. → true when another machine has the epoch; throws when there is no answer. */
+  async handedOver() {
+    if (!this.handing) return false;
+    if (!this.handing.moved && (await this.anchor.head()).writer_pub !== this.writer.pub) this.#handedOver();
+    return this.handing.moved;
+  }
+
+  #handedOver() {
+    const h = this.handing;
+    if (h.moved) return;
+    h.moved = true;
+    this.disk.discardPending();
+    this.inflight = null;
+    this.seq = this.committedSeq; // nothing more to write
+    for (const w of this.waiters) w.reject(new LedgerError('handed_over'));
+    this.waiters = [];
+    this.#emit({ type: 'handed_over', held: Object.keys(this.committed.reservations).length });
+  }
+
+  /**
+   * R-U9: this machine goes on. It writes a version of its own first, so that no copy of the last version is the newest
+   * any more; the anchor decides between that and a takeover. → true: it serves again, and the ends that came meanwhile are
+   * settled here; false: another machine has the epoch. Throws while the anchor does not answer: ask again.
+   */
+  async openAgain() {
+    const h = this.handing;
+    if (!h) return true;
+    if (await this.handedOver()) return false;
+    try {
+      h.opening ??= (async () => {
+        await this.#anchored(h.seq); // the last version itself, if the answer to it was lost
+        h.writes = true; // this one version
+        const { seq } = this.#mutate((s) => {
+          this.#takeMarksOff(s);
+          for (const fn of h.undo) fn(s);
+        });
+        h.writes = false;
+        await this.#anchored(seq);
+      })();
+      await h.opening;
+    } catch (e) {
+      h.opening = null;
+      if (h.moved) return false;
+      throw e;
+    }
+    if (this.handing !== h) return true; // asked twice
+    this.handing = null;
+    this.#emit({ type: 'opened_again' });
+    this.totalsFilled = this.totalsFilled.then(() => { // stopped by the hand-over: counted again, as at a start
+      if (this.working.usage_totals.done) return undefined;
+      this.#openTotals(-1);
+      return this.#fillTotals();
+    });
+    for (const [request_id, r] of h.reports) this.#end(request_id, r.opts).then(r.resolve, r.reject);
+    return true;
+  }
+
+  /** R-U10: an end after the last version. Resolves with the settlement once the machine that has the epoch has charged it. */
+  #report(request_id, opts) {
+    const { reports } = this.handing;
+    const known = reports.get(request_id);
+    if (known) return known.promise;
+    if (!this.committed.reservations[request_id]) throw new LedgerError('unknown_request');
+    const j = this.journalFile.get(request_id);
+    const r = { opts, ...signReport(this.writer, { v: 1, request_id, end: opts, out_tokens: j?.out_tokens ?? 0, provider_request_id: j?.provider_request_id ?? null, trial_prices: ratesOf(this.working.reservations[request_id]) }) };
+    r.promise = new Promise((resolve, reject) => Object.assign(r, { resolve, reject }));
+    r.promise.catch(() => {}); // said where it is awaited
+    reports.set(request_id, r);
+    this.onReport?.(request_id);
+    return r.promise;
+  }
+
+  /** The reports still without an answer: [{ request_id, report, by, sig }]. */
+  reports() {
+    return [...(this.handing?.reports ?? [])].map(([request_id, { report, by, sig }]) => ({ request_id, report, by, sig }));
+  }
+
+  /** The answer to a report has come: only now the person is told (R-U10). */
+  reportTaken(request_id, settlement) {
+    const r = this.handing?.reports.get(request_id);
+    if (!r) return;
+    this.handing.reports.delete(request_id);
+    this.journalFile.settled(request_id);
+    r.resolve(settlement);
+  }
+
+  /** The other machine will never take this report: the request ends without a settlement here. */
+  reportRefused(request_id, code) {
+    const r = this.handing?.reports.get(request_id);
+    if (!r) return;
+    this.handing.reports.delete(request_id);
+    r.reject(new LedgerError(code));
+  }
+
+  /**
+   * R-U10, on the machine that has the epoch: another machine says how an answer ended. Charged once: a report that comes
+   * twice, or after R-B4 has settled the reservation, changes nothing and gets the settlement that stands. Whether it was sent
+   * at all, and by which route, is what the last version says, not the report. → { settlement, taken }
+   */
+  async takeReport(given) {
+    if (this.handing) throw new LedgerError('handed_over'); // it goes to the next one
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError('no_service');
+    const body = openReport(given);
+    if (!body || !this.working.handed?.[given.by]) throw new LedgerError('bad_request', 'report');
+    const request_id = id32(body.request_id, 'request_id');
+    const res = this.working.reservations[request_id];
+    if (res && res.with !== given.by) throw new LedgerError('bad_request', 'report'); // not one of its answers
+    if (!res) {
+      const done = this.working.records[request_id];
+      if (done) await this.#anchored(this.seq);
+      const rec = done ? this.committed.records[request_id] : this.archive?.get(request_id);
+      if (!rec) throw new LedgerError('unknown_request');
+      return { settlement: settlementOf(rec), taken: false };
+    }
+    const { end = {} } = body;
+    const f = res.forwarded ?? null;
+    const sent = f && { ...f, out_tokens: isCount(body.out_tokens) ? body.out_tokens : 0, provider_request_id: f.provider_request_id ?? provId(body.provider_request_id) };
+    takeRates(res, body.trial_prices);
+    const outcome = ['settled', 'unverified', 'refused'].includes(end.outcome) ? end.outcome : 'settled';
+    const { seq } = this.#closeReservation(request_id, { ...end, outcome, reason: end.reason == null ? null : String(end.reason).slice(0, 64), provider_request_id: provId(end.provider_request_id), forwarded: !!f, sent });
+    await this.#anchored(seq);
+    return { settlement: settlementOf(this.committed.records[request_id]), taken: true };
+  }
+
+  /** R-U10: the time of another machine is over and no report came: R-B4 (a) for what it never sent, else (b), else (d). */
+  async #giveUp() {
+    const { handed } = this.working;
+    if (!handed) return;
+    const over = (pub) => this.now() >= handed[pub].until;
+    const all = Object.values(this.working.reservations);
+    const lost = all.filter((r) => elsewhere(this.working, r, this.writer.pub) && over(r.with));
+    if (lost.length) {
+      this.#emit({ type: 'reports_missing', count: lost.length });
+      await this.#settleOrphans(lost, null, { reported: true });
+    }
+    const old = Object.keys(handed).filter((pub) => pub !== this.writer.pub && this.now() >= handed[pub].until + C.HANDOVER_ANSWERS_MS && !all.some((r) => r.with === pub));
+    if (old.length) this.#mutate((s) => { for (const pub of old) delete s.handed[pub]; });
   }
 
   /** R-B7: a client that missed the settlement frame asks by request_id. Anchored view only. */
@@ -1258,7 +1448,8 @@ export class Ledger {
     this.draining = true; // admits nothing new
     for (;;) {
       if (this.fenced || this.halted) throw new LedgerError(this.fenced ? 'fenced' : 'halted');
-      if (Object.keys(this.working.reservations).length === 0 && this.committedSeq === this.seq && !this.inflight) break;
+      const own = Object.values(this.working.reservations).filter((r) => !elsewhere(this.working, r, this.writer.pub));
+      if (this.handing ? this.handing.reports.size === 0 : own.length === 0 && this.committedSeq === this.seq && !this.inflight) break;
       if (this.seq !== this.committedSeq) await this.#anchored(this.seq).catch(() => {});
       else await new Promise((r) => setTimeout(r, pollMs));
     }
@@ -1436,17 +1627,22 @@ export class Ledger {
    * (c) is allowed on a restore although the VM died: the decision names it for restores.
    */
   async #recoverOrphans(restoreCtx = null) {
-    const held = Object.values(this.working.reservations);
-    if (!held.length) {
-      this.journalFile.compact(new Set());
-      return;
+    // R-U10: what runs on the machine before this one is not an orphan: that machine reports how it ended
+    const held = Object.values(this.working.reservations).filter((r) => !elsewhere(this.working, r, this.writer.pub));
+    if (held.length) {
+      this.#emit({ type: 'restart_with_held_reservations', count: held.length });
+      await this.#settleOrphans(held, restoreCtx);
     }
-    this.#emit({ type: 'restart_with_held_reservations', count: held.length });
+    this.journalFile.compact(new Set());
+  }
+
+  /** `reported`: the answers of another machine that never reported them; the last version says which of them were sent. */
+  async #settleOrphans(held, restoreCtx, { reported = false } = {}) {
     const decided = [];
     for (const res of held) {
       const j = this.journalFile.get(res.request_id);
       // Policy (14): without a journal entry on a restored VM, the anchored forward mark stands in for it
-      const f = !j && restoreCtx ? (res.forwarded ?? null) : null;
+      const f = !j && (restoreCtx || reported) ? (res.forwarded ?? null) : null;
       const unknown = !j && !!restoreCtx && !f; // restored, no mark: forwarded or not is unknown
       const info = {
         request_id: res.request_id,
@@ -1485,6 +1681,7 @@ export class Ledger {
     const { seq } = this.#mutate((s) => {
       for (const info of decided) {
         const res = s.reservations[info.request_id];
+        if (!res) continue; // its report came while the provider was asked
         const acct = s.accounts[res.account_id];
         const task = res.agent_task_id ? s.tasks[res.agent_task_id] : null;
         // charged in full on boot (usage_source = reservation)
@@ -1534,7 +1731,6 @@ export class Ledger {
       }
     });
     await this.#anchored(seq); // R-G3.3: the recovery is anchored before anything is served
-    this.journalFile.compact(new Set());
   }
 
   /** R-B4: (a) never forwarded → all; (b) provider record → exactly that; (c) VM lived → journal bound; (d) at most the usual length. */
@@ -1603,6 +1799,7 @@ export class Ledger {
   /** Pending R-B4 (b) recoveries: ask the provider again; past the window fall to (c) or (d). */
   async recoverTick() {
     if (!this.serving) return;
+    await this.#giveUp();
     for (const [request_id, r] of Object.entries(this.working.recoveries)) {
       // entries recorded before forwarded_at/provider_key_id were kept: both are exact from the deadline and record
       const j = { ...r, forwarded_at: r.forwarded_at ?? r.deadline - C.PROVIDER_RECORD_WINDOW_MS, provider_key_id: r.provider_key_id ?? this.working.records[request_id]?.provider_key_id ?? null };
@@ -2583,7 +2780,7 @@ export class Ledger {
     return {
       entries: page.map((r) => ({
         request_id: r.request_id, offering_id: r.offering_id ?? null, started_at: r.started_at, finished_at: r.finished_at,
-        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, ...(r.images > 0 ? { images: r.images } : {}), ...(r.dictations > 0 ? { dictations: r.dictations } : {}), ...(r.captchas > 0 ? { captchas: r.captchas } : {}), amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
+        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, ...(r.images > 0 ? { images: r.images } : {}), ...(r.dictations > 0 ? { dictations: r.dictations } : {}), ...(r.captchas > 0 ? { captchas: r.captchas } : {}), ...(r.searches > 0 ? { searches: r.searches } : {}), amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
         refund_pending: r.refund_rule === 'pending',
       })),
       next,
@@ -2641,7 +2838,7 @@ export class Ledger {
    */
   async #fillTotals() {
     if (this.working.usage_totals.done) return;
-    const stopped = () => this.halted || this.fenced || this.closed || !this.serving; // the next start counts again
+    const stopped = () => this.halted || this.fenced || this.closed || this.handing || !this.serving; // the next start counts again
     const old = { accounts: Object.create(null) };
     try {
       let left = null; // days not read yet; null: not even listed
@@ -2821,6 +3018,7 @@ export class Ledger {
     this.closed = true; // no further mutation or checkpoint is scheduled
     for (const w of this.waiters) w.reject(new LedgerError('closed')); // not anchored: R-B4 recovers it at boot
     this.waiters = [];
+    for (const r of this.handing?.reports.values() ?? []) r.reject(new LedgerError('closed')); // no report: the other machine settles it when the time is over
     this.#stopTimers();
     if (!this.halted) this.journalFile?.close();
   }

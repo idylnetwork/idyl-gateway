@@ -142,6 +142,11 @@ export const PROMPT_TOO_LONG = (max) => `A picture’s description can have ${ma
 export const PICTURE_MAKING = Object.freeze({ doing: 'Creating a picture', late: 'This one takes a while. Still connected.', stopping: 'Stopping' });
 /** Why there is no picture. p: a picture of a reply that is not done. */
 export const noPictureText = (p) => {
+  if (p.trial) { // nothing of it is ever charged
+    if (p.state === 'stopped') return 'Picture stopped.';
+    if (p.unsure) return 'The connection broke before the picture arrived.';
+    if (p.error === 'no_funds') return 'No picture. The rest of your trial does not cover one. You can still chat, or top up.';
+  }
   if (p.charge > 0) return p.stoppedBy === 'user' ? 'Picture stopped. It was already being made, so it is charged.' : 'The picture did not arrive complete.';
   if (p.state === 'stopped') return p.unsure ? 'Picture stopped. If it was already being made, it is still charged.' : 'Picture stopped. Not charged.';
   if (p.unsure) return 'The connection broke before the picture arrived. If it was already being made, it is still charged.';
@@ -215,8 +220,11 @@ export const SIGHT_WHY = Object.freeze({
   bytes: 'The pictures of this message are too large together.',
   room: 'The text and the pictures are too large together.',
 });
+export const NEEDS_BALANCE = 'Top up to use this model.';
+/** R-FC5: what is there of the answer stays. */
+const NO_TRIAL_LEFT = 'The rest of your trial does not cover this. A shorter chat or a cheaper model may still work.';
 /** The same for an answer: an outside provider has no enclave that could fail its check. */
-export const replyRefusal = (m) => (m.why ? `${SIGHT_WHY[m.why] ?? UNREADABLE} Nothing was sent, and nothing was charged.` : m.open && m.error === 'provider_check_failed' ? 'This model’s provider could not be reached safely, so nothing was forwarded. You were not charged.' : refusalText(m.error));
+export const replyRefusal = (m) => (m.why ? `${SIGHT_WHY[m.why] ?? UNREADABLE} Nothing was sent, and nothing was charged.` : m.trial && m.error === 'no_funds' ? NO_TRIAL_LEFT : m.open && m.error === 'provider_check_failed' ? 'This model’s provider could not be reached safely, so nothing was forwarded. You were not charged.' : refusalText(m.error));
 /** After Stop; a model that is billed to its end says so (R-O9). */
 export const stoppedText = (m) => OPEN_STOPPED[m.chargedWhole] ?? 'Stopped.';
 

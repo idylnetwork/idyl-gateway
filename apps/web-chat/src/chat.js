@@ -23,7 +23,7 @@ import { checkSight } from '../../../packages/idyl-protocol/src/sight.js';
 import { bytesOf } from '../../../packages/idyl-files/src/bytes.js';
 import { LOOKS_IN_ANSWER } from '../../../packages/idyl-files/src/limits.js';
 import { definitions, isFileTool, lookLine } from '../../../packages/idyl-files/src/tools.js';
-import { plainHistory, trialModel, trialRefused } from './trial.js';
+import { plainHistory, trialModel, trialRefused, trialHas, trialMore } from './trial.js';
 import { isOpen } from './model-info.js';
 import { TOOL_NAME, SYSTEM_TEXT, TOOL_RESULT, pictureMode, pictureTool, pictureArgs, resultFor, addToolCalls, cleanCalls, stepMessages, earlierAnswer, earlierPictures, madeIn } from './pictures.js';
 import { SEE_TEXT, contentOf, fits, going, seesNow } from './sight.js';
@@ -199,20 +199,20 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
   const isWhole = ({ end, thrown }, signal) => Boolean(end.final && end.settlement && !end.error && !thrown && !signal?.aborted);
 
   /** One picture the model asked for → what the model is told of it. */
-  async function draw({ conv, cred, reply, args, images, signal, onPicture, beforePicture, keepPicture }) {
-    const pic = { id: newId(), state: 'making', prompt: args.prompt, size: args.size, at: reply.content.length, startedAt: now(), price: images.price_image };
+  async function draw({ conv, cred, reply, args, images, trial = null, signal, onPicture, beforePicture, keepPicture }) {
+    const pic = { id: newId(), state: 'making', prompt: args.prompt, size: args.size, at: reply.content.length, startedAt: now(), price: images.price_image, ...(trial ? { trial: true } : {}) };
     (reply.pictures ??= []).push(pic);
     onPicture(reply);
-    if (!conv.taskId) await taskFor(conv, cred).catch(() => { /* asked for again below, and said there */ }); // kept with the conversation: another tab uses the same one, under the same cap
+    if (!trial && !conv.taskId) await taskFor(conv, cred).catch(() => { /* asked for again below, and said there */ }); // kept with the conversation: another tab uses the same one, under the same cap
     await beforePicture(reply);
     let whole = null;
     let parts;
     const r = await request(conv, cred, signal, (task_id) => {
-      const it = gateway.image({ offering: images.offering, prompt: args.prompt, size: args.size, task_id, max_price: images.price_image }, { credential: cred, signal });
+      const it = gateway.image({ offering: images.offering, prompt: args.prompt, size: args.size, ...(trial ? { trial: true } : { task_id }), max_price: images.price_image }, { credential: cred, signal });
       pic.requestId = it.requestId;
       parts = createPictureAssembler();
       return it;
-    }, (it, end) => readFrames(it, end, () => {}, () => {}, (d) => parts.push(d)));
+    }, (it, end) => readFrames(it, end, () => {}, () => {}, (d) => parts.push(d)), Boolean(trial));
     if (r.end) settle(conv, reply, r.end.settlement);
     // Asked for and nothing heard of its charge: it may have been made, and is paid then. The balance says it.
     const unsure = Boolean(r.end && !r.end.settlement && !r.end.error && !/^g0_|^(draining|busy|bad_envelope)$/.test(String(r.thrown?.code ?? '')));
@@ -229,7 +229,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       const paid = r.end?.settlement?.charge > 0;
       const code = r.refused ?? (paid ? 'lost' : r.end.error || (unsure ? 'lost' : r.thrown?.code) || 'internal');
       Object.assign(pic, { state: signal?.aborted ? 'stopped' : 'failed', error: code, ...(paid ? { charge: r.end.settlement.charge } : {}) });
-      said = resultFor(code);
+      said = resultFor(code, trial);
     }
     onPicture(reply);
     return said;
@@ -239,7 +239,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
    * The picture model picked by the person: the message is the prompt, as it is and alone; the answer is one picture. What was refused
    * at no charge is an error of the message, as with a chat model.
    */
-  async function sendPicture({ conv, text, size, images, shown = [], beforeSight = async () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
+  async function sendPicture({ conv, text, size, images, trial = null, shown = [], beforeSight = async () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
@@ -248,8 +248,9 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     const reply = { id: newId(), role: 'assistant', content: '', offering: images.offering, direct: true, pending: true, at: now() };
     conv.messages.push(reply);
     try {
+      if (trial && (cred.kind !== 'session' || !trialHas(trial, 'pictures'))) return fail(reply, 'no_funds', true);
       if (shown.length) await beforeSight(reply); // they stay with the message; this model gets its text alone
-      await draw({ conv, cred, reply, args: { prompt: text, size: images.sizes.includes(size) ? size : images.sizes[0] }, images, signal, onPicture, beforePicture, keepPicture });
+      await draw({ conv, cred, reply, args: { prompt: text, size: images.sizes.includes(size) ? size : images.sizes[0] }, images, trial, signal, onPicture, beforePicture, keepPicture });
       const [p] = reply.pictures;
       if (p.state !== 'failed' || p.unsure || p.charge > 0) return reply;
       delete reply.pictures;
@@ -299,9 +300,10 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
   /** images, wantPictures: the catalog's `images`, and this person's own switch. onPicture(reply): one began, came or failed. beforePicture(reply): keeps the conversation before a picture is paid for. keepPicture(picture, bytes).
    *  shown: the pictures of this message, as they are kept with it. sightOf(messages) → Map id → sight.js kept(), asked only when the model sees. beforeSight(reply): keeps them, before the message is sent.
    *  agreed: the price the person agreed to for this model (R-P7), or null. On the reply then: spare, the price of another provider, when only that was in the way; paidMore, when one answered.
+   *  trial: the account's view of its free trial, or null: then this message is paid by the trial or refused (R-FC2), in a task of nobody.
    *  attached: the records of the files of this message (files.js add).
    *  refusedOnce: it was refused before with some of them; if it is again, the pictures before it are taken for the cause (R-V7). */
-  async function send({ conv, offering, trial = false, agreed = null, text, effort = null, images = null, wantPictures = true, shown = [], attached = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
+  async function send({ conv, offering, trial = null, agreed = null, text, effort = null, images = null, wantPictures = true, shown = [], attached = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
@@ -313,9 +315,9 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     conv.messages.push(reply);
     try {
       const talk = conv.messages.slice(0, -1);
-      // Trial sessions never open a paid task, send media, include a tool or follow a tool call.
-      if (trial && (cred.kind !== 'session' || !trialModel(offering) || !plainHistory(talk))) return fail(reply, 'no_funds', true);
-      const mode = trial ? null : pictureMode(images, offering, wantPictures);
+      // A trial never opens a paid task; what it does not cover is not sent.
+      if (trial && (cred.kind !== 'session' || !trialModel(offering, trial) || !(trialMore(trial) || plainHistory(talk)))) return fail(reply, 'no_funds', true);
+      const mode = trialHas(trial, 'pictures') ? pictureMode(images, offering, wantPictures) : null;
       const have = seesNow(offering) && talk.some((m) => m.shown?.length) ? await sightOf(talk) : null;
       const sight = have && { have, limits: offering.sees };
       let messages;
@@ -375,7 +377,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
             reply.thinking = (reply.thinking ?? '') + d;
             onThinking(d, reply);
           }).finally(() => { if (it.requestId) reply.requestId = it.requestId; });
-        }, trial);
+        }, Boolean(trial));
         if (r.refused) return fail(reply, r.refused, step === 0);
         const { end, thrown } = r;
         if (thinkingFrom && !started) thought(now() - thinkingFrom);
@@ -409,7 +411,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
           return reply;
         }
         const own = reply.content.slice(from);
-        const said = await runCalls(calls, { conv, cred, reply, images, draws: mode === 'tool', look, signal, onPicture, beforePicture, keepPicture }, own);
+        const said = await runCalls(calls, { conv, cred, reply, images, trial, draws: mode === 'tool', look, signal, onPicture, beforePicture, keepPicture }, own);
         const lost = reply.pictures?.find((p) => p.error === 'auth_failed');
         if (lost) return fail(reply, 'auth_failed', false);
         if (signal?.aborted) return Object.assign(reply, { error: 'stopped', label: 'cut' });
@@ -419,6 +421,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       // If another draft is already being typed the failed pair stays in history.
       // Never send that declined question as context for the next free or paid request.
       if (trial && trialRefused(reply)) user.trialRefused = true;
+      if (trial && reply.error === 'no_funds') reply.trial = true; // for its words: there is no balance that was too low
       reply.pending = false;
       busy.delete(conv.id);
     }

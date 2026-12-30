@@ -4,7 +4,7 @@
   "public_sysinfo": false,
   "kms_enabled": true,
   "gateway_enabled": true,
-  "_comment_spike": "Spike S1/S2 (2026-12-15): port_policy forwards 8443 with PROXY v2 (client address for login limits; must match proxy_protocol in config/gateway.json) and 8090 (dstack guest agent: Phala Cloud reads status and logs through it; public_sysinfo false). Deploy with deploy.sh (--no-pre-launch-script): Phala's default pre-launch script is measured into app-compose and does registry login, root password and SSH keys, none needed here.",
+  "_comment_spike": "Spike S1/S2 (2026-12-15): port_policy forwards 8443 with PROXY v2 (client address for login limits; must match proxy_protocol in config/gateway.json) 8444 the same way (each machine's own port: two may run side by side during an update, R-U8) and 8090 (dstack guest agent: Phala Cloud reads status and logs through it; public_sysinfo false). Deploy with deploy.sh (--no-pre-launch-script): Phala's default pre-launch script is measured into app-compose and does registry login, root password and SSH keys, none needed here.",
   "public_tcbinfo": false,
   "port_policy": {
     "restrict_mode": true,
@@ -15,6 +15,10 @@
       },
       {
         "port": 8443,
+        "pp": true
+      },
+      {
+        "port": 8444,
         "pp": true
       }
     ]

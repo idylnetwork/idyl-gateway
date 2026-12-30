@@ -993,6 +993,7 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
       }
     }
     // from here on without a pause: what is remembered now is what this answer is compared with
+    if (closing) throw new TopupError('down'); // R-U8: what is written now would stay on this machine; asked again, the next one gets the same address
     const pin = current(key);
     const a = d.address;
     const refused = () => {
@@ -1415,6 +1416,8 @@ export function createTopup({ config, client, ledger, store, alert = () => {}, n
     tick,
     start() {
       stopped = false;
+      closing = false; // after a hand-over that did not take place (R-U9) it goes on
+      client.open?.();
       stock(appliedNow()); // before the service has said a word
       plan(0);
     },

@@ -2,6 +2,7 @@
 export { openLedger, Ledger, emptyState, abuseReportMessage } from './ledger.js';
 export { trialMinimum } from './trial.js';
 export { LedgerError } from './errors.js';
+export { signInsOf, takeSignIns } from './handover.js'; // R-U8: beside Ledger.handOff, openAgain and takeReport
 export { localAnchor, httpAnchor, AnchorRefused, AnchorUnreachable } from './anchor-client.js';
 export * as constants from './constants.js';
 export { tinfoilBills, phalaBills, nearBills, manualBills, usdToMicro, requireKeys, billsFor } from './bills.js';
@@ -11,3 +12,4 @@ export { FileSink, MemorySink, restoreFromSink, prepareRollback, changedAccounts
 // R-G3.6: the attested gateway ↔ anchor channel (production); httpAnchor stays for local and development use
 export { attestedAnchor, evidenceVerifierFrom, releaseListFrom, channelReportData, spkiSha256 } from '../../anchor/src/attested.js';
 export { newTlsIdentity, selfSignedCert } from '../../anchor/src/cert.js';
+export { newWriterKey } from '../../anchor/src/wire.js';

@@ -42,7 +42,7 @@ export const answerText = ({ keyId, method, target, timestamp, nonce, body = '',
 export function createClient({ url, keyId, secret, answerKey, onUnsigned = () => {}, now = Date.now, timeoutMs = 10_000, perSecond = PER_SECOND, connect }) {
   const signer = createPublicKey({ key: Buffer.concat([ED25519_SPKI, Buffer.from(answerKey, 'hex')]), format: 'der', type: 'spki' });
   const signed = (sig, said) => typeof sig === 'string' && /^[A-Za-z0-9_-]{86}$/.test(sig) && verify(null, answerText(said), signer, Buffer.from(sig, 'base64url'));
-  const closed = new AbortController();
+  let closed = new AbortController();
   // Every call of this gateway passes here, in the order it came: one start each 1/perSecond of a second, none before the
   // time the service named in its last "too many requests".
   let nextStart = 0;
@@ -122,5 +122,8 @@ export function createClient({ url, keyId, secret, answerKey, onUnsigned = () =>
     transferParams: (network) => call('GET', `/v1/networks/${network}/transfer-params`),
     /** Ends the calls under way; none succeeds after it. */
     close: () => closed.abort(),
+    open() {
+      if (closed.signal.aborted) closed = new AbortController();
+    },
   };
 }

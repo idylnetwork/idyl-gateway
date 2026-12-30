@@ -46,7 +46,7 @@ const SETTLEMENT_FIELDS = {
   balance_after: T.int(0),
   proof: T.nullable(T.oneOf(...PROOF)),          // null: refused before any answer existed
   usage: T.obj({ tokens_in: T.int(0), tokens_out: T.int(0), source: T.nullable(T.oneOf(...USAGE_SOURCE)),
-    tokens_cached: T.opt(T.int(1)), images: T.opt(T.int(1)), dictations: T.opt(T.int(1)), captchas: T.opt(T.int(1)) }), // images (v0.21): pictures made, dictations (v0.22): recordings turned into text, tokens are then 0; v0.14: the part of tokens_in charged at the cached price; absent = none
+    tokens_cached: T.opt(T.int(1)), images: T.opt(T.int(1)), dictations: T.opt(T.int(1)), captchas: T.opt(T.int(1)), searches: T.opt(T.int(1)) }), // images (v0.21): pictures made, dictations (v0.22): recordings turned into text, tokens are then 0; v0.14: the part of tokens_in charged at the cached price; absent = none
   // v0.6: budget_cap null = a task with no limit (R-A2).
   task: T.opt(T.obj({ task_id: T.hex(16), budget_cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0) })),
 };
@@ -56,12 +56,12 @@ export const Settlement = T.obj(SETTLEMENT_FIELDS);
  * and no `finish_reason` data frame. A v0.14 client gets, after the last text or tool call of a complete answer, one
  * data frame { finish_reason } ('stop' | 'length' | 'tool_calls' | ..., the provider's word), when the provider gave one.
  */
-export const FRAME_FIELDS_SINCE = Object.freeze({ 'settlement.usage.tokens_cached': 14, 'data.finish_reason': 14, 'settlement.usage.images': 21, 'settlement.usage.dictations': 22, 'settlement.usage.captchas': 27, 'error.spare': 27, 'error.retry_after_ms': 28 });
+export const FRAME_FIELDS_SINCE = Object.freeze({ 'settlement.usage.tokens_cached': 14, 'data.finish_reason': 14, 'settlement.usage.images': 21, 'settlement.usage.dictations': 22, 'settlement.usage.captchas': 27, 'settlement.usage.searches': 32, 'error.spare': 27, 'error.retry_after_ms': 28 });
 /** The ops answered with data, settlement and evidence. */
-export const ANSWER_OPS = Object.freeze(['chat', 'image', 'transcribe', 'captcha']);
+export const ANSWER_OPS = Object.freeze(['chat', 'image', 'transcribe', 'captcha', 'search']);
 export const FINISH_REASONS = Object.freeze(['stop', 'length', 'tool_calls', 'content_filter']);
 export function settlementFor(s, proto) {
-  const late = ['tokens_cached', 'images', 'dictations', 'captchas'].filter((k) => s.usage?.[k] !== undefined && proto < FRAME_FIELDS_SINCE[`settlement.usage.${k}`]);
+  const late = ['tokens_cached', 'images', 'dictations', 'captchas', 'searches'].filter((k) => s.usage?.[k] !== undefined && proto < FRAME_FIELDS_SINCE[`settlement.usage.${k}`]);
   if (late.length === 0) return s;
   const usage = Object.fromEntries(Object.entries(s.usage).filter(([k]) => !late.includes(k)));
   return { ...s, usage };
