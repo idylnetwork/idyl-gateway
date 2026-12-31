@@ -54,6 +54,11 @@
 [data-section=settings] .wc-keep { font-size: 14px; margin: 0; }
 [data-section=settings] .wc-link { color: #ffac96; }
 [data-section=settings] .ac-card:first-child .muted { border-left: 2px solid var(--gold); padding-left: 12px; color: var(--gold-2); }
+.ac-instructions { width: 100%; box-sizing: border-box; min-height: 104px; max-height: 50vh; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--ink-850); color: var(--bone); font: inherit; line-height: 1.5; resize: vertical; field-sizing: content; }
+.ac-instructions::placeholder { color: var(--mute); }
+#instructions-error { margin: 0; color: #ffac96; }
+#instructions-error:empty { display: none; }
+@media (max-width: 760px) { .ac-instructions { font-size: 16px; } } /* less, and a phone zooms in */
 .ac-form { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 18px; width: 100%; align-items: start; }
 .ac-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .ac-field label { font-size: 13px; color: var(--bone-2); }

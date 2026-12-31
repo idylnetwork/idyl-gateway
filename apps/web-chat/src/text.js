@@ -185,6 +185,15 @@ const SEARCH_REFUSAL = {
   price_changed: 'Its price has just changed.',
   off: 'It was switched off.',
 };
+/** Files a model makes, and what saves an answer or a table (made.js, R-MF5 to R-MF7). None of these texts is approved yet. */
+export const WRITING_FILE = (name) => `Writing ${name.length > 60 ? `${name.slice(0, 40)}…${name.slice(-16)}` : name}`;
+export const DOWNLOAD = 'Download';
+export const DOWNLOAD_FILE = (name) => `Download ${name}`;
+export const FILE_CUT = 'The end is missing: the answer stopped here.';
+export const FILE_FAILED = 'This file could not be made.';
+export const SAVE = 'Save';
+export const SAVE_ANSWER = Object.freeze([['docx', 'Word'], ['pdf', 'PDF'], ['md', 'Markdown']]);
+export const SAVE_TABLE = Object.freeze([['xlsx', 'Excel'], ['csv', 'CSV']]);
 /** Web pages in an answer (read.js, R-WL6). The same switch in Settings as for the search, what leaves; the step, while it runs and after. None of these texts is approved yet. */
 export const WEB_SWITCH = (search, pages) => (search && pages ? 'Web search and links in Chat' : pages ? 'Links in Chat' : SEARCH_SWITCH);
 export const READ_NOTE = 'The model can open a link that you write, that a search found or that stands on a page it has opened. IDYL’s gateway fetches it itself: the site gets the whole link and sees our server, not you. Nothing else of your conversation or account goes along. Opening a page is free; the text the model reads counts as input.';
@@ -318,7 +327,13 @@ export const balanceOldText = (time) => `Your balance could not be updated${time
 export const TOPUP_AWAY = 'Top-ups are temporarily unavailable. Your balance keeps working.';
 export const HISTORY_NOTE = 'Kept only in this browser, never on IDYL’s servers. Any page served on this address can read what is kept here. Signing out keeps them; Delete all removes them.';
 export const KEPT_HERE = 'Chats are kept only in this browser. We don’t store them.';
+/** Settings: what the person wants of every answer (2026-12-31). */
+export const INSTRUCTIONS = Object.freeze({
+  title: 'Your instructions', example: 'For example: Keep answers short.',
+  note: 'Every chat model gets them with every message, and they count as input. They are kept only in this browser.',
+});
 export const NOT_KEPT = 'Not kept: gone when you close or reload this tab';
+export const TEMPORARY = Object.freeze({ title: 'Temporary chat', text: NOT_KEPT });
 export const NO_ANSWER_TEXT = 'The model ended without writing an answer.';
 /** An answer that is whole as far as it goes (R-B3). What "Continue" sends, as a message of the person. */
 export const AT_LENGTH_TEXT = 'The answer reached its length limit.';
@@ -335,6 +350,7 @@ export const VERSION_AFTER = 'Next version';
 export const ANSWERED_BLIND = 'This model can’t see the pictures here. Choose at the message box how to go on, then try again.';
 export const WORDS_ALONE = 'This model makes pictures from words alone. Pick another model for a message with pictures or files.';
 export const NOT_SAVED = 'This browser could not save the change.';
+export const NOT_READ_HERE = 'This browser could not read the conversation.';
 export const OTHER_TAB = 'Being answered in another tab.';
 export const NOT_PICKED_HERE = 'Nothing was sent: this conversation is with a model of another kind. Pick the model again if you want to use it here.';
 export const STILL_ANSWERING = 'An answer is still coming in. Stop it first.';

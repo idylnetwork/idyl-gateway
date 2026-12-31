@@ -525,6 +525,7 @@ const defaultOpts = () => {
   return {
     openUrl: (url) => api?.pilotOpenUrl?.(url),
     copy: (text) => api?.copy?.(text),
+    tableCorner: (b) => api?.tableCorner?.(b), // what stands at the corner of a table, if anything does
   };
 };
 
@@ -681,7 +682,12 @@ function blockDom(doc, b, opts) {
       for (const r of b.rows) tbody.append(row(r, 'td'));
       table.append(thead, tbody);
       wrap.append(table);
-      return wrap;
+      const corner = opts.tableCorner?.(b);
+      if (!corner) return wrap;
+      const box = doc.createElement('div');
+      box.className = 'md-table-box';
+      box.append(wrap, corner);
+      return box;
     }
     default: {
       const p = doc.createElement('p');

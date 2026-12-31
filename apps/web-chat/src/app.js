@@ -7,12 +7,20 @@ import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, ac
 import { openHistory, memoryHistory, titleOf } from './history.js';
 import { everyMessage, mergeWays, nothingIn, setAside, showMessage, showWay, takeOut, versionsAt } from './versions.js';
 import { findIn, small } from './find.js';
+import { conversationFile, fileTitle } from './export.js';
+import { madeFile, madeFiles } from './made.js';
+import { fileEl, menuButton } from './made-view.js';
+import { pdfOf } from './pdf-page.js';
+import { csvText, tableRows, workbook } from './make-sheet.js';
+import { plainText } from './plain-text.js';
+import { createTemporary } from './temporary.js';
+import { loadInstructions, saveInstructions } from './instructions.js';
 import { againButton, editButton, editorEl, waysEl } from './versions-view.js';
 import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
 import { viewOf } from './steps.js';
 import { wallets, walletSignIn } from './wallet.js';
-import { markdownEl, streamInto } from './markdown.js';
+import { inline, markdownEl, parse, streamInto } from './markdown.js';
 import { h, copyAnswer, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
 import { createStage, stageOf } from './picture-motion.js';
 import { groupModels, isOpen, modelName, scoreOf, SECTIONS as PARTS, OPEN_WARNING, OPEN_WARNING_VERSION, OPEN_TAG } from './model-info.js';
@@ -46,6 +54,7 @@ const capText = (c) => (c === NO_LIMIT ? 'No limit' : `${fmtMicro(c)} cap`);
 globalThis.idyl = Object.freeze({
   pilotOpenUrl: (url) => { if (globalThis.confirm(`Open this link in a new tab?\n\n${url}`)) globalThis.open(url, '_blank', 'noopener,noreferrer'); },
   copy: (text) => globalThis.navigator.clipboard?.writeText(String(text)),
+  tableCorner: (b) => menuButton(T.SAVE, (button, holder) => openMenu(button, T.SAVE, T.SAVE_TABLE.map(([ending, name]) => [null, null, name, () => saveTable(b, ending)]), holder), ' is-table'),
 });
 
 // ---- state ------------------------------------------------------------------------------------------------------
@@ -65,6 +74,7 @@ const state = {
   asks: null, // { id, price, sent, at, moved, again, box }: the message in the box (again: or what was asked for anew, as send() takes it; box: boxNow() then), sent with `sent`, waits for the yes to this price of this model (R-P7, askedAgain)
   editing: null, // { id, text, was }: a message of one's own that is being changed
   unsent: new Map(), // id of such a message → the words in its editor when something else was opened: they wait there, as a draft waits in the box
+  temporary: createTemporary(), newTemporary: false, // whether the next new conversation is a temporary one
   renaming: null, // { id, el }: the conversation that is getting another name, and the field for it
   turned: 0, // how often another version was put on the shown line: what was read before is older
 };
@@ -103,11 +113,11 @@ export async function start({ config, root = document.body }) {
   state.config = config;
   state.gateway = createWebGateway({ config });
   state.stored = await openHistory();
-  state.history = keepHistory() ? state.stored : memoryHistory();
+  state.history = state.temporary.history(keepHistory() ? state.stored : memoryHistory());
   state.storedPictures = await openPictures();
-  state.pictures = keepHistory() ? state.storedPictures : memoryPictures();
+  state.pictures = state.temporary.pictures(keepHistory() ? state.storedPictures : memoryPictures());
   state.storedFiles = await openFiles();
-  state.files = createFiles({ store: keepHistory() ? state.storedFiles : memoryFiles(), accountId: () => state.session?.account_id ?? null });
+  state.files = createFiles({ store: state.temporary.files(keepHistory() ? state.storedFiles : memoryFiles(), isTemporary), accountId: () => state.session?.account_id ?? null });
   if (state.stored.persistent) for (const s of [state.storedPictures, state.storedFiles]) s.sweep(async (id) => (await state.stored.get(id)) !== null).catch(() => { /* the next start */ });
   state.session = loadSession();
   if (!state.session && wasUnsure()) state.leftText = T.SIGN_OUT_UNSURE; // reloaded before the gateway answered
@@ -122,7 +132,7 @@ export async function start({ config, root = document.body }) {
   state.view = createAccountView({
     api: state.api,
     actions: {
-      signOut, signedOut: (text = T.refusalText('auth_failed'), everywhere = false) => leaveAccount(text, { everywhere }), signInKept: () => !state.session?.tab, openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory, wantPictures, setWantPictures, wantSearch, setWantSearch,
+      signOut, signedOut: (text = T.refusalText('auth_failed'), everywhere = false) => leaveAccount(text, { everywhere }), signInKept: () => !state.session?.tab, openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory, wantPictures, setWantPictures, wantSearch, setWantSearch, instructions, setInstructions: (text) => saveInstructions(state.session.account_id, text),
       setAccount,
       setTopup: (on) => { state.topup = on; }, // drawn with the account, which comes right after
       setOfferings: (list) => {
@@ -195,6 +205,8 @@ async function removeServiceWorkers() {
 
 // ---- history setting --------------------------------------------------------------------------------------------
 const KEEP_KEY = 'idyl.web.keep-history';
+/** Whether what is written now goes into a temporary conversation. */
+const isTemporary = () => (state.conv ? Boolean(state.conv.temporary) : state.newTemporary);
 function keepHistory() {
   try { return globalThis.localStorage.getItem(KEEP_KEY) !== 'off'; } catch { return true; }
 }
@@ -202,7 +214,7 @@ function keepHistory() {
 async function moveFiles(to, convs) {
   const given = state.fileDraft.giveUp();
   if (given.length) sayAttach(T.FILES_GIVEN_UP(given));
-  await state.files.use(to, convs.map((c) => c.id));
+  await state.files.use(state.temporary.files(to, isTemporary), convs.map((c) => c.id));
 }
 async function setKeepHistory(on, box) {
   if (on === keepHistory()) return;
@@ -219,17 +231,19 @@ async function setKeepHistory(on, box) {
     await state.stored.clear();
     await state.storedPictures.clear();
     await state.storedFiles.clear();
-    state.history = mem;
-    state.pictures = memPictures;
+    state.history = state.temporary.history(mem);
+    state.pictures = state.temporary.pictures(memPictures);
+    state.newTemporary = false; // now every one is
     try { globalThis.localStorage.setItem(KEEP_KEY, 'off'); } catch { /* this tab only */ }
   } else {
-    for (const c of id ? await state.history.list(id) : []) {
+    const all = (id ? await state.history.list(id) : []).filter((c) => !c.temporary);
+    for (const c of all) {
       await state.stored.put(c);
       for (const p of await state.pictures.of(c.id)) await state.storedPictures.put(p).catch(() => { /* no room: the conversation without it */ });
     }
-    await moveFiles(state.storedFiles, id ? await state.history.list(id) : []);
-    state.history = state.stored;
-    state.pictures = state.storedPictures;
+    await moveFiles(state.storedFiles, all);
+    state.history = state.temporary.history(state.stored);
+    state.pictures = state.temporary.pictures(state.storedPictures);
     try { globalThis.localStorage.removeItem(KEEP_KEY); } catch { /* this tab only */ }
   }
   const convs = id ? await state.history.list(id) : [];
@@ -237,6 +251,9 @@ async function setKeepHistory(on, box) {
   state.convs = convs;
   renderSide();
 }
+
+/** The person's instructions for every answer, as they are kept now. */
+const instructions = () => (state.session ? loadInstructions(state.session.account_id) : '');
 
 /** A switch of this browser that is on until the person turns it off. */
 function onUntilOff(key) {
@@ -545,6 +562,9 @@ function shell(config) {
     pin: ['M9 3h6l-1 7 4 4H6l4-4ZM12 14v7'],
     more: ['M5 12h.01M12 12h.01M19 12h.01'],
     rename: ['M5 19l.9-4L16.2 4.7a1.6 1.6 0 0 1 2.3 0l.8.8a1.6 1.6 0 0 1 0 2.3L9 18.1z'],
+    temporary: ['M7.5 4.6A9 9 0 0 1 12 3.4M15.4 4.1a9 9 0 0 1 4 3.2M20.9 11a9 9 0 0 1-1.1 5M17 19.4a9 9 0 0 1-4.6 1.4M9 20.4l-5.4 1 1.2-4.6M3.4 13.6a9 9 0 0 1 .9-5.4'],
+    download: ['M12 4v11M8 11l4 4 4-4M5 20h14'],
+    page: ['M6 3.5h7.5L18.5 8.5V20.5H6ZM13.5 3.5v5h5M9.5 12.5h5.5M9.5 16h4'],
     trash: ['M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6'],
   };
   const icon = (id) => {
@@ -643,7 +663,9 @@ function shell(config) {
           h('span', { class: 'wc-word', text: 'idyl' })),
         toggle, sections, h('a', { id: 'side-balance', class: 'wc-side-balance', href: '#billing' }),
         h('div', { id: 'side-chat', class: 'wc-side-chat', hidden: true },
-          h('button', { class: 'wc-new', type: 'button', onclick: () => { openConv(null); $('#prompt').focus(); } }, icon('new'), 'New chat'),
+          h('div', { class: 'wc-news' },
+            h('button', { class: 'wc-new', type: 'button', onclick: () => { openConv(null); $('#prompt').focus(); } }, icon('new'), 'New chat'),
+            h('button', { id: 'new-temporary', class: 'wc-new', type: 'button', title: T.TEMPORARY.title, 'aria-label': T.TEMPORARY.title, 'aria-pressed': 'false', onclick: () => { openConv(null, null, { temporary: state.conv || !state.newTemporary }); $('#prompt').focus(); } }, icon('temporary'))),
           h('div', { class: 'wc-history-title', text: 'Conversations' }),
           h('input', { id: 'find', class: 'wc-find', type: 'search', placeholder: 'Search', 'aria-label': 'Search conversations', autocomplete: 'off', spellcheck: 'false', hidden: true, oninput: renderConvs, onkeydown: findKeys, onfocus: () => $('#side-chat').classList.add('is-finding'), onblur: () => setTimeout(foundOut, 250) }),
           h('nav', { id: 'convs', class: 'wc-convs', 'aria-label': 'Conversations' }),
@@ -755,6 +777,8 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   state.draft?.clear();
   state.fileDraft?.clear();
   state.files?.signedOut().catch(() => { /* swept later */ });
+  state.temporary.forget();
+  state.newTemporary = false;
   state.gone.clear();
   sayAttach(null);
   state.convs = [];
@@ -934,6 +958,8 @@ function emailForm(second) {
 function renderSide() {
   if (!state.convs.length) $('#find').value = ''; // also after signing out
   $('#find').hidden = !state.convs.length;
+  $('#new-temporary').hidden = !state.history.persistent; // without a history every one is
+  $('#new-temporary').setAttribute('aria-pressed', String(isTemporary()));
   renderConvs();
   const kept = state.history.persistent;
   $('#convs-foot').replaceChildren(
@@ -959,12 +985,12 @@ function renderConvs() {
 }
 function rowEl({ conv: c, at }, renaming) {
   const on = state.conv?.id === c.id;
-  const cls = `wc-row${on ? ' is-on' : ''}${c.pinnedAt ? ' is-pinned' : ''}`;
+  const cls = `wc-row${on ? ' is-on' : ''}${c.pinnedAt ? ' is-pinned' : ''}${c.temporary ? ' is-temporary' : ''}`;
   if (renaming?.id === c.id) return h('div', { class: `${cls} is-renaming`, dataset: { conv: c.id } }, renaming.el);
   return h('div', { class: cls, dataset: { conv: c.id } },
-    h('button', { type: 'button', class: 'wc-conv', onclick: () => openFound(c.id, at), title: c.title, 'aria-current': on ? 'true' : null }, c.pinnedAt ? [state.icon('pin'), h('span', { class: 'sr', text: 'Pinned: ' })] : null, c.title,
+    h('button', { type: 'button', class: 'wc-conv', onclick: () => openFound(c.id, at), title: c.temporary ? `${c.title}\n${T.TEMPORARY.text}` : c.title, 'aria-current': on ? 'true' : null }, c.pinnedAt ? [state.icon('pin'), h('span', { class: 'sr', text: 'Pinned: ' })] : null, c.temporary ? h('span', { class: 'sr', text: 'Temporary: ' }) : null, c.title,
       at && h('small', { class: 'wc-hit' }, at.before, h('mark', { text: at.hit }), at.after)),
-    h('button', { type: 'button', class: 'wc-more', title: 'Rename, pin or delete', 'aria-label': `Rename, pin or delete: ${c.title}`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (ev) => openMenu(c, ev.currentTarget) }, state.icon('more')));
+    h('button', { type: 'button', class: 'wc-more', title: 'More', 'aria-label': `More: ${c.title}`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (ev) => convMenu(c, ev.currentTarget) }, state.icon('more')));
 }
 
 /** Enter opens the first one that was found; Escape empties the field. */
@@ -1035,7 +1061,7 @@ async function renamed(c, el, yes, up) {
   if (byKey) document.querySelector(`.wc-row[data-conv="${c.id}"] .wc-conv`)?.focus();
 }
 
-// The menu of one conversation: rename, pin or delete. Closed by a choice, a click elsewhere, Escape, Tab, scrolling the list, a new width or leaving the chat.
+// The menu of one conversation: rename, pin, download or delete. Closed by a choice, a click elsewhere, Escape, Tab, scrolling the list, a new width or leaving the chat.
 let menu = null;
 function closeMenu(refocus = false) {
   if (!menu) return;
@@ -1047,25 +1073,30 @@ function closeMenu(refocus = false) {
   if (refocus) opener.focus();
 }
 
-function openMenu(c, opener) {
+const convMenu = (c, opener) => openMenu(opener, c.title, [['rename-conv', 'rename', 'Rename', renameConv], ['pin-conv', 'pin', c.pinnedAt ? 'Unpin' : 'Pin', togglePin], ['download-conv', 'download', 'Download', downloadConv], ['delete-conv', 'trash', 'Delete', deleteConv]].map(([id, icon, name, fn]) => [id, icon, name, () => fn(c)]));
+
+/** items: [id, icon, name, fn], id and icon may be null. holder: what the menu hangs on, in a list that scrolls; without it the menu stands still, and scrolling closes it. */
+function openMenu(opener, label, items, holder = null) {
   const again = menu?.opener === opener;
   closeMenu();
   if (again) return;
-  const item = (id, icon, name, fn) => h('button', { type: 'button', role: 'menuitem', id, onclick: () => { closeMenu(true); fn(c); } }, state.icon(icon), name);
-  const el = h('div', { class: 'wc-menu', role: 'menu', 'aria-label': c.title }, item('rename-conv', 'rename', 'Rename', renameConv), item('pin-conv', 'pin', c.pinnedAt ? 'Unpin' : 'Pin', togglePin), item('delete-conv', 'trash', 'Delete', deleteConv));
-  $('#side-chat').append(el);
+  const el = h('div', { class: `wc-menu${holder ? ' is-in' : ''}`, role: 'menu', 'aria-label': label }, items.map(([id, icon, name, fn]) => h('button', { type: 'button', role: 'menuitem', id, onclick: () => { closeMenu(true); fn(); } }, icon ? state.icon(icon) : null, name)));
+  (holder ?? $('#side-chat')).append(el);
   const at = opener.getBoundingClientRect();
   const { innerWidth: w, innerHeight: hh } = globalThis;
-  el.style.left = `${Math.max(8, Math.min(at.left, w - el.offsetWidth - 8))}px`;
-  el.style.top = `${at.bottom + 4 + el.offsetHeight > hh - 8 ? at.top - 4 - el.offsetHeight : at.bottom + 4}px`;
+  const { left: x, top: y } = holder?.getBoundingClientRect() ?? { left: 0, top: 0 };
+  const above = holder ? at.top - 4 - el.offsetHeight > $('#thread').getBoundingClientRect().top : at.bottom + 4 + el.offsetHeight > hh - 8;
+  el.style.left = `${Math.max(8, Math.min(at.left, w - el.offsetWidth - 8)) - x}px`;
+  el.style.top = `${(above ? at.top - 4 - el.offsetHeight : at.bottom + 4) - y}px`;
   opener.setAttribute('aria-expanded', 'true');
   const off = new AbortController();
   const on = (type, fn) => globalThis.addEventListener(type, fn, { capture: true, signal: off.signal });
   menu = { el, opener, off };
   on('pointerdown', (ev) => { if (!el.contains(ev.target) && !opener.contains(ev.target)) closeMenu(); });
-  on('scroll', (ev) => { if (ev.target.contains(opener)) closeMenu(); }); // not the thread, which scrolls by itself while an answer comes in
+  if (!holder) on('scroll', (ev) => { if (ev.target.contains(opener)) closeMenu(); }); // not the thread, which scrolls by itself while an answer comes in
   on('resize', () => { if (globalThis.innerWidth !== w) closeMenu(); }); // a phone's keyboard going away changes only the height
   on('keydown', (ev) => {
+    if (!el.isConnected) return closeMenu(); // the answer was drawn anew
     const items = [...el.children];
     const i = items.indexOf(document.activeElement);
     if (ev.key === 'Escape' || ev.key === 'Tab') { ev.preventDefault(); closeMenu(true); } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); items[(i + 1) % items.length].focus(); }
@@ -1085,6 +1116,46 @@ async function togglePin(conv) {
   if (state.session !== session) return; // signed out meanwhile
   state.convs = convs;
   renderSide();
+}
+
+/** The conversation as one file, made here (export.js). The open one as it stands on the screen. */
+async function downloadConv({ id }) {
+  const { session } = state;
+  const open = state.conv?.id === id ? state.conv : null;
+  let conv;
+  let pictures;
+  try {
+    conv = open ?? await state.history.get(id);
+    pictures = new Map([...(open ? state.seen : []), ...(await state.pictures.of(id)).map((p) => [p.id, p])]);
+  } catch { return notice(T.NOT_READ_HERE); }
+  if (state.session !== session) return; // signed out meanwhile
+  if (!conv) return notice(T.DELETED_ELSEWHERE);
+  const nameOf = (m) => { const o = simpleModels() ? null : state.offerings.find((x) => x.id === m.offering); return o ? modelName(o) : null; };
+  const files = new Map();
+  for (const f of conv.messages.flatMap(madeFiles)) try { files.set(f.id, await madeFile(f, { letter: letter(), pdf: pdfOf })); } catch { /* its name stands there */ }
+  if (state.session !== session) return;
+  const { name, type, data } = conversationFile(conv, { pictures, files, nameOf });
+  downloadFile(name, data, type);
+}
+
+/** The paper where this browser is at home. */
+const letter = () => /-(?:US|CA|MX)$/i.test(globalThis.navigator.language);
+/** R-MF2: made from what the model wrote, at each download. */
+async function saveFile(file) {
+  try {
+    const { name, type, data } = await madeFile(file, { letter: letter(), pdf: pdfOf });
+    downloadFile(name, data, type);
+  } catch { notice(T.FILE_FAILED); }
+}
+/** R-MF6: what an answer says, named after its heading or the conversation. */
+const saveAnswer = (text, ending) => saveFile({ name: `${fileTitle(titleIn(text) ?? state.conv?.title ?? '')}.${ending}`, content: text });
+const titleIn = (text) => { const b = parse(text).find((x) => x.type === 'heading'); return b ? plainText(inline(b.text)) : null; };
+/** R-MF5: a table of an answer, as it is parsed (markdown.js). */
+function saveTable(b, ending) {
+  const rows = tableRows(b);
+  const name = `${fileTitle(rows[0].filter(Boolean).slice(0, 3).join(' ') || state.conv?.title || '')}.${ending}`;
+  if (ending === 'csv') downloadFile(name, csvText(rows), 'text/csv;charset=utf-8');
+  else downloadFile(name, workbook([{ name: null, rows }]), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
 }
 
 async function deleteConv(conv) {
@@ -1107,8 +1178,8 @@ async function deleteConv(conv) {
 }
 
 let opening = 0; // the click (its number in `acts`) whose conversation is still being read: until it is there, nothing is sent, since the one before it is still in place (R-O3)
-/** to: a message that must be on the shown line. → true: it is open */
-async function openConv(id, to = null) {
+/** to: a message that must be on the shown line; temporary: a new one is not kept. → true: it is open */
+async function openConv(id, to = null, { temporary = false } = {}) {
   if (state.abort) return notice(T.STILL_ANSWERING);
   const { session } = state;
   const at = act();
@@ -1127,6 +1198,7 @@ async function openConv(id, to = null) {
   act();
   if (state.conv?.id !== id) state.seen.clear();
   state.conv = conv;
+  state.newTemporary = !conv && Boolean(temporary);
   leaveEditor();
   const left = conv?.messages.filter((m) => state.unsent.has(m.id)).at(-1);
   if (left) openEditor(left);
@@ -1189,7 +1261,9 @@ async function readGone(conv) {
 
 function newConv(text) {
   const now = Date.now();
-  return { id: globalThis.crypto.randomUUID(), accountId: state.session.account_id, title: titleOf(text), createdAt: now, updatedAt: now, offering: state.pref.offering, effort: state.pref.effort, capMicro: state.pref.cap, messages: [], ...(state.pref.textOnly ? { textOnly: state.pref.textOnly } : {}) };
+  const id = globalThis.crypto.randomUUID();
+  if (state.newTemporary) state.temporary.add(id);
+  return { id, ...(state.newTemporary ? { temporary: true } : {}), accountId: state.session.account_id, title: titleOf(text), createdAt: now, updatedAt: now, offering: state.pref.offering, effort: state.pref.effort, capMicro: state.pref.cap, messages: [], ...(state.pref.textOnly ? { textOnly: state.pref.textOnly } : {}) };
 }
 
 // An answer kept while it is still coming in: the tab that writes it holds a lock of its name until it is kept whole. A closed page lets go of it.
@@ -1392,6 +1466,7 @@ function renderThread() {
   if (!conv || !conv.messages.length) {
     const { open } = state.pref;
     t.replaceChildren(h('div', { class: 'wc-empty', dataset: { open } },
+      state.newTemporary ? h('p', { id: 'temporary', class: 'wc-temporary' }, h('strong', { text: T.TEMPORARY.title }), T.TEMPORARY.text) : null,
       open ? h('h2', { class: 'wc-empty-title', text: T.OPEN_EMPTY.title }) : h('h2', { class: 'wc-empty-title' }, 'Private chat, ', h('em', { text: 'sealed' }), ' to a verified gateway.'),
       h('p', { class: 'muted', text: open ? T.OPEN_EMPTY.text : T.EMPTY_TEXT }),
       direct() ? h('p', { class: 'muted', id: 'picture-empty', text: T.PICTURE_EMPTY }) : h('div', { class: 'wc-examples' }, T.EXAMPLE_PROMPTS.map((p) => h('button', { type: 'button', class: 'wc-example', onclick: () => { const ta = $('#prompt'); ta.value = p; ta.focus(); }, text: p })))));
@@ -1429,8 +1504,8 @@ function watchThread() {
 const seconds = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
 /** What a pending answer is doing now, with the time it has taken. */
 const making = (m) => m.pictures?.find((p) => p.state === 'making');
-const pendingWord = (m) => (searching(m) ? T.SEARCHING(searching(m).query) : reading(m).length ? T.READING_PAGES(reading(m).map((r) => siteOf(r.url))) : m.looking ? m.looking : m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
-const pendingTime = (m) => (searching(m) || reading(m).length || m.looking ? ` ${seconds(Date.now() - ((searching(m) ?? reading(m)[0])?.startedAt ?? m.lookingFrom))}` : m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
+const pendingWord = (m) => (searching(m) ? T.SEARCHING(searching(m).query) : reading(m).length ? T.READING_PAGES(reading(m).map((r) => siteOf(r.url))) : m.looking ? m.looking : m.writing ? T.WRITING_FILE(m.writing.name) : m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
+const pendingTime = (m) => (searching(m) || reading(m).length || m.looking || m.writing ? ` ${seconds(Date.now() - ((searching(m) ?? reading(m)[0])?.startedAt ?? m.lookingFrom ?? m.writing.from))}` : m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
 const pendingEl = (m) => h('span', { class: 'wc-pending', 'aria-live': 'off' }, h('span', {}, h('span', { class: 'wc-doing', text: pendingWord(m) }), h('span', { class: 'wc-dots', text: '...' }), h('span', { class: 'wc-time tnum', text: pendingTime(m) })));
 const thoughtText = (m) => (m.pending && !m.content.trim() ? 'Thinking' : m.thinkingMs >= 1000 ? `Thought for ${seconds(m.thinkingMs)}` : 'Thinking');
 
@@ -1451,11 +1526,12 @@ function messageEl(m, open = false) {
   const cls = ['chat-msg', 'is-assistant', m.pending ? 'is-pending' : '', m.label ? `is-${m.label}` : '', m.error ? 'is-error' : ''].join(' ');
   // The last piece is always there: the answer goes on in it.
   const view = viewOf(m); // what it wrote between its looks into files stands folded with them
-  const body = pieces(view).map(({ text, picture, search, read }) => [text.trim() ? markdownEl(document, text) : picture || search || read ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : search ? searchEl(search) : read ? readEl(read) : null]);
+  const body = pieces(view).map(({ text, picture, search, read, made }) => [text.trim() ? markdownEl(document, text) : picture || search || read || made ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : search ? searchEl(search) : read ? readEl(read) : made ? fileEl(made, state.icon, saveFile) : null]);
   const foot = [];
-  if (!m.pending && view.content.trim()) foot.push(copyAnswer(view.content));
+  if (!m.pending && view.content.trim()) foot.push(copyAnswer(view.content), menuButton(T.SAVE, (button, holder) => openMenu(button, T.SAVE, T.SAVE_ANSWER.map(([ending, name]) => [null, null, name, () => saveAnswer(view.content, ending)]), holder)));
   const asked = m === state.conv?.messages.at(-1) ? state.conv.messages.at(-2) : null;
-  if (!m.pending && asked?.role === 'user' && !(m.direct && m.pictures?.some((p) => p.state === 'done'))) foot.push(againButton(() => answerAgain(asked))); // under a picture stands "Again"
+  // Under a picture stands "Again". While the message above is being changed the screen shows words that it would not ask: then it is not there.
+  if (!m.pending && asked?.role === 'user' && state.editing?.id !== asked.id && !(m.direct && m.pictures?.some((p) => p.state === 'done'))) foot.push(againButton(() => answerAgain(asked)));
   if (ways) foot.push(ways);
   if (m.pending && state.elsewhere.has(m.id)) foot.push(h('span', { class: 'muted', text: T.OTHER_TAB }));
   else if (m.pending && !making(m)) foot.push(pendingEl(view)); // a picture's own row says it
@@ -1464,7 +1540,7 @@ function messageEl(m, open = false) {
   if (Number.isSafeInteger(m.charge) && !m.pending && !m.direct) foot.push(h('span', { class: 'wc-charge tnum', text: `Charged ${fmtMicro(m.charge)}` }));
   if (m.evidence && !m.pending) foot.push(evidenceEl(m)); // of an answer that takes several requests: when all are there
   const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, T.whyNoAnswer(m), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: T.stoppedText(m) }) : null;
-  const silent = !m.pending && !m.error && (m.thinking || m.searches?.length || m.reads?.length) && !m.content.trim() && !m.pictures?.length ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
+  const silent = !m.pending && !m.error && (m.thinking || m.searches?.length || m.reads?.length) && !m.content.trim() && !m.pictures?.length && !m.made?.length ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
   const early = earlyEl(m);
   return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, looksEl(m, (t) => markdownEl(document, t)), body, silent, early, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
 }
@@ -1710,11 +1786,12 @@ function renderFiles(off) {
   else {
     const at = `${conv?.id} ${off.id} ${off.price_in}`;
     const typed = typedRoom($('#prompt').value);
-    const key = JSON.stringify([at, conv?.messages.length, conv?.messages.at(-1)?.id, off.context_window, off.tools_mode, off.tools, list.map((f) => f.id), typed]);
+    const mine = instructions();
+    const key = JSON.stringify([at, conv?.messages.length, conv?.messages.at(-1)?.id, off.context_window, off.tools_mode, off.tools, list.map((f) => f.id), typed, mine]);
     if (filesSaid.key !== key) {
       const said = (filesSaid = { ...(filesSaid.at === at ? filesSaid : {}), key, at, model: off.id });
       const messages = [...(conv?.messages ?? []), { role: 'user', content: '', files: list }];
-      state.files.words((say, o) => turns(messages, pictureMode(state.api.images(), off, wantPictures()), null, { say, read: o.read, day: newDay(conv?.messages ?? [], Date.now()), seeks: maySearch(off), opens: mayRead(off) }), messages, off, { typed }).catch(() => null).then((word) => {
+      state.files.words((say, o) => turns(messages, pictureMode(state.api.images(), off, wantPictures()), null, { say, read: o.read, instructions: mine, day: newDay(conv?.messages ?? [], Date.now()), seeks: maySearch(off), opens: mayRead(off) }), messages, off, { typed }).catch(() => null).then((word) => {
         if (filesSaid !== said) return;
         said.details = word?.details ?? null;
         said.partly = new Map([...(word?.partly ?? [])].map(([id, has]) => [id, T.FILE_PARTLY(has)]));
@@ -2173,7 +2250,7 @@ async function sendNow(again, wrote) {
     await giveFiles();
   };
   const pending = state.chat[drawing ? 'sendPicture' : 'send']({
-    conv, asked: edit ? null : old, offering: off, trial: trial ?? null, agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(), searchNow: () => (wantSearch() ? state.api.search() : null), pagesNow: () => wantSearch() && state.api.pages(),
+    conv, instructions: instructions(), asked: edit ? null : old, offering: off, trial: trial ?? null, agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(), searchNow: () => (wantSearch() ? state.api.search() : null), pagesNow: () => wantSearch() && state.api.pages(),
     shown: old ? own.shown : waiting.map(({ id, type, w, h: high, name }) => ({ id, type, w, h: high, name })),
     attached: old ? own.files : attached,
     refusedOnce: old ? old.refused === true : waiting.some((x) => x.refusedIn === conv.id),

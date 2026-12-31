@@ -558,7 +558,10 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     const p = handle(ctx).catch((e) => (e?.code === 'handed_over' && ctx.reserved && !ctx.ledgerEnded && !fsm.path.includes(S.Streaming) ? notSent(ctx) : internalEnd(ctx)));
     inflight.add(p);
     atWork.add(ctx);
-    if (answer) answers++;
+    if (answer) {
+      answers++;
+      sink.answers?.(() => ctx.forwarded === true && atWork.has(ctx)); // crowd.js; an answer that has ended is none, also with the next request begun behind it
+    }
     try {
       await p;
     } finally {

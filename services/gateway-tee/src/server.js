@@ -30,6 +30,7 @@ import { GOOGLE_RETURN_PATH, googleReturn } from './google-return.js';
 import { versionParam } from './accepted-archive.js';
 import { createBodyBudget } from './body-budget.js';
 import { createCrowd } from './crowd.js';
+import { createTurnByAddress } from './turn-by-address.js';
 
 const NONCE_RE = /^[0-9a-f]{64}$/; // hex32 (idyl-protocol: AttestationResponse.nonce)
 
@@ -131,6 +132,8 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
   // A simulated quoter (tests, dev) without a given hash: the code hash its compose names. Never for a real quoter:
   // production (main.js) always passes the hash of its own /app.
   const codeSha256 = given ?? (quoter?.simulated === true ? quoter.simulatedCodeSha256 ?? null : null);
+  const proofs = createTurnByAddress(); // each is made anew and costs the machine time
+  const proving = new WeakSet(); // connections that wait for one: a second one behind it, sent without waiting for the first, is not kept
   const doc = (res, get) => {
     const d = get?.();
     return d ? json(res, 200, d) : json(res, 503, { code: ERR.INTERNAL });
@@ -169,7 +172,15 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
         // ?code=1: report_data v2 binds the running code's hash (code-hash.js; checked by the client)
         const code = url.searchParams.get('code');
         if (code !== null && code !== '1') return json(res, 400, { code: ERR.BAD_REQUEST });
-        return json(res, 200, await attestation({ keys, tlsSpki, quoter, nonce, codeSha256, withCode: code === '1' && !!codeSha256 }));
+        const from = req.socket ?? req;
+        if (proving.has(from)) return json(res, 503, { code: ERR.BUSY });
+        proving.add(from);
+        try {
+          const proof = await proofs.run(peerOf(req.socket), (gone) => (res.destroyed ? gone() : res.once('close', gone)), () => attestation({ keys, tlsSpki, quoter, nonce, codeSha256, withCode: code === '1' && !!codeSha256 }));
+          return proof ? json(res, 200, proof) : undefined;
+        } finally {
+          proving.delete(from);
+        }
       }
       if (req.method === 'GET' && url.pathname === P.HTTP.RELEASE_LIST) return doc(res, releaseList);
       if (req.method === 'GET' && url.pathname === P.HTTP.ACCEPTED_LIST) {
@@ -197,6 +208,7 @@ export function createHandler({ gateway, keys, tlsSpki, quoter, releaseList, acc
           const sink = responseSink(res);
           sink.peer = peerOf(req.socket); // login.* rate limits only (login.js); never logged or stored
           sink.where = where;
+          sink.answers = req.socket.idylCrowd?.answers;
           return await gateway.handleSealed(body, sink);
         } finally {
           place.leave();

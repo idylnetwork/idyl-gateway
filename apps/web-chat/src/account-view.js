@@ -563,6 +563,12 @@ export function createAccountView({ api, actions, gatewayState }) {
             note(T.RECOVERY_NOTICE), h('button', { type: 'button', id: 'sign-out', class: 'btn-ghost btn-sm', onclick: actions.signOut, text: 'Sign out' })),
           card('Active sign-ins', table('Active sign-ins', ['Signed in', 'Ends', 'Where'], sessions.map((s) => [when(s.signed_in_at), when(s.expires_at), s.current ? (actions.signInKept() ? 'This browser' : 'This tab') : 'Another sign-in'])),
             note(more ? 'Only the newest are shown. ' : null, 'IDYL does not record the device or address of a sign-in. ', actions.signInKept() ? '“Sign out” ends the one of this browser, in all its tabs; “Sign out everywhere” ends all of them at once. To keep a sign-in only in its tab, sign out and turn off “Keep me signed in on this browser” before you sign in again. Closing the tab does not end it at the gateway: sign out when you are done.' : '“Sign out” ends the one of this tab; “Sign out everywhere” ends all of them at once. Closing the tab does not end it at the gateway: sign out when you are done.'), endAll()),
+          card(T.INSTRUCTIONS.title,
+            h('textarea', { id: 'instructions', class: 'ac-instructions', rows: 4, 'aria-label': T.INSTRUCTIONS.title, 'aria-describedby': 'instructions-note', placeholder: T.INSTRUCTIONS.example, oninput: ({ target }) => {
+              target.defaultValue = target.value; // kept: nothing half-filled that a redraw must wait for
+              document.querySelector('#instructions-error').textContent = actions.setInstructions(target.value) ? '' : T.NOT_SAVED;
+            } }, actions.instructions()),
+            h('p', { id: 'instructions-error', class: 'ac-off', role: 'alert' }), h('p', { id: 'instructions-note', class: 'muted', text: T.INSTRUCTIONS.note })),
           card('This browser',
             h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'keep-history', checked: actions.keepHistory(), onchange: (e) => actions.setKeepHistory(e.target.checked, e.target) }), ' Keep conversations in this browser'),
             note(T.HISTORY_NOTE), h('button', { type: 'button', class: 'wc-link', onclick: actions.deleteAllConversations, text: 'Delete all conversations' }),

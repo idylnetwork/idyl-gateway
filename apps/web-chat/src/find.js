@@ -11,7 +11,7 @@ export function small(text) {
 export const wordsOf = (query) => small(query).split(/\s+/).filter(Boolean);
 
 /** What a person reads of a message: its text and the names of its files. */
-const textOf = (m) => [onlyPicture(m) ? '' : m.content, ...(m.files ?? []).map((f) => f.name)].filter(Boolean).join('\n');
+const textOf = (m) => [onlyPicture(m) ? '' : m.content, ...[...m.files ?? [], ...m.made ?? []].map((f) => f.name)].filter(Boolean).join('\n');
 
 const read = new WeakMap(); // a kept conversation → what the search reads of it, once
 function linesOf(conv) {

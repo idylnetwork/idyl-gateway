@@ -9,7 +9,7 @@ function req(r) {
 }
 
 /** Pinned conversations first (the last pinned on top), then the newest. */
-const byPlace = (a, b) => (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) || b.updatedAt - a.updatedAt;
+export const byPlace = (a, b) => (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) || b.updatedAt - a.updatedAt;
 
 /** IndexedDB history; memoryHistory() when IndexedDB is not there (a private window that refuses it, tests). */
 export async function openHistory(idb) {

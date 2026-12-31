@@ -45,7 +45,7 @@ export function createPlainApi({ gateway }) {
       const code = await gateway.plainAuth(cred(key));
       if (code) throw errorOf(code, { topups: gateway.topupsNow() });
     },
-    async chat({ key, payload, stream, res, responder, idempotencyKey, toolsFromHistory, placeOf }) {
+    async chat({ key, payload, stream, req, res, responder, idempotencyKey, toolsFromHistory, placeOf }) {
       if (!gateway.offers(payload.offering)) throw modelNotFound();
       // that a model does not see is for the gateway to say: there the request counts in the key's limit (R-P7)
       refusedByModel((await gateway.plainCatalog(cred(key))).find((o) => o.id === payload.offering), payload, { toolsFromHistory });
@@ -75,6 +75,7 @@ export function createPlainApi({ gateway }) {
         plain: () => answer().fail(ERR.DRAINING),
         onClose: (fn) => closeFns.add(fn),
         offClose: (fn) => closeFns.delete(fn),
+        answers: req.socket?.idylCrowd?.answers,
       };
       res.on('close', () => {
         if (res.writableFinished) return;

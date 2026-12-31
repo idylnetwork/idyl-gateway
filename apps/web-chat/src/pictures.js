@@ -110,13 +110,13 @@ export const stepMessages = (content, calls, results) => [
   ...calls.map((c, i) => ({ role: 'tool', tool_call_id: c.id, content: results[i] })),
 ];
 
-/** The answer's text in pieces, each with the picture, the search or the page after it (the last one has none). */
+/** The answer's text in pieces, each with the picture, the search, the page or the file after it (the last one has none). */
 export function pieces(m) {
   const out = [];
   let from = 0;
-  const parts = [...(m.searches ?? []).map((search) => ({ search, picture: null })), ...(m.reads ?? []).map((read) => ({ read, picture: null, search: null })), ...(m.pictures ?? []).map((picture) => ({ picture, search: null }))];
-  const of = (p) => p.picture ?? p.search ?? p.read;
-  if (m.searches?.length || m.reads?.length) parts.sort((a, b) => of(a).at - of(b).at || of(a).startedAt - of(b).startedAt); // pictures alone stand in their order already
+  const parts = [...(m.searches ?? []).map((search) => ({ search, picture: null })), ...(m.reads ?? []).map((read) => ({ read, picture: null, search: null })), ...(m.made ?? []).map((made) => ({ made, picture: null, search: null })), ...(m.pictures ?? []).map((picture) => ({ picture, search: null }))];
+  const of = (p) => p.picture ?? p.search ?? p.read ?? p.made;
+  if (m.searches?.length || m.reads?.length || m.made?.length) parts.sort((a, b) => of(a).at - of(b).at || of(a).startedAt - of(b).startedAt); // pictures alone stand in their order already
   for (const p of parts) {
     const { at } = of(p);
     out.push({ text: m.content.slice(from, at), ...p });
@@ -125,17 +125,17 @@ export function pieces(m) {
   out.push({ text: m.content.slice(from), picture: null, search: null });
   return out;
 }
-export const tailOf = (m) => m.content.slice(Math.max(m.pictures?.at(-1)?.at ?? 0, m.searches?.at(-1)?.at ?? 0, m.reads?.at(-1)?.at ?? 0));
+export const tailOf = (m) => m.content.slice(Math.max(m.pictures?.at(-1)?.at ?? 0, m.searches?.at(-1)?.at ?? 0, m.reads?.at(-1)?.at ?? 0, m.made?.at(-1)?.at ?? 0));
 const callId = ({ id }) => `call_${id.replace(/[^A-Za-z0-9]/g, '')}`.slice(0, 64);
 /**
  * An earlier answer for a model that has the tool: with the calls it made, so that it goes on using the tool. draws: it has the one for pictures.
- * stepOf(piece): a search or a page of it as { id, name, args, said, last }; without it they are left out.
+ * stepOf(piece): a search, a page or a file of it as { id, name, args, said, last }; without it they are left out.
  */
 export function earlierAnswer(m, { draws = true, stepOf = null } = {}) {
   const out = [];
   let tail = '';
   let last = null;
-  for (const piece of pieces({ ...m, pictures: draws ? madeIn(m) : [], ...(stepOf ? {} : { searches: [], reads: [] }) })) {
+  for (const piece of pieces({ ...m, pictures: draws ? madeIn(m) : [], ...(stepOf ? {} : { searches: [], reads: [], made: [] }) })) {
     const { text, picture } = piece;
     const step = picture ? { id: picture.id, name: TOOL_NAME, args: { prompt: picture.prompt, size: picture.size }, said: TOOL_RESULT.done, last: 'Here is the picture.' } : stepOf?.(piece) ?? null;
     if (step) out.push(...stepMessages(text, [{ id: callId(step), name: step.name, arguments: JSON.stringify(step.args) }], [step.said]));

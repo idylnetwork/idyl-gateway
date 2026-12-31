@@ -41,7 +41,7 @@ export function versionsAt(conv, m) {
 export const everyMessage = (conv) => [...conv.messages, ...(conv.aside ?? []).flatMap((w) => w.messages)];
 
 /** An answer without anything in it that cost nothing, as far as is known: an error alone. */
-export const nothingIn = (m) => Boolean(m.error) && !m.content?.trim() && !m.thinking && !m.pictures?.length && !m.searches?.length && !m.reads?.length && !m.read?.length && !(m.charge > 0) && !m.chargedWhole;
+export const nothingIn = (m) => Boolean(m.error) && !m.content?.trim() && !m.thinking && !m.pictures?.length && !m.searches?.length && !m.reads?.length && !m.made?.length && !m.read?.length && !(m.charge > 0) && !m.chargedWhole;
 
 /** Taken out for good, whether it is shown or not; what followed it follows the one before. */
 function without(ways, ids) {

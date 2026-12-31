@@ -24,5 +24,8 @@
     "@phala/dcap-qvl": "0.7.5",
     "@tinfoilsh/verifier": "2.1.0",
     "yaml": "2.9.1"
+  },
+  "overrides": {
+    "ws": "8.23.4"
   }
 }

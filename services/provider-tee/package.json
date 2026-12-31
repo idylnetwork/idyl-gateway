@@ -27,5 +27,8 @@
     "@phala/dcap-qvl": "0.7.5",
     "ed2curve": "0.3.0",
     "tweetnacl": "1.0.3"
+  },
+  "overrides": {
+    "ws": "8.23.4"
   }
 }

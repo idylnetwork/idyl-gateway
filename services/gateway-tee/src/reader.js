@@ -17,12 +17,13 @@ import { createBox, Lost } from './reader-box.js';
  * Bounds of the machine, not of a person: whoever finds no place waits for one. Measured in a machine of one core and 2 GB (2026-12-31).
  * To wait for a site costs next to nothing, so many reads do that side by side (AT_ONCE, PER_ADDRESS); counted tightly is what holds memory: a body
  * beyond FIRST_BYTES (LONG), a file beyond BYTES (LARGE), what is being taken apart (PARSE, FILES).
+ * FILE_LEAST_MS: so much of a read's time is left for its file, else it waits no longer. USE_MS: so long it counts how long an account's files took.
  * PIECE_BYTES: what each piece of a body counts beside its own length. MB: LOAD, PAGE: what JavaScript may take in the reading process and in the
  * thread of a page; FILE: all that the process of a file may take; BOX: all of them together, above which they are ended; WORN: with more than
  * that the process is not kept once nothing is read.
  */
 export const READER = Object.freeze({
-  TOTAL_MS: 20_000, CONNECT_MS: 5_000, ROOM_MS: 5_000, PARSE_MS: 8_000, FILE_MS: 12_000, END_MS: 2_000, IDLE_MS: 60_000, WATCH_MS: 50,
+  TOTAL_MS: 20_000, CONNECT_MS: 5_000, ROOM_MS: 5_000, PARSE_MS: 8_000, FILE_MS: 12_000, FILE_LEAST_MS: 2_000, USE_MS: 600_000, END_MS: 2_000, IDLE_MS: 60_000, WATCH_MS: 50,
   HOPS: 10, HINTS: 20, ADDRESSES: 64, ADDRESS_LENGTH: 8_192, HEADER_BYTES: 64 * 1024,
   FIRST_BYTES: 256 * 1024, BYTES: 5 * 1024 * 1024, WIRE_BYTES: 10 * 1024 * 1024, PIECE_BYTES: 512, FILE_BYTES: 25 * 1024 * 1024, FILE_UNPACKED: 400 * 1024 * 1024, FRAME_BYTES: 240_000,
   AT_ONCE: 256, PER_ACCOUNT: 8, PER_ADDRESS: 32, LONG_AT_ONCE: 16, LONG_PER_ACCOUNT: 4, LARGE_AT_ONCE: 2, PARSE_AT_ONCE: 2, FILES_AT_ONCE: 1,
@@ -94,15 +95,27 @@ function gate(most) {
     };
   };
 }
-/** A place among `most` for everybody, of which an account takes `own` at a time: what one person asks for does not fill the line for the others. */
-function shared(most, own = 1) {
+/**
+ * A place among `most` for everybody, of which an account takes `own` at a time: what one person asks for does not fill the line for the others.
+ * byUse: next is who held such a place for the shortest time lately, so that whoever sends heavy ones again and again is behind the others.
+ */
+function shared(most, own = 1, byUse = false) {
   const each = gate(own);
   const all = gate(most);
+  const used = new Map(); // account → { ms, until: when it is forgotten }, the first to be forgotten first
+  const count = (account, ms) => {
+    const at = performance.now();
+    for (const [a, u] of used) { if (u.until > at) break; used.delete(a); }
+    ms += used.get(account)?.ms ?? 0;
+    used.delete(account);
+    used.set(account, { ms, until: at + READER.USE_MS });
+  };
   return async (account, signal, weight) => {
     const mine = await each(account, signal, weight);
     try {
-      const place = await all('all', signal, weight);
-      return () => { place(); mine(); };
+      const place = await all('all', signal, byUse ? used.get(account)?.ms : weight);
+      const from = performance.now();
+      return () => { if (byUse) count(account, performance.now() - from); place(); mine(); };
     } catch (e) {
       mine();
       throw e;
@@ -131,7 +144,7 @@ export function createReader({ own = [], closed = [], resolve = resolveName, sta
   const turns = createTurns({ perAccount: L.PER_ACCOUNT, atOnce: L.AT_ONCE, waitingMost: ACCOUNT_CONCURRENT_REQUESTS, perMinute: ACCOUNT_REQUESTS_PER_MINUTE, now });
   const atAddress = gate(L.PER_ADDRESS);
   const parsing = shared(L.PARSE_AT_ONCE);
-  const reading = shared(L.FILES_AT_ONCE);
+  const reading = shared(L.FILES_AT_ONCE, 1, true);
   const long = shared(L.LONG_AT_ONCE, L.LONG_PER_ACCOUNT);
   const large = shared(L.LARGE_AT_ONCE);
   const boxes = createBox({ limits: L, stand });
@@ -253,7 +266,7 @@ export function createReader({ own = [], closed = [], resolve = resolveName, sta
     const left = () => Math.max(1, Math.min(L.FILE_MS, endsAt - performance.now()));
     let done;
     try {
-      done = await place(AbortSignal.any([signal, AbortSignal.timeout(Math.ceil(left()))]));
+      done = await place(AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.ceil(endsAt - L.FILE_LEAST_MS - performance.now())))]));
     } catch {
       signal.throwIfAborted();
       throw Object.assign(new Error('busy'), { busy: true }); // files of others were before it

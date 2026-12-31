@@ -103,6 +103,11 @@ body { overflow: hidden; }
 .wc-side-chat { grid-area: 1 / 2 / 4; display: flex; flex-direction: column; min-width: 0; padding: 16px 10px; border-left: 1px solid var(--line); }
 .wc-new { background: var(--ink-850); border: 1px solid var(--line-strong); cursor: pointer; color: var(--bone); }
 .wc-new:hover { border-color: var(--mute); }
+.wc-news { flex: none; display: flex; gap: 6px; }
+.wc-news .wc-new:first-child { flex: 1; }
+#new-temporary { justify-content: center; width: 40px; padding: 0; color: var(--mute); }
+#new-temporary:hover { color: var(--bone); }
+#new-temporary[aria-pressed=true] { color: var(--gold); border-color: #f2bf7266; background: #f2bf7213; }
 .wc-history-title { color: var(--mute); font: 500 11px/1.4 var(--font-mono); text-transform: uppercase; letter-spacing: .1em; margin: 24px 10px 8px; }
 .wc-convs { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 3px; }
 .wc-row { flex: none; display: flex; align-items: center; min-width: 0; border-radius: 9px; color: var(--bone-2); }
@@ -111,6 +116,8 @@ body { overflow: hidden; }
 .wc-conv::before { content: ''; display: inline-block; width: 8px; height: 8px; border: 1px solid var(--mute); border-radius: 50%; margin: 0 12px 1px 2px; }
 .is-on .wc-conv::before { background: var(--gold); border-color: transparent; }
 .wc-row.is-on { background: var(--ink-800); color: var(--bone); }
+.is-temporary .wc-conv::before { border-style: dashed; }
+.is-on.is-temporary .wc-conv::before { background: none; border-color: var(--gold); }
 /* a pinned conversation: the pin in place of the ring */
 .is-pinned .wc-conv::before { display: none; }
 .wc-conv .wc-icon { display: inline-block; width: 15px; height: 15px; margin: 0 8px -2px 0; color: var(--mute); }
@@ -213,6 +220,7 @@ body { overflow: hidden; }
   .wc-convs { flex: 1; min-width: 0; flex-direction: row; scrollbar-width: none; }
   .wc-conv::before { display: none; }
   .wc-row { max-width: min(200px, 100%); }
+  #new-temporary { width: 36px; }
   .wc-row.is-renaming { flex-basis: min(280px, 100%); max-width: 100%; }
   .wc-find, .wc-rename { height: 36px; font-size: 16px; }
   .wc-find { width: 36px; margin: 0; padding: 0; text-indent: -99px; cursor: pointer; }
@@ -264,6 +272,8 @@ body { overflow: hidden; }
 .wc-empty-title { line-height: 1.1; text-wrap: balance; font-family: var(--font-display); font-weight: 400; font-size: clamp(36px, 4.6cqw, 54px); margin: 0; letter-spacing: -0.02em; }
 .wc-empty-title em { color: var(--gold-2); }
 .wc-empty p { max-width: 60ch; font-size: 14px; line-height: 1.65; margin: 6px 0 0; }
+.wc-empty .wc-temporary { margin: 0 0 6px; padding: 7px 14px; border: 1px dashed var(--line-strong); border-radius: 14px; font-size: 13px; line-height: 1.45; color: var(--mute); }
+.wc-temporary strong { margin-right: 8px; font-weight: 550; color: var(--gold); }
 .wc-examples { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 20px; }
 .wc-example { text-align: left; padding: 15px 16px; text-wrap: pretty; transition: background .18s, border-color .18s; border-radius: var(--r-md); border: 1px solid var(--line); background: var(--ink-900); color: var(--bone-2); font: 13px/1.4 var(--font-ui); cursor: pointer; }
 .wc-example:hover { background: var(--ink-850); border-color: var(--gold-deep); color: var(--bone); }
@@ -514,6 +524,18 @@ body { overflow: hidden; }
 .wc-read .md-link { color: var(--gold); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .wc-read .md-link:focus-visible { outline: 1px solid var(--gold); outline-offset: 2px; }
 .wc-read-name { margin-left: 4px; }
+/* A file that a model made (made-view.js); the menu of the icon that saves an answer or a table */
+.wc-made { margin: 10px 0; max-width: 440px; }
+.wc-made-file { display: flex; align-items: center; gap: 10px; box-sizing: border-box; width: 100%; min-height: 46px; padding: 8px 14px 8px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--ink-900); color: var(--bone); font: 500 13.5px/1.4 var(--font-ui); text-align: left; cursor: pointer; }
+.wc-made-file:hover { border-color: var(--line-strong); background: var(--ink-850); }
+.wc-made-file .wc-icon { flex: none; width: 17px; height: 17px; color: var(--gold); }
+.wc-made-name { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.wc-made-act { display: inline-flex; flex: none; align-items: center; gap: 6px; font-size: 12.5px; color: var(--bone-2); }
+.wc-made-act .wc-icon { width: 15px; height: 15px; color: inherit; }
+.wc-made-file:hover .wc-made-act { color: var(--bone); }
+.wc-made p { margin: 6px 0 0; font-size: 13px; }
+.wc-save { position: relative; display: inline-grid; }
+.wc-menu.is-in { position: absolute; min-width: 120px; }
 .wc-search-none { margin: 8px 0; font-size: 13px; overflow-wrap: anywhere; }
 #sight, #spare { display: flex; gap: 14px; white-space: nowrap; }
 #sight > span, #spare > span, #sight button:first-of-type, #spare button:first-of-type { flex: none; }
@@ -645,6 +667,9 @@ body { overflow: hidden; }
 .chat-text.is-md .md-copy:hover { color: var(--bone); border-color: var(--line-strong); }
 .chat-text.is-md .md-code pre { margin: 0; border: 0; border-radius: 0; background: none; padding: 10px 12px; overflow: auto; max-height: 480px; font-family: var(--font-mono); font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; user-select: text; }
 .chat-text.is-md .md-table { overflow-x: auto; }
+.chat-text.is-md .md-table-box { width: fit-content; max-width: 100%; margin: 0 0 10px; }
+.chat-text.is-md .md-table-box > .md-table { margin: 0; }
+.chat-text.is-md .wc-save.is-table { display: grid; width: 28px; margin: 5px 0 0 auto; -webkit-user-select: none; user-select: none; }
 .chat-text.is-md table { max-width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 .chat-text.is-md th, .chat-text.is-md td { border: 1px solid var(--line); padding: 6px 12px; text-align: left; vertical-align: top; }
 .chat-text.is-md th { min-width: 6.5em; font-weight: 560; background: var(--ink-800); }
