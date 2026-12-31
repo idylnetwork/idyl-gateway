@@ -3,10 +3,11 @@
 // a string can never become HTML). Answers render with Desktop's Markdown renderer (markdown.js, a byte-identical
 // copy). The sign-in stays in this browser until the gateway ends it, or in this tab only (session.js); never a cookie.
 import { createWebGateway } from './gateway.js';
-import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, acceptedPrice, askedAgain, dearerThan, askedPrice, nothingCame, kindAgreed, canContinue, turns } from './chat.js';
+import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, acceptedPrice, askedAgain, dearerThan, askedPrice, nothingCame, kindAgreed, canContinue, newDay, turns } from './chat.js';
 import { mergeMessages, openHistory, memoryHistory, titleOf } from './history.js';
 import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
+import { viewOf } from './steps.js';
 import { wallets, walletSignIn } from './wallet.js';
 import { markdownEl, streamInto } from './markdown.js';
 import { h, copyAnswer, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
@@ -24,10 +25,12 @@ import { createDictation, dictationState } from './dictation.js';
 import { LIMITS, going, kept as keptPicture, onlyPicture, seesNow, shownIn } from './sight.js';
 import { attachButton, createDraft, isPictureFile, pastedFiles, shownEl } from './sight-view.js';
 import { createFiles, filesIn } from './files.js';
+import { searchFor } from './search.js';
+import { readFor, siteOf } from './read.js';
+import { readEl, reading, searchEl, searching } from './search-view.js';
 import { memoryFiles, openFiles } from './file-store.js';
 import { createFileDraft, filesEl, looksEl, setPartly, signsOf } from './file-view.js';
 import { typedRoom } from '../../../packages/idyl-files/src/bytes.js';
-import { folded } from '../../../packages/idyl-files/src/fold.js';
 import { firstNotes, NOT, readingEnd } from '../../../packages/idyl-files/src/say.js';
 import { dictationView, micButton } from './dictation-view.js';
 import * as T from './text.js';
@@ -112,7 +115,7 @@ export async function start({ config, root = document.body }) {
   state.view = createAccountView({
     api: state.api,
     actions: {
-      signOut, signedOut: (text = T.refusalText('auth_failed'), everywhere = false) => leaveAccount(text, { everywhere }), signInKept: () => !state.session?.tab, openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory, wantPictures, setWantPictures,
+      signOut, signedOut: (text = T.refusalText('auth_failed'), everywhere = false) => leaveAccount(text, { everywhere }), signInKept: () => !state.session?.tab, openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory, wantPictures, setWantPictures, wantSearch, setWantSearch,
       setAccount,
       setTopup: (on) => { state.topup = on; }, // drawn with the account, which comes right after
       setOfferings: (list) => {
@@ -228,18 +231,24 @@ async function setKeepHistory(on, box) {
   renderSide();
 }
 
-const PICTURES_KEY = 'idyl.web.pictures';
-let picturesHere = null; // this tab's own word, only when the browser would not keep it
-/** Read each time: another tab may have turned it off. */
-function wantPictures() {
-  if (picturesHere !== null) return picturesHere;
-  try { return globalThis.localStorage.getItem(PICTURES_KEY) !== 'off'; } catch { return true; }
+/** A switch of this browser that is on until the person turns it off. */
+function onUntilOff(key) {
+  let here = null; // this tab's own word, only when the browser would not keep it
+  return [
+    /** Read each time: another tab may have turned it off. */
+    () => {
+      if (here !== null) return here;
+      try { return globalThis.localStorage.getItem(key) !== 'off'; } catch { return true; }
+    },
+    (on) => {
+      here = null;
+      try { if (on) globalThis.localStorage.removeItem(key); else globalThis.localStorage.setItem(key, 'off'); } catch { here = on; }
+      renderComposer();
+    },
+  ];
 }
-function setWantPictures(on) {
-  picturesHere = null;
-  try { if (on) globalThis.localStorage.removeItem(PICTURES_KEY); else globalThis.localStorage.setItem(PICTURES_KEY, 'off'); } catch { picturesHere = on; }
-  renderComposer();
-}
+const [wantPictures, setWantPictures] = onUntilOff('idyl.web.pictures');
+const [wantSearch, setWantSearch] = onUntilOff('idyl.web.search'); // R-WS1
 
 // R-P7: the prices this account agreed to for another provider of a model: once for each model, kept in this browser.
 const AGREED_KEY = 'idyl.web.agreed-prices';
@@ -297,7 +306,7 @@ async function refreshCatalog() {
   }
   const read = (state.refreshing = { session, done: null });
   read.done = readCatalog().then(({ offerings }) => {
-    const text = JSON.stringify([state.api.images(), state.api.dictation(), ...offerings.map((o) => ({ ...o, routes: undefined }))]); // not the measured speeds
+    const text = JSON.stringify([state.api.images(), state.api.dictation(), state.api.search(), state.api.pages(), ...offerings.map((o) => ({ ...o, routes: undefined }))]); // not the measured speeds
     if (state.session !== session) return;
     const { asks } = state;
     state.asks = askedAgain(asks, offerings.find((o) => o.id === asks?.id));
@@ -1105,6 +1114,8 @@ function othersAnswers(conv, messages, isHeld) {
     if (isHeld(m)) { state.elsewhere.add(m.id); continue; }
     Object.assign(m, { pending: false, error: 'cut', label: 'cut' });
     for (const p of m.pictures ?? []) if (p.state === 'making') Object.assign(p, { state: 'failed', unsure: true });
+    for (const s of m.searches ?? []) if (s.state === 'searching') Object.assign(s, { state: 'failed', error: 'lost', unsure: true });
+    for (const r of m.reads ?? []) if (r.state === 'reading') Object.assign(r, { state: 'failed', error: 'lost' });
   }
   if (state.elsewhere.size) elsewhereTimer = setTimeout(() => readOthers(conv).catch(() => { /* the next opening */ }), 1000);
 }
@@ -1242,8 +1253,8 @@ function watchThread() {
 const seconds = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
 /** What a pending answer is doing now, with the time it has taken. */
 const making = (m) => m.pictures?.find((p) => p.state === 'making');
-const pendingWord = (m) => (m.looking ? m.looking : m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
-const pendingTime = (m) => (m.looking ? ` ${seconds(Date.now() - m.lookingFrom)}` : m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
+const pendingWord = (m) => (searching(m) ? T.SEARCHING(searching(m).query) : reading(m).length ? T.READING_PAGES(reading(m).map((r) => siteOf(r.url))) : m.looking ? m.looking : m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
+const pendingTime = (m) => (searching(m) || reading(m).length || m.looking ? ` ${seconds(Date.now() - ((searching(m) ?? reading(m)[0])?.startedAt ?? m.lookingFrom))}` : m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
 const pendingEl = (m) => h('span', { class: 'wc-pending', 'aria-live': 'off' }, h('span', {}, h('span', { class: 'wc-doing', text: pendingWord(m) }), h('span', { class: 'wc-dots', text: '...' }), h('span', { class: 'wc-time tnum', text: pendingTime(m) })));
 const thoughtText = (m) => (m.pending && !m.content.trim() ? 'Thinking' : m.thinkingMs >= 1000 ? `Thought for ${seconds(m.thinkingMs)}` : 'Thinking');
 
@@ -1256,8 +1267,8 @@ function messageEl(m, open = false) {
   if (m.role === 'user') return h('div', { class: 'chat-msg is-user', dataset: { id: m.id } }, m.shown?.length ? shownEl(m, state.shown, goingOn()) : null, m.files?.length ? filesEl(m, state.gone) : null, onlyPicture(m) || !m.content ? null : h('div', { class: 'chat-text', text: m.content }));
   const cls = ['chat-msg', 'is-assistant', m.pending ? 'is-pending' : '', m.label ? `is-${m.label}` : '', m.error ? 'is-error' : ''].join(' ');
   // The last piece is always there: the answer goes on in it.
-  const { view } = folded(m); // what it wrote between its looks into files stands folded with them
-  const body = pieces(view).map(({ text, picture }) => [text.trim() ? markdownEl(document, text) : picture ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : null]);
+  const view = viewOf(m); // what it wrote between its looks into files stands folded with them
+  const body = pieces(view).map(({ text, picture, search, read }) => [text.trim() ? markdownEl(document, text) : picture || search || read ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : search ? searchEl(search) : read ? readEl(read) : null]);
   const foot = [];
   if (!m.pending && view.content.trim()) foot.push(copyAnswer(view.content));
   if (m.pending && state.elsewhere.has(m.id)) foot.push(h('span', { class: 'muted', text: T.OTHER_TAB }));
@@ -1267,7 +1278,7 @@ function messageEl(m, open = false) {
   if (Number.isSafeInteger(m.charge) && !m.pending && !m.direct) foot.push(h('span', { class: 'wc-charge tnum', text: `Charged ${fmtMicro(m.charge)}` }));
   if (m.evidence && !m.pending) foot.push(evidenceEl(m)); // of an answer that takes several requests: when all are there
   const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing && !m.why ? `${T.refusalText(m.error)} Nothing was sent.` : T.answerErrorText(m), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: T.stoppedText(m) }) : null;
-  const silent = !m.pending && !m.error && m.thinking && !m.content.trim() && !m.pictures?.length ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
+  const silent = !m.pending && !m.error && (m.thinking || m.searches?.length || m.reads?.length) && !m.content.trim() && !m.pictures?.length ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
   const early = earlyEl(m);
   return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, looksEl(m, (t) => markdownEl(document, t)), body, silent, early, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
 }
@@ -1488,6 +1499,9 @@ function renderCap(files = null) {
   if (tip) cap.parentNode.dataset.tip = tip; else delete cap.parentNode.dataset.tip;
   if (files) cap.setAttribute('aria-description', files); else cap.removeAttribute('aria-description');
 }
+/** The model gets the tool for a web search with the next message (chat.js send). */
+const maySearch = (off) => trialHas(state.account?.trial, 'searches') && searchFor(state.api.search(), off, wantSearch()) !== null;
+const mayRead = (off) => trialMore(state.account?.trial) && readFor(state.api.pages(), off, wantSearch()); // the same for a web page
 let filesSaid = { key: null };
 /**
  * What the files cost with the next message is in the tip of the limit (R-F10); what this model gets only in part, on the file itself
@@ -1514,7 +1528,7 @@ function renderFiles(off) {
     if (filesSaid.key !== key) {
       const said = (filesSaid = { ...(filesSaid.at === at ? filesSaid : {}), key, at, model: off.id });
       const messages = [...(conv?.messages ?? []), { role: 'user', content: '', files: list }];
-      state.files.words((say, o) => turns(messages, pictureMode(state.api.images(), off, wantPictures()), null, { say, read: o.read }), messages, off, { typed }).catch(() => null).then((word) => {
+      state.files.words((say, o) => turns(messages, pictureMode(state.api.images(), off, wantPictures()), null, { say, read: o.read, day: newDay(conv?.messages ?? [], Date.now()), seeks: maySearch(off), opens: mayRead(off) }), messages, off, { typed }).catch(() => null).then((word) => {
         if (filesSaid !== said) return;
         said.details = word?.details ?? null;
         said.partly = new Map([...(word?.partly ?? [])].map(([id, has]) => [id, T.FILE_PARTLY(has)]));
@@ -1911,7 +1925,7 @@ async function sendNow(again, wrote) {
   const status = () => { // the dots' own element is left alone, so their animation runs on
     const el = shown()?.querySelector('.wc-pending');
     if (!el) return;
-    const { view } = folded(live);
+    const view = viewOf(live);
     el.querySelector('.wc-doing').textContent = pendingWord(view);
     el.querySelector('.wc-time').textContent = pendingTime(view);
   };
@@ -1943,7 +1957,7 @@ async function sendNow(again, wrote) {
     await giveFiles();
   };
   const pending = state.chat[drawing ? 'sendPicture' : 'send']({
-    conv, offering: off, trial: trial ?? null, agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(),
+    conv, offering: off, trial: trial ?? null, agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(), searchNow: () => (wantSearch() ? state.api.search() : null), pagesNow: () => wantSearch() && state.api.pages(),
     shown: waiting.map(({ id, type, w, h: high, name }) => ({ id, type, w, h: high, name })),
     attached,
     refusedOnce: waiting.some((x) => x.refusedIn === conv.id),
@@ -1975,7 +1989,7 @@ async function sendNow(again, wrote) {
         status();
       }
       const target = [...(el?.querySelectorAll('.chat-text') ?? [])].at(-1);
-      if (target) { if (!target.classList.contains('is-md')) target.classList.add('is-md'); streamInto(target, tailOf(folded(reply).view)); }
+      if (target) { if (!target.classList.contains('is-md')) target.classList.add('is-md'); streamInto(target, tailOf(viewOf(reply))); }
       if (following) toEnd();
     },
   });
@@ -2013,7 +2027,7 @@ async function sendNow(again, wrote) {
     return leaveAccount(T.refusalText('auth_failed'));
   }
   if (['price_changed', 'rate_limited', 'no_route', 'provider_check_failed', 'no_sight'].includes(reply?.error)) await refreshCatalog(); // the price now (another route may take over), with the line that says so; or the model turns grey
-  else if (reply?.paidMore || reply?.pictures?.some((p) => p.state !== 'done')) await refreshCatalog(); // another provider is in use, at its price; pictures may not be available any more
+  else if (reply?.paidMore || [...reply?.pictures ?? [], ...reply?.searches ?? []].some((p) => p.state !== 'done') || reply?.reads?.some((r) => r.error === 'unknown_op')) await refreshCatalog(); // another provider is in use, at its price; pictures, the search or the pages may not be available any more
   const price = drawing || trial ? null : askedPrice(reply, conv, state.offerings.find((o) => o.id === off.id)); // R-P7
   delete reply?.spare;
   delete reply?.paidMore;
@@ -2067,7 +2081,7 @@ async function sendNow(again, wrote) {
     balanceRead(true);
   }
   if (!trial) state.view.changed(Number.isSafeInteger(reply?.balanceAfter) ? reply.balanceAfter : null, state.account?.owed_micro); // the sections ask again
-  if (!trial && (reply?.balanceAfter === 0 || reply?.error === 'no_funds' || reply?.pictures?.some((p) => p.unsure || p.error === 'no_funds'))) refreshAccount();
+  if (!trial && (reply?.balanceAfter === 0 || reply?.error === 'no_funds' || [...reply?.pictures ?? [], ...reply?.searches ?? []].some((p) => p.unsure || p.error === 'no_funds'))) refreshAccount();
   await save(conv, { quiet: takenBack });
   await undo();
   await readShown(conv.messages, have); // another tab may have sent some meanwhile

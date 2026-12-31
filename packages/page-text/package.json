@@ -1,0 +1,12 @@
+{
+  "name": "@idyl/page-text",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A web page's bytes to title, text and links, for a model to read. No scripts run, no requests, no dependencies. Shared by the gateway and IDYL Desktop. Rules: R-WL3, R-X9b.",
+  "type": "module",
+  "license": "MIT",
+  "main": "src/index.js",
+  "exports": { ".": "./src/index.js" },
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test test/*.test.js" }
+}

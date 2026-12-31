@@ -165,6 +165,48 @@ const PICTURE_REFUSAL = {
 export const PICTURE_CHARGE_LATE = Object.freeze({ text: 'Charge not received', title: 'The connection broke before the charge arrived. The balance and Activity show what was charged.' });
 export const PICTURE_NOT_KEPT = 'This browser could not keep the picture. Download it before you leave this page.';
 export const PICTURE_GONE = 'This picture is not kept in this browser any more.';
+/** Web search in an answer (search.js, R-WS1, R-WS2). The switch in Settings, with what leaves and what it costs; the step, while it runs and after. */
+export const SEARCH_SWITCH = 'Web search in Chat';
+export const SEARCH_NOTE = (price) => `An external service receives the search terms. The model writes them from what you ask, and the answer shows them. The conversation itself, your account and your files are not sent there. A search costs ${price} if it returns results, even if links are filtered. Empty results and errors are free.`;
+export const SEARCHING = (query) => `Searching the web: ${query.length > 80 ? `${query.slice(0, 79)}…` : query}`;
+export const SEARCHED = (query) => `Searched the web: ${query}`;
+export const SEARCH_EMPTY = 'Nothing was found.';
+/** Why there are no results. s: a search of a reply that is not done. */
+export const noSearchText = (s) => {
+  const what = `${s.state === 'stopped' ? 'Web search stopped' : 'Web search failed'}: ${s.query}.`;
+  if (s.trial) return s.error === 'no_funds' ? `${what} The rest of your trial does not cover it.` : what; // nothing of it is ever charged
+  if (s.charge > 0) return `${what} It was already done, so it is charged.`;
+  if (s.unsure) return `${what} If it had found something by then, it is still charged.`;
+  return [what, SEARCH_REFUSAL[s.error], 'Not charged.'].filter(Boolean).join(' ');
+};
+const SEARCH_REFUSAL = {
+  no_funds: 'Your balance is too low for one.',
+  agent_cap: 'This conversation’s spending cap is reached.',
+  price_changed: 'Its price has just changed.',
+  off: 'It was switched off.',
+};
+/** Web pages in an answer (read.js, R-WL6). The same switch in Settings as for the search, what leaves; the step, while it runs and after. None of these texts is approved yet. */
+export const WEB_SWITCH = (search, pages) => (search && pages ? 'Web search and links in Chat' : pages ? 'Links in Chat' : SEARCH_SWITCH);
+export const READ_NOTE = 'The model can open a link that you write or that a search found. IDYL’s gateway fetches the page itself: the site gets the whole link and sees our server, not you. Nothing of your conversation or account goes along. Opening a page is free; the text the model reads counts as input.';
+export const READING_PAGES = (sites) => (sites.length === 1 ? `Reading ${sites[0]}` : `Reading ${sites.length} pages`);
+export const READ = 'Read ';
+export const NOT_READ = (stopped) => (stopped ? 'Stopped reading ' : 'Could not read ');
+/** Behind the site's name. r: a page of a reply that was not read. */
+export const notReadWhy = (r) => (r.state === 'stopped' ? '.' : `: ${NOT_READ_WHY[r.error] ?? 'the page did not arrive.'}`);
+const NOT_READ_WHY = {
+  refused: 'the site does not let our reader in.',
+  sign_in: 'the page needs a sign-in.',
+  missing: 'there is no such page.',
+  site_error: 'the site has a fault right now.',
+  scripts: 'the page shows its text only in a browser.',
+  not_text: 'the link leads to a file, not to a page.',
+  empty: 'there is no text on the page.',
+  no_answer: 'the site does not answer.',
+  not_allowed: 'this is not a public web page.',
+  rate_limited: 'too many pages at once. Ask again in a moment.',
+  unknown_op: 'links cannot be read right now.',
+  off: 'it was switched off.',
+};
 /** Pictures a person sends (sight.js). None of these texts is approved yet. */
 export const ATTACH = 'Attach files';
 export const ATTACH_BOTH = 'Attach files and pictures';
@@ -204,7 +246,7 @@ export const OTHER_MODEL = Object.freeze({ text: 'Other model', name: 'Choose an
 /** m: an answer that ended with an error. "You were not charged" is said of a whole answer only when it is true of all of it. */
 export const answerErrorText = (m) => {
   const text = replyRefusal(m);
-  const unsure = m.pictures?.some((p) => p.unsure);
+  const unsure = [...m.pictures ?? [], ...m.searches ?? []].some((p) => p.unsure);
   if (!text.includes('You were not charged') || !(m.charge > 0 || unsure)) return text;
   return m.charge > 0 ? 'The answer could not be finished. What was made before is charged.' : 'The answer could not be finished. What was made before may be charged.';
 };

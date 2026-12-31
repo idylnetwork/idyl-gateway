@@ -82,10 +82,12 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     const m = mem;
     await ready();
     const cred = credential(); // the prices of the routes this account may use
-    const { offerings, images, dictation } = await gateway.op('catalog', {}, cred ? { credential: cred } : {});
+    const { offerings, images, dictation, search, pages } = await gateway.op('catalog', {}, cred ? { credential: cred } : {});
     m.models = new Map(offerings.map((o) => [o.id, modelName(o)]));
     m.images = images ?? null;
     m.dictation = dictation ?? null;
+    m.search = search ?? null;
+    m.pages = pages === true;
     if (images) m.models.set(images.offering, PICTURE_NAME);
     return offerings;
   });
@@ -187,6 +189,10 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     images: () => mem.images ?? null,
     /** The catalog's `dictation` as last read, or null: switched off, or a gateway without it. */
     dictation: () => mem.dictation ?? null,
+    /** The catalog's `search` as last read (R-WS1), or null: the same. */
+    search: () => mem.search ?? null,
+    /** The gateway reads web pages (R-WL1), as last read. */
+    pages: () => mem.pages === true,
     /** The newest payments as last read, or null. */
     lastDeposits: () => mem.deposits,
     /** A payment may arrive any moment: an address was opened, or one is on its way (for half an hour after the last sign of it). */

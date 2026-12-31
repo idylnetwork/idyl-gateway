@@ -54,6 +54,9 @@ COPY packages/idyl-files/vendor/parts.js /app/packages/idyl-files/vendor/parts.j
 COPY packages/idyl-files/vendor/pdf.js /app/packages/idyl-files/vendor/pdf.js
 COPY packages/idyl-files/vendor/cmaps.js /app/packages/idyl-files/vendor/cmaps.js
 COPY packages/idyl-files/vendor/LICENSES.txt /app/packages/idyl-files/vendor/LICENSES.txt
+# A web page's bytes to text and links (services/gateway-tee/src/reader.js).
+COPY packages/page-text/src /app/packages/page-text/src
+COPY packages/page-text/package.json /app/packages/page-text/package.json
 # /data: the compose's named volume (encrypted disk). Docker gives a NEW named volume the owner of the image's mount
 # point; without this it is root's and the app (USER node, uid 1000 in the node base image) cannot write it: every boot
 # refused (found by the local pilot rehearsal, 2026-12-15).

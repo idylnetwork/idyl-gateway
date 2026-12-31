@@ -1,6 +1,7 @@
 // Pictures in an answer, without the DOM (tested in Node): when a model gets the tool, what it is told, and how a picture is kept
 // with a conversation. The model writes the prompt and calls create_image; chat.js asks the gateway for the picture and tells the
-// model in one line what came of it. Nothing here reads what a person wrote.
+// model in one line what came of it. Nothing here reads what a person wrote. The places of pictures, searches and pages in the text too.
+// Desktop's window has a copy of this file alone (its scripts/prebuild.mjs): no imports. What the web chat adds is in steps.js.
 
 export const TOOL_NAME = 'create_image';
 export const PROMPT_MAX = 4000; // idyl-protocol PICTURE.PROMPT_MAX
@@ -109,28 +110,39 @@ export const stepMessages = (content, calls, results) => [
   ...calls.map((c, i) => ({ role: 'tool', tool_call_id: c.id, content: results[i] })),
 ];
 
-/** The answer's text in pieces, each with the picture after it (the last one has none). */
+/** The answer's text in pieces, each with the picture, the search or the page after it (the last one has none). */
 export function pieces(m) {
   const out = [];
   let from = 0;
-  for (const picture of m.pictures ?? []) {
-    out.push({ text: m.content.slice(from, picture.at), picture });
-    from = picture.at;
+  const parts = [...(m.searches ?? []).map((search) => ({ search, picture: null })), ...(m.reads ?? []).map((read) => ({ read, picture: null, search: null })), ...(m.pictures ?? []).map((picture) => ({ picture, search: null }))];
+  const of = (p) => p.picture ?? p.search ?? p.read;
+  if (m.searches?.length || m.reads?.length) parts.sort((a, b) => of(a).at - of(b).at || of(a).startedAt - of(b).startedAt); // pictures alone stand in their order already
+  for (const p of parts) {
+    const { at } = of(p);
+    out.push({ text: m.content.slice(from, at), ...p });
+    from = at;
   }
-  out.push({ text: m.content.slice(from), picture: null });
+  out.push({ text: m.content.slice(from), picture: null, search: null });
   return out;
 }
-export const tailOf = (m) => m.content.slice(m.pictures?.at(-1)?.at ?? 0);
-
-/** An earlier answer for a model that has the tool: with the calls it made, so that it goes on using the tool. */
-export function earlierAnswer(m) {
+export const tailOf = (m) => m.content.slice(Math.max(m.pictures?.at(-1)?.at ?? 0, m.searches?.at(-1)?.at ?? 0, m.reads?.at(-1)?.at ?? 0));
+const callId = ({ id }) => `call_${id.replace(/[^A-Za-z0-9]/g, '')}`.slice(0, 64);
+/**
+ * An earlier answer for a model that has the tool: with the calls it made, so that it goes on using the tool. draws: it has the one for pictures.
+ * stepOf(piece): a search or a page of it as { id, name, args, said, last }; without it they are left out.
+ */
+export function earlierAnswer(m, { draws = true, stepOf = null } = {}) {
   const out = [];
   let tail = '';
-  for (const { text, picture } of pieces({ ...m, pictures: madeIn(m) })) {
-    if (picture) out.push(...stepMessages(text, [{ id: `call_${picture.id.replace(/[^A-Za-z0-9]/g, '')}`.slice(0, 64), name: TOOL_NAME, arguments: JSON.stringify({ prompt: picture.prompt, size: picture.size }) }], [TOOL_RESULT.done]));
+  let last = null;
+  for (const piece of pieces({ ...m, pictures: draws ? madeIn(m) : [], ...(stepOf ? {} : { searches: [], reads: [] }) })) {
+    const { text, picture } = piece;
+    const step = picture ? { id: picture.id, name: TOOL_NAME, args: { prompt: picture.prompt, size: picture.size }, said: TOOL_RESULT.done, last: 'Here is the picture.' } : stepOf?.(piece) ?? null;
+    if (step) out.push(...stepMessages(text, [{ id: callId(step), name: step.name, arguments: JSON.stringify(step.args) }], [step.said]));
     else tail = text;
+    last = step?.last ?? last;
   }
-  out.push({ role: 'assistant', content: tail.trim() ? tail : 'Here is the picture.' });
+  out.push({ role: 'assistant', content: tail.trimStart() || last });
   return out;
 }
 /** For a model without the tool: said apart from its own answers. Written into them, a model imitates it instead of making a picture (tried). */

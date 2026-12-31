@@ -466,6 +466,19 @@ body { overflow: hidden; }
 .wc-looks ul { margin: 4px 0 0; padding-left: 20px; overflow-wrap: anywhere; }
 .wc-looks .wc-looks-said { list-style: none; margin: 6px 0 2px -20px; }
 .chat-msg.is-assistant.is-assistant .wc-looks .chat-text { padding: 0; border: 0; color: inherit; font-size: inherit; line-height: 1.5; }
+/* a web search in an answer */
+.wc-search { margin: 8px 0; }
+.wc-search summary { max-width: 100%; overflow-wrap: anywhere; }
+.wc-search .md-link { color: var(--gold); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.wc-search .md-link:focus-visible { outline: 1px solid var(--gold); outline-offset: 2px; }
+.wc-search li { margin: 3px 0; }
+.wc-search p { margin: 4px 0 0 20px; }
+.wc-search-site { margin-left: 8px; font-size: 12px; }
+.wc-read { margin: 8px 0; font-size: 13px; overflow-wrap: anywhere; }
+.wc-read .md-link { color: var(--gold); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.wc-read .md-link:focus-visible { outline: 1px solid var(--gold); outline-offset: 2px; }
+.wc-read-name { margin-left: 4px; }
+.wc-search-none { margin: 8px 0; font-size: 13px; overflow-wrap: anywhere; }
 #sight, #spare { display: flex; gap: 14px; white-space: nowrap; }
 #sight > span, #spare > span, #sight button:first-of-type, #spare button:first-of-type { flex: none; }
 #sight button, #spare button { min-width: 0; overflow: hidden; text-overflow: ellipsis; }

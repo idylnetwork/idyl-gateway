@@ -4,7 +4,7 @@
 import { h, fmtMicro, fmtBalance, fmtOwed, scoreBadge, copyValue, partHead } from './dom.js';
 import { createTopupView } from './topup-view.js';
 import { SIMPLE_TASK, simpleTierHint, simpleName } from './picker.js';
-import { trialStatus } from './trial.js';
+import { trialHas, trialStatus } from './trial.js';
 import { CAP_CHOICES, DEFAULT_CAP, NO_LIMIT } from './chat.js';
 import { headerAccount, modelsOf, topupWord } from './account-api.js';
 import { dictationState } from './dictation.js';
@@ -566,7 +566,8 @@ export function createAccountView({ api, actions, gatewayState }) {
           card('This browser',
             h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'keep-history', checked: actions.keepHistory(), onchange: (e) => actions.setKeepHistory(e.target.checked, e.target) }), ' Keep conversations in this browser'),
             note(T.HISTORY_NOTE), h('button', { type: 'button', class: 'wc-link', onclick: actions.deleteAllConversations, text: 'Delete all conversations' }),
-            api.images() ? [h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'want-pictures', checked: actions.wantPictures(), onchange: (e) => actions.setWantPictures(e.target.checked) }), ' Let models create pictures in Chat'), note(T.PICTURES_NOTE(fmtMicro(api.images().price_image), api.images().per_answer))] : null),
+            api.images() ? [h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'want-pictures', checked: actions.wantPictures(), onchange: (e) => actions.setWantPictures(e.target.checked) }), ' Let models create pictures in Chat'), note(T.PICTURES_NOTE(fmtMicro(api.images().price_image), api.images().per_answer))] : null,
+            (api.search() && trialHas(a.trial, 'searches')) || api.pages() ? [h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'want-search', checked: actions.wantSearch(), onchange: (e) => actions.setWantSearch(e.target.checked) }), ` ${T.WEB_SWITCH(api.search() && trialHas(a.trial, 'searches'), api.pages())}`), api.search() && trialHas(a.trial, 'searches') ? note(T.SEARCH_NOTE(fmtMicro(api.search().price))) : null, api.pages() ? note(T.READ_NOTE) : null] : null),
           a.open_consent?.since ? h('section', { class: 'ac-card', id: 'open-yes' }, h('h2', { text: OPEN_YES.title }), note(OPEN_YES.given(new Date(a.open_consent.since).toLocaleDateString('en-US', { dateStyle: 'long' }))),
             h('button', { type: 'button', class: 'btn-ghost btn-sm', onclick: (ev) => stopOpen(ev.currentTarget), text: OPEN_YES.takeBack }), h('div', { role: 'alert' })) : null,
           card('Gateway check', h('p', { text: verified ? 'This page verified IDYL’s gateway before sending anything.' : 'The gateway is not verified.' }),

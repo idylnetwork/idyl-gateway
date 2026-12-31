@@ -177,11 +177,12 @@ function bounded(promiseFn, ms, signal) {
  *                               refusal flood never evicts chat records
  * @param {object} [o.pictures]  pictures.js: protocol v0.21 op image; none → unknown_op
  * @param {object} [o.dictation]  dictation.js: protocol v0.22 op transcribe; none → unknown_op
+ * @param {object} [o.reader]   reader.js: protocol v0.36 op page.read; none → unknown_op
  * @param {string|null} [o.openConsentVersion] R-O4: the warning in force (open.js); null → no open offering can be used
  * @param {string|null} [o.openConsentOldest] a yes to a warning before this one counts no more; null → every yes counts
  * @param {object} [o.topup]     topup/topup.js: crypto top-ups (protocol v0.12); none → topup.networks says enabled false
  */
-export function createGateway({ keys, release, catalog, trialCosts = null, trialsPerDay = Infinity, knownRoutes = null, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, captcha = null, search = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
+export function createGateway({ keys, release, catalog, trialCosts = null, trialsPerDay = Infinity, knownRoutes = null, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, captcha = null, search = null, reader = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
     total: TOTAL_TIMEOUT_MS, // pictures only
@@ -283,6 +284,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
   let answers = 0; // chats, pictures and dictations among `inflight`: what a person would lose
   // R-U8 (1), (7): the hand-over to the next machine. New requests wait here, unopened, until it is known who goes on.
   let waiting = null; // { promise, resolve(gone) } while it is not decided
+  const pagesRead = new Map(); // R-WL5: request id of a page read → { account, at, running }
   let elsewhere = false; // another machine serves: everything new is sent there
   const atWork = new Set(); // the requests that are being worked on
   const shut = () => draining || fenced || doorClosed || waiting !== null || elsewhere;
@@ -582,7 +584,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       const images = pictures ? await bounded(() => pictures.catalog(who.account), t.providerCall).catch(() => undefined) : undefined; // whatever is wrong with pictures: the models stay
       const speech = dictation ? await bounded(() => dictation.catalog(who.account), t.providerCall).catch(() => undefined) : undefined;
       const puzzles = captcha ? captcha.catalog(who.account) : undefined;
-      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}), ...(speech ? { dictation: speech } : {}), ...(puzzles ? { captcha: puzzles } : {}), ...(search ? { search: search.catalog } : {}) });
+      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}), ...(speech ? { dictation: speech } : {}), ...(puzzles ? { captcha: puzzles } : {}), ...(search ? { search: search.catalog } : {}), ...(reader ? { pages: true } : {}) });
     }
     if (request.op.startsWith('login.')) return loginOnce(ctx);
 
@@ -597,6 +599,8 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     }
     const account = { id: auth.account_id, api_key_id: auth.api_key_id ?? null, via: request.cred?.kind, ...routingOf(auth) };
     ctx.accountId = account.id;
+
+    if (request.op === 'page.read') return opRead(ctx, account);
 
     // a picture or a recording: { of: its module, run }, only in our own apps, never with an API key
     const piece = { image: { of: pictures, run: runPicture }, transcribe: { of: dictation, run: runDictation }, captcha: { of: captcha, run: runCaptcha }, search: { of: search, run: runSearch } }[request.op] ?? null;
@@ -1815,7 +1819,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
   async function runSearch(ctx, account) {
     const { fsm, out, sink, request, requestId } = ctx;
     const { payload } = request;
-    const { id, price_out, default_max_tokens: units } = search.spec.offering;
+    const { id, price_out, default_max_tokens: units, routes } = search.spec.offering;
     ctx.refusals = 'search_refused';
     if (payload.max_price < price_out) return refuseEarly(ctx, ERR.PRICE_CHANGED);
     if (ownBlocked(account, request.issued_at) || (concurrent.get(account.id) ?? 0) >= ACCOUNT_CONCURRENT_REQUESTS ||
@@ -1835,7 +1839,9 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
       }
       if (draining || fenced) return refuseEarly(ctx, ERR.ANCHOR);
-      const res = await reserve(ctx, account, { offering_id: id, input_tokens: 0, max_tokens: units, prices: { price_in: 0, price_out } });
+      const sponsor = sponsorOf(ctx, routes); // R-FC2: the free allowance pays what it costs us, or nobody does
+      if (!sponsor) return await refuseUnreserved(ctx, account, ERR.NO_FUNDS);
+      const res = await reserve(ctx, account, { offering_id: id, input_tokens: 0, max_tokens: units, prices: { price_in: 0, price_out }, ...sponsor });
       if (!res) return;
       fsm.to(S.RouteCheck);
       if (sink.closed || ac.signal.aborted) return await refuseReserved(ctx, ERR.INTERNAL);
@@ -1855,7 +1861,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       } catch {
         const code = OWN_CUTS.has(ac.signal.reason) ? ac.signal.reason : ERR.PROVIDER_REFUSED;
         fsm.to(S.Refused);
-        const s = await ledger.refuse({ request_id: requestId, reason: code, usage: NOTHING_BILLED });
+        const s = await ledger.refuse({ request_id: requestId, reason: code, usage: NOTHING_BILLED, ...(sponsor.trial ? { trialCost: 0 } : {}) });
         ctx.ledgerEnded = true;
         return refusedAfterAdmission(ctx, code, s);
       } finally {
@@ -1866,7 +1872,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       out.onFirstData = () => fsm.to(S.Streaming);
       out.data({ search: { results: answer.results } });
       fsm.to(S.Settled);
-      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, proof: 'none', outcome: 'settled', provider_request_id: null });
+      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, ...(sponsor.trial ? { trialCost: answer.billable ? sponsor.trial_cost : 0 } : {}), proof: 'none', outcome: 'settled', provider_request_id: null });
       ctx.ledgerEnded = true;
       if (answer.billable) counters.inc('searches_made');
       return answered(ctx, s, 'none', buildEvidence(ctx, 'none'), null);
@@ -1874,6 +1880,44 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       count(concurrent, account.id, -1);
       cutters.delete(abort);
       sink.offClose?.(onClose);
+    }
+  }
+
+  /**
+   * R-WL1 to R-WL5: one public web page. The ledger hears nothing of it: nothing is held, charged or recorded. The id is remembered for the
+   * replay window, so the same envelope never opens a page twice; the address and what came back are not.
+   */
+  async function opRead(ctx, account) {
+    if (account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
+    if (!reader) return refuseEarly(ctx, ERR.UNKNOWN_OP);
+    const t1 = now();
+    for (const [id, r] of pagesRead) {
+      if (r.at >= t1 - 2 * REPLAY_WINDOW_MS) break;
+      pagesRead.delete(id);
+    }
+    const seen = pagesRead.get(ctx.requestId);
+    if (seen) return refuseEarly(ctx, seen.account !== account.id ? ERR.BAD_REQUEST : seen.running ? ERR.IN_PROGRESS : ERR.INTERNAL, true);
+    if (shut()) return refuseEarly(ctx, ERR.ANCHOR);
+    if (pagesRead.size >= t.opsSeenMax || (concurrent.get(account.id) ?? 0) >= ACCOUNT_CONCURRENT_REQUESTS || !limiter.take(account.id).ok) return refuseEarly(ctx, ERR.RATE_LIMITED);
+    const mine = { account: account.id, at: t1, running: true };
+    pagesRead.set(ctx.requestId, mine);
+    const ac = new AbortController();
+    const abort = () => ac.abort();
+    ctx.sink.onClose(abort);
+    if (ctx.sink.closed) abort();
+    cutters.set(abort, () => true); // a page costs nothing to ask for again
+    count(concurrent, account.id, 1);
+    try {
+      const d = await reader.read({ url: ctx.request.payload.url, account: account.id, signal: ac.signal });
+      counters.inc('pages_read', d.problem ?? 'read');
+      return opResultFrame(ctx, d);
+    } catch (e) {
+      return refuseEarly(ctx, e?.busy ? ERR.RATE_LIMITED : e?.left ? ERR.ANCHOR : ERR.INTERNAL);
+    } finally {
+      mine.running = false;
+      count(concurrent, account.id, -1);
+      cutters.delete(abort);
+      ctx.sink.offClose?.(abort);
     }
   }
 
@@ -2303,7 +2347,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       const trialFloor = (margin) => firstChatFloor(catalog, trialCosts, margin, knownRoutes, account, proto);
       const a = await ledger.account(account.id, { trialFloor });
       const openConsent = openConsentVersion && { version: openConsentVersion, since: saidYes(a.open_consent?.version) ? a.open_consent.since : null };
-      const covers = trialCosts && a.trial && proto >= COVERS_SINCE ? trialCovers({ catalog, prices: trialCosts, pictures: pictures?.spec, captcha: captcha?.spec, dictation: dictation?.spec }) : undefined;
+      const covers = trialCosts && a.trial && proto >= COVERS_SINCE ? trialCovers({ catalog, prices: trialCosts, pictures: pictures?.spec, captcha: captcha?.spec, dictation: dictation?.spec, search: search?.spec }) : undefined;
       if (a.trial?.state === 'busy' && isLeft(account.id)) a.trial.state = 'active'; // the next message waits for what was stopped
       return opResultFrame(ctx, accountResult(trialCosts ? { ...a, covers } : { ...a, trial: undefined }, proto, termsVersion, ledger.usageTotals?.(account.id), openConsent));
     }

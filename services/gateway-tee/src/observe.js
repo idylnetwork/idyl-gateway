@@ -7,6 +7,7 @@
 import { ERR } from './protocol.js';
 import { S } from './state.js';
 import { ADMIN_OPS, ADMIN_RESULTS } from './admin.js';
+import { READ_OUTCOMES } from './reader.js';
 
 const REASONS = new Set([...Object.values(ERR), 'ok']);
 const STATES = new Set(Object.values(S));
@@ -81,6 +82,7 @@ const COUNTERS = Object.freeze({
   dictations_made: null,
   search_refused: REASONS,
   searches_made: null,
+  pages_read: new Set(READ_OUTCOMES), // how reads of web pages ended (reader.js), never which
   captcha_refused: REASONS, // captcha (captcha.js), apart too
   captchas_made: null,
   chat_refusal: new Set(CHAT_REFUSALS), // why a provider call failed before any answer: our own rule, or the provider's HTTP status

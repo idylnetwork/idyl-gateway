@@ -65,7 +65,10 @@ export const TOPUP_NETWORK_STATES = Object.freeze(['ok', 'delayed', 'off']);
 /** Prices of a model as `max_price` and an error's `spare` name them: catalog fields and units; price_cached absent = price_in. */
 export const Price = T.obj({ price_in: T.int(0), price_out: T.int(0), price_cached: T.opt(T.int(0)) });
 
-/** Paid by the account's allowance or refused, never by its balance (R-FC2). On image, transcribe and captcha since v0.31: only a client whose account view says `covers` sends it there. */
+/** v0.36 (R-WL1 to R-WL5): bounds of one page read for a person. */
+export const PAGES = Object.freeze({ URL_MAX: 2048, TITLE_MAX: 300, DESCRIPTION_MAX: 1000, TEXT_MAX: 200_000, LINKS_MAX: 200, LINK_TEXT_MAX: 200 });
+
+/** Paid by the account's allowance or refused, never by its balance (R-FC2). On image, transcribe and captcha since v0.31, on search since v0.35: only a client whose account view says `covers` sends it there. */
 const Trial = T.opt(T.lit(true));
 
 export const OPS = Object.freeze({
@@ -94,8 +97,10 @@ export const OPS = Object.freeze({
   transcribe: { payload: T.obj({ offering: T.nonEmpty(128), audio: T.obj({ type: T.oneOf(...AUDIO_TYPES), data: Recording }), max_price: T.opt(T.int(0)), trial: Trial }) },
   // v0.27: one captcha solved by our captcha service (captcha.js). Answered like a chat: one data frame { captcha } with
   // the value, settlement, evidence. Session only. max_price as for `image`.
-  search: { payload: T.obj({ offering: T.nonEmpty(128), query: T.nonEmpty(500), task_id: T.hex(16), max_price: T.int(0) }) },
+  search: { payload: T.obj({ offering: T.nonEmpty(128), query: T.nonEmpty(500), task_id: T.hex(16), max_price: T.int(0), trial: Trial }) },
   captcha: { payload: CaptchaPayload },
+  // v0.36: one public web page as text. Answered with a result, not like a chat: nothing is charged, nothing of it is kept, and an id is good for one read.
+  'page.read': { payload: T.obj({ url: T.nonEmpty(PAGES.URL_MAX) }) },
   result: { payload: T.obj({ request_id: T.hex(16) }) },
   // v0.2 (R-K2, 2026-12-15): part `part` of the provider evidence whose sha256 is the
   // provider_attestation_hash of request_id's signed bundle (same account as the request). Gateway: every answer
@@ -350,13 +355,15 @@ const OpenConsent = (v, p) => {
 
 /** Result shapes ('result' frame d). */
 export const RESULTS = Object.freeze({
-  catalog: T.obj({ offerings: T.arr(Offering, 1024), images: T.opt(Images), dictation: T.opt(Dictation), captcha: T.opt(Captcha), search: T.opt(T.obj({ offering: T.nonEmpty(128), price: T.int(1) })) }),
+  catalog: T.obj({ offerings: T.arr(Offering, 1024), images: T.opt(Images), dictation: T.opt(Dictation), captcha: T.opt(Captcha), search: T.opt(T.obj({ offering: T.nonEmpty(128), price: T.int(1) })),
+    pages: T.opt(T.lit(true)) }), // v0.36: this gateway reads web pages (op page.read)
   // owed_usd_micro (v0.12): how far below zero the balance is, only when it is (a top-up was taken back); the balance then reads 0.
   account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), owed_usd_micro: T.opt(T.int(1)), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16), terms: T.opt(T.obj({ version: TermsVersion, sign_in: T.bool(), top_up: T.bool() })), usage: T.opt(AccountUsage),
     // v0.29. `remaining` is no count since 2026-12-31: only the money ends the trial. 20 until then, 0 when it has ended (released clients read both).
     // `covers` (v0.31): the offerings a sponsored chat may name, and what else may carry `trial`. Absent: an older gateway, plain text alone.
     trial: T.opt(T.obj({ remaining: T.int(0, 20), state: T.oneOf('active', 'busy', 'ended'),
-      covers: T.opt(T.obj({ offerings: T.arr(T.nonEmpty(128), 1024), tasks: T.bool(), pictures: T.bool(), captchas: T.bool(), dictation: T.bool() })) })),
+      covers: T.opt(T.obj({ offerings: T.arr(T.nonEmpty(128), 1024), tasks: T.bool(), pictures: T.bool(), captchas: T.bool(), dictation: T.bool(),
+        searches: T.opt(T.bool()) })) })), // v0.35: a search may carry `trial` (R-FC2, R-WS2). Absent: an older gateway, no free search
     // v0.23 (R-O4), while the gateway has models of grade `open`: the version of the warning in force, and since when this account's yes stands; null: ask.
     open_consent: T.opt(T.obj({ version: TermsVersion, since: T.nullable(T.int(0)) })) }),
   task: T.obj({ task_id: T.hex(16), budget_cap: T.nullable(T.int(1)), spent: T.int(0), held: T.int(0), closed: T.bool() }),
@@ -462,6 +469,10 @@ export const RESULTS = Object.freeze({
   'open.consent': OpenConsent, // v0.23: what stands now: the version said yes to and since when, or null and null
   // v0.28: taken false with next_in_ms: too early, keep the counts and send them then; without it: not wanted (switched off, or too old a day), drop them
   'errors.report': T.obj({ taken: T.bool(), next_in_ms: T.opt(T.int(0)) }),
+  // v0.36: url: where the page was in the end. problem: why it gives nothing, or, for `scripts`, not all of it; a reader takes a word it does not
+  // know as "could not be read". cut: there is more than text; total: its characters. All of it is foreign text (R-WL3).
+  'page.read': T.obj({ url: T.nonEmpty(PAGES.URL_MAX), title: T.str(PAGES.TITLE_MAX), description: T.str(PAGES.DESCRIPTION_MAX), text: T.str(PAGES.TEXT_MAX),
+    links: T.arr(T.obj({ text: T.str(PAGES.LINK_TEXT_MAX), url: T.nonEmpty(PAGES.URL_MAX) }), PAGES.LINKS_MAX), cut: T.bool(), total: T.int(0), problem: T.opt(T.nonEmpty(32)) }),
   session: T.obj({ session: T.nonEmpty(4096), expires_at: T.int(0), account_id: T.nonEmpty(128), created: T.opt(T.bool()) }),
 });
 export const RESULT_OF = Object.freeze({
@@ -471,12 +482,12 @@ export const RESULT_OF = Object.freeze({
   'evidence.get': 'evidence.part',
   'usage.list': 'usage.list', 'keys.list': 'keys.list', 'keys.create': 'keys.create', 'keys.update': 'keys.update', 'keys.revoke': 'keys.revoke',
   'credits.list': 'credits.list', 'sessions.list': 'sessions.list', 'session.end': 'session.end', 'sessions.end_all': 'sessions.end_all', limits: 'limits',
-  'topup.networks': 'topup.networks', 'topup.address': 'topup.address', 'topup.deposits': 'topup.deposits', 'topup.transfer': 'topup.transfer', 'terms.accept': 'terms.accept', 'open.consent': 'open.consent', 'errors.report': 'errors.report',
+  'topup.networks': 'topup.networks', 'topup.address': 'topup.address', 'topup.deposits': 'topup.deposits', 'topup.transfer': 'topup.transfer', 'terms.accept': 'terms.accept', 'open.consent': 'open.consent', 'errors.report': 'errors.report', 'page.read': 'page.read',
 });
 /** v0.12: the top-up ops. */
 export const TOPUP_OPS = Object.freeze(['topup.networks', 'topup.address', 'topup.deposits', 'topup.transfer']);
 /** v0.11, keys.* and account v0.14, terms.accept v0.15: ops that take a session credential only (an API key gets session_required). */
-export const SESSION_OPS = Object.freeze(['image', 'transcribe', 'captcha', 'search', 'account', 'keys.list', 'keys.create', 'keys.update', 'keys.revoke', 'usage.list', 'credits.list', 'sessions.list', 'session.end', 'sessions.end_all', 'terms.accept', 'open.consent', 'errors.report', ...TOPUP_OPS]);
+export const SESSION_OPS = Object.freeze(['image', 'transcribe', 'captcha', 'search', 'page.read', 'account', 'keys.list', 'keys.create', 'keys.update', 'keys.revoke', 'usage.list', 'credits.list', 'sessions.list', 'session.end', 'sessions.end_all', 'terms.accept', 'open.consent', 'errors.report', ...TOPUP_OPS]);
 /**
  * Compatibility (v0.4, 2026-12-15): result fields added after v0.3, with the minor version that added them.
  * Path segments: a key, or '*' for every element of an array. A gateway strips, for a client of version p, every
@@ -484,10 +495,10 @@ export const SESSION_OPS = Object.freeze(['image', 'transcribe', 'captcha', 'sea
  * so every shape stays closed per version. Every future result field is added here.
  */
 export const RESULT_FIELDS_SINCE = Object.freeze({
-  account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }, { path: ['open_consent'], since: 23 }, { path: ['trial', 'covers'], since: 31 }, { path: ['trial'], since: 29 }],
+  account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }, { path: ['open_consent'], since: 23 }, { path: ['trial', 'covers', 'searches'], since: 35 }, { path: ['trial', 'covers'], since: 31 }, { path: ['trial'], since: 29 }],
   'login.methods': [{ path: ['terms_version'], since: 15 }],
   'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }, { path: ['credits', '*', 'bonus'], since: 20 }],
-  catalog: [{ path: ['captcha', 'capped'], since: 34 }, { path: ['search'], since: 32 }, { path: ['offerings', '*', 'sees'], since: 25 }, ...CAPTCHA.KINDS_28.map((k) => ({ path: ['captcha', 'price', k], since: 28 })), { path: ['captcha'], since: 27 }, { path: ['dictation'], since: 22 }, { path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
+  catalog: [{ path: ['pages'], since: 36 }, { path: ['captcha', 'capped'], since: 34 }, { path: ['search'], since: 32 }, { path: ['offerings', '*', 'sees'], since: 25 }, ...CAPTCHA.KINDS_28.map((k) => ({ path: ['captcha', 'price', k], since: 28 })), { path: ['captcha'], since: 27 }, { path: ['dictation'], since: 22 }, { path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
   'usage.list': [{ path: ['entries', '*', 'searches'], since: 32 }, { path: ['entries', '*', 'captchas'], since: 27 }, { path: ['entries', '*', 'dictations'], since: 22 }, { path: ['entries', '*', 'images'], since: 21 }, { path: ['entries', '*', 'tokens_cached'], since: 13 }, { path: ['entries', '*', 'api_key_id'], since: 14 }],
   'topup.networks': [{ path: ['before_final_usd_micro'], since: 17 }, { path: ['account_day_usd_micro'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'price'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'own'], since: 20 }],
   'topup.address': [{ path: ['day'], since: 17 }],
@@ -495,7 +506,7 @@ export const RESULT_FIELDS_SINCE = Object.freeze({
   limits: [{ path: ['error_counts'], since: 28 }, { path: ['active_api_keys'], since: 14 }, { path: ['api_keys_requests_per_minute'], since: 14 }, { path: ['api_keys_concurrent_requests'], since: 14 }, { path: ['api_url'], since: 14 }, { path: ['answer_max_tokens'], since: 24 }, { path: ['silence_timeout_ms'], since: 24 }],
 });
 /** Ops added after v0.3 (a gateway refuses them from an older client with unknown_op). */
-export const OPS_SINCE = Object.freeze({ 'errors.report': 28, 'open.consent': 23, search: 32, captcha: 27, transcribe: 22, image: 21, 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11, 'topup.networks': 12, 'topup.address': 12, 'topup.deposits': 12, 'topup.transfer': 12, 'keys.list': 14, 'keys.create': 14, 'keys.update': 14, 'keys.revoke': 14, 'terms.accept': 15 });
+export const OPS_SINCE = Object.freeze({ 'page.read': 36, 'errors.report': 28, 'open.consent': 23, search: 32, captcha: 27, transcribe: 22, image: 21, 'task.get': 5, 'login.methods': 9, 'login.google.challenge': 9, 'login.google.verify': 9, 'usage.list': 11, 'credits.list': 11, 'sessions.list': 11, 'session.end': 11, 'sessions.end_all': 11, limits: 11, 'topup.networks': 12, 'topup.address': 12, 'topup.deposits': 12, 'topup.transfer': 12, 'keys.list': 14, 'keys.create': 14, 'keys.update': 14, 'keys.revoke': 14, 'terms.accept': 15 });
 /** Whether a client of protocol minor version `proto` may use op (gateway: otherwise answer unknown_op). */
 export const opAllowed = (op, proto) => Object.hasOwn(OPS, op) && (OPS_SINCE[op] ?? 0) <= proto;
 

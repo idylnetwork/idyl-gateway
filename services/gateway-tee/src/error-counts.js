@@ -13,7 +13,7 @@ import { CHAT_REFUSALS } from './observe.js';
 const DAY = 86_400_000;
 export const WHERE = Object.freeze(['app', 'web', 'api', 'other']);
 /** What an op is about when it is not a chat. */
-const OF_OP = Object.freeze({ image: 'pictures', transcribe: 'dictation', captcha: 'captcha', search: 'web-search' });
+const OF_OP = Object.freeze({ image: 'pictures', transcribe: 'dictation', captcha: 'captcha', search: 'web-search', 'page.read': 'web-pages' });
 export const MODELS_BESIDE = Object.freeze([...Object.values(OF_OP), 'none', 'other']);
 /** What the gateway sees itself (R-E3): its refusals, why a provider refused, what ended an answer, an answer without a valid proof. */
 export const GATEWAY_KINDS = Object.freeze([...new Set([...Object.values(ERR), ...CHAT_REFUSALS, 'model_not_found', 'proof_invalid', 'proof_missing', 'other'])]);

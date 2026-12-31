@@ -158,6 +158,8 @@ export function createWebGateway({ config, origin = globalThis.location?.origin,
     chat: (payload, { credential, signal, requestId } = {}) => client.call('chat', payload, { credential, signal, ...(requestId ? { requestId } : {}) }),
     /** One picture (op image) → the same iterator. */
     image: (payload, { credential, signal } = {}) => client.call('image', payload, { credential, signal }),
+    /** One web search (op search, R-WS2) → the same iterator. */
+    search: (payload, { credential, signal } = {}) => client.call('search', payload, { credential, signal }),
     /** One recording (op transcribe; dictation.js `call`) → its text; throws { code }. */
     transcribe: ({ offering, audio, max_price, trial }, { credential, signal } = {}) => readDictation(client.call('transcribe', { offering, audio: { type: audio.type, data: Buffer.from(audio.bytes).toString('base64') }, max_price, ...(trial ? { trial } : {}) }, { credential, signal }), createDictationReader()),
     result: (requestId, { credential, signal, taskId } = {}) => client.call('result', { request_id: requestId }, { credential, signal, ...(taskId ? { taskId } : {}) }),

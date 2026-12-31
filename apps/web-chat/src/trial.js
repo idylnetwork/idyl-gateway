@@ -3,7 +3,7 @@
 import { isFast, isOpen } from './model-info.js';
 import { simpleName } from './picker.js';
 
-/** what: 'pictures' (made here), 'dictation'; true too for an account that has no trial. */
+/** what: 'pictures' (made here), 'dictation', 'searches' (v0.35); true too for an account that has no trial. */
 export const trialHas = (trial, what) => !trial || trial.covers?.[what] === true;
 /** Files, pictures shown to a model, and what came of earlier tools. */
 export const trialMore = (trial) => !trial || trial.covers !== undefined;
@@ -16,8 +16,8 @@ export function trialModel(o, trial = null) {
 }
 /** Grey in the list while the balance is empty (2026-12-30): Fast, and what else the trial does not cover. account: null, not read yet. */
 export const needsBalance = (o, account) => account?.balance_usd_micro === 0 && (isFast(o) || Boolean(account.trial?.covers && !trialModel(o, account.trial)));
-export const trialRefused = (reply) => !reply?.content && !reply?.pictures?.length && !reply?.read?.length && ['no_funds', 'busy', 'rate_limited', 'price_changed', 'consent_required'].includes(reply?.error);
-export const plainHistory = (messages) => messages.every((m) => !m.files?.length && !m.shown?.length && !m.pictures?.length && !m.read?.length && typeof m.content === 'string');
+export const trialRefused = (reply) => !reply?.content && !reply?.pictures?.length && !reply?.searches?.length && !reply?.reads?.length && !reply?.read?.length && ['no_funds', 'busy', 'rate_limited', 'price_changed', 'consent_required'].includes(reply?.error);
+export const plainHistory = (messages) => messages.every((m) => !m.files?.length && !m.shown?.length && !m.pictures?.length && !m.searches?.length && !m.reads?.length && !m.read?.length && typeof m.content === 'string');
 
 export const trialStatus = (trial) => trial.state === 'busy' ? 'Trial in use' :
   trial.state === 'ended' || !trial.remaining ? 'Trial ended' : 'Free trial';

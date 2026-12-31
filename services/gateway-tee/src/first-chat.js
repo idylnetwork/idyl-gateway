@@ -1,5 +1,5 @@
 // R-FC1–3. What the free allowance covers. A client since protocol v0.31 (2026-12-30): every model that is not Fast and whose cost is known,
-// in chat and in the steps of a task, with files and pictures; a picture, a captcha and a recording of known cost. An older client: one
+// in chat and in the steps of a task, with files and pictures; a picture, a captcha, a recording and a search of known cost. An older client: one
 // plain text on one of these eight variants, as in the release it was made for.
 import { countInputUpperBound } from '../../provider-tee/src/count.js';
 import { trialMinimum } from '../../ledger/src/trial.js';
@@ -28,7 +28,7 @@ export function pieceCost(prices, ids) {
 export const captchaCostId = (kind) => `captcha:${kind}`;
 
 /** What the account view tells a client since v0.31: by rule, not by what still fits. */
-export function trialCovers({ catalog, prices, pictures, captcha, dictation }) {
+export function trialCovers({ catalog, prices, pictures, captcha, dictation, search }) {
   const known = (ids) => pieceCost(prices, ids) !== null;
   return {
     offerings: [...catalog.values()].filter((o) => covered(o) && o.routes.some((id) => prices.has(id))).map((o) => o.id),
@@ -36,6 +36,7 @@ export function trialCovers({ catalog, prices, pictures, captcha, dictation }) {
     pictures: !!pictures && known([pictures.route.id]),
     captchas: !!captcha && Object.keys(captcha.price).some((kind) => known([captchaCostId(kind)])),
     dictation: !!dictation && known(dictation.routes.map((r) => r.id)),
+    searches: !!search && known(search.offering.routes), // R-WS2, since v0.35
   };
 }
 

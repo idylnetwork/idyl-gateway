@@ -38,6 +38,8 @@ export const ALERT_SECRET_NAME = 'IDYL_ALERT_WEBHOOK';
  * R-C1 (policy 2026-12-16 "Publish exactly what verification needs"): what each route costs IDYL lives only in this
  * encrypted CVM secret (and IDYL's private release tooling), never in code or the measured config. JSON, one line: a
  * map of route id to { in_usd_micro_per_m, out_usd_micro_per_m, cached_in_usd_micro_per_m? } (micro-USD per 1M tokens, the catalog's unit).
+ * What is sold by the piece stands there too, out_usd_micro_per_m for one: the route ids of pictures and dictation, `captcha:<kind>`, `search`
+ * (one that found something). Without it a piece is not in the free allowance (first-chat.js).
  * Required: missing → boot_refused provider_prices_missing, malformed → provider_prices_bad (providerPricesOf). The
  * values are commercial: never logged, never in health or an error message.
  */

@@ -37,6 +37,7 @@ import { createGateway } from './gateway.js';
 import { bootPictures, createPictures } from './pictures.js';
 import { bootDictation, createDictation } from './dictation.js';
 import { createSearch } from './search.js';
+import { createReader, ownNames } from './reader.js';
 import { captchaOf, createCaptcha } from './captcha.js';
 import { mailerOf } from './mailer.js';
 import { googleVerifierOf } from './google.js';
@@ -354,6 +355,7 @@ async function boot() {
   // Its offering is known here, so the ledger prices a captcha with the kind's price (R-CP7) as it does a picture.
   const search = createSearch({ key: process.env[SEARCH_SECRET_NAME] });
   if (search && (catalog.has('web-search') || [pics, speech].some((s) => s?.spec?.offering.id === 'web-search') || config.captcha?.offering === 'web-search')) throw new Error('duplicate search offering');
+  const reader = config.read_pages === true ? createReader({ own: ownNames(config, domain), closed: config.read_pages_closed ?? [] }) : null; // R-WL1: off unless the measured config says so
   const puzzleSpec = captchaOf(config, routePrices);
   // The ledger refuses to serve (`no_service`): transient reasons are retried (maintenance.js), the others (empty or
   // lost state dir, a disk the anchor does not know, a rollback not approved yet) start maintenance mode: the admin
@@ -440,7 +442,7 @@ async function boot() {
   }
   const captcha = puzzleSpec && !puzzleSpec.off ? createCaptcha({ spec: puzzleSpec, ledger, key: process.env[CAPTCHA_SECRET_NAME] || null }) : null;
   // Without a mailer login.email.start answers `internal` and creates no code; wallet login works.
-  const gateway = createGateway({ knownRoutes, trialCosts: config.first_chat === true ? routePrices : null, trialsPerDay: firstChatsPerDay(config), topup, pictures, dictation, captcha, search, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
+  const gateway = createGateway({ knownRoutes, trialCosts: config.first_chat === true ? routePrices : null, trialsPerDay: firstChatsPerDay(config), topup, pictures, dictation, captcha, search, reader, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
   // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
   const probeTimer = setInterval(() => {
     try {
