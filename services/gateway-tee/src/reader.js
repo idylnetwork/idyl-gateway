@@ -13,8 +13,8 @@ import { ACCOUNT_CONCURRENT_REQUESTS, ACCOUNT_REQUESTS_PER_MINUTE } from './cons
 import { createTurns } from './turns.js';
 import { isPublic, createOwnPlaces } from './public-address.js';
 
-/** Bounds of the machine, not of a person. */
-export const READER = Object.freeze({ TOTAL_MS: 20_000, CONNECT_MS: 5_000, PARSE_MS: 4_000, HOPS: 10, BYTES: 5 * 1024 * 1024, WIRE_BYTES: 10 * 1024 * 1024, HINTS: 20, ADDRESSES: 64, HEADER_BYTES: 64 * 1024, AT_ONCE: 32, PER_ACCOUNT: 8, PER_ADDRESS: 8, PARSE_AT_ONCE: 4, ADDRESS_LENGTH: 8192, FRAME_BYTES: 240_000 });
+/** Bounds of the machine, not of a person: 32 of the longest pages at once came close to its whole memory (2026-12-31). The next ones wait their turn. */
+export const READER = Object.freeze({ TOTAL_MS: 20_000, CONNECT_MS: 5_000, PARSE_MS: 4_000, HOPS: 10, BYTES: 5 * 1024 * 1024, WIRE_BYTES: 10 * 1024 * 1024, HINTS: 20, ADDRESSES: 64, HEADER_BYTES: 64 * 1024, AT_ONCE: 12, PER_ACCOUNT: 4, PER_ADDRESS: 4, PARSE_AT_ONCE: 2, ADDRESS_LENGTH: 8192, FRAME_BYTES: 240_000 });
 export const READ_OUTCOMES = Object.freeze(['read', ...PROBLEMS, 'no_answer', 'not_allowed']);
 const HEADERS = Object.freeze({ 'User-Agent': 'Mozilla/5.0 (compatible; IDYL-Reader/1.0; +https://idylnetwork.com)', Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.9,*/*;q=0.5', 'Accept-Language': 'en,*;q=0.5', 'Accept-Encoding': 'gzip, br', Connection: 'close' });
 const PORTS = Object.freeze({ 'http:': 80, 'https:': 443 });

@@ -43,7 +43,7 @@ async function readPlace(place) {
   const got = await place.read();
   if (typeof got !== 'string') return jsonOf(got);
   if (got === 'length') throw new ApiError(411, 'length_required', 'A request over 1 MB needs a Content-Length header.', { retry: false });
-  throw got === 'large' ? large() : got === 'late' ? errorOf('busy') : incomplete();
+  throw got === 'large' ? large() : got === 'late' || got === 'busy' ? errorOf('busy') : incomplete();
 }
 
 /** The JSON body, or ApiError 413/411/400/415. place: its place in the budget (none: read here). */

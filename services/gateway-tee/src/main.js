@@ -537,6 +537,7 @@ async function boot() {
     acme: { challenge: (sni) => challenges.get(sni) ?? null },
     namedCerts: extra.certs,
     namedGroups: plain ? new Map([[plain.name, plain.groups]]) : null,
+    crowded: () => gateway.crowded(),
   });
   server.listen(PORT, () => {
     log('listening', { port: PORT });

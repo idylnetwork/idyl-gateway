@@ -131,7 +131,7 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     memory: { heap_mb: Math.round(process.memoryUsage().heapUsed / 2 ** 20), tables: gateway.memory?.() ?? null },
     alerts,
     refused,
-    body_refused: labelled('body_refused'), // large requests answered `busy` (body-budget.js): the budget full, a sender's part, too slow
+    body_refused: labelled('body_refused'), // large requests answered `busy` (body-budget.js): the budget full, a sender's part, too slow; small ones: `small`, `small_slow`
     chat_refusals: labelled('chat_refusal'), // why provider calls failed before any answer (observe.js CHAT_REFUSALS): our own rule or the HTTP status
   };
 }
@@ -161,10 +161,11 @@ export const WARN_ALERTS = new Set([
   'captcha_off', 'captcha_out', // captcha: off since boot (bad config, no key, or no kind above its cost); the service has no balance or a bad key
   'sight_loss', 'sight_off', 'sight_paused', 'sight_left_uncounted', 'sight_marks_out', // pictures as input: text goes on
   'body_busy', 'body_slow', // large requests found no room: small ones go on
+  'body_small', 'connections_full', // the room for small requests, or all connections, were taken: whoever had the most lost one, everybody else goes on
   'update_stopped', 'reports_missing', 'report_refused', // a hand-over to the next machine that did not take place (this one goes on), or an answer whose end never came over
 ]);
 /** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
-export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'captcha_off', 'captcha_out', 'sight_off', 'sight_left_uncounted', 'sight_marks_out', 'body_busy', 'body_slow', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
+export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'captcha_off', 'captcha_out', 'sight_off', 'sight_left_uncounted', 'sight_marks_out', 'body_busy', 'body_slow', 'body_small', 'connections_full', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
 /** Told to a person at every rise, once each: something to look at now, which may well be fine (alert-causes.mjs: CHECK NOW). */
 export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_token_day_high']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */

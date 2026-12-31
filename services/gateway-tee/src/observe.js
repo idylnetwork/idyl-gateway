@@ -29,8 +29,8 @@ export const DICTATION_ALERTS = Object.freeze(['dictation_route', 'dictation_off
  * failures, and back (provider-tee); left before the first word with no count from the provider, so free (R-B0). They never page.
  */
 export const SIGHT_ALERTS = Object.freeze(['sight_loss', 'sight_off', 'sight_paused', 'sight_resumed', 'sight_left_uncounted', 'sight_marks_out']);
-/** Large request bodies (body-budget.js): no room for one, or it came too slowly. A few addresses can fill the budget for everybody. */
-export const BODY_ALERTS = Object.freeze(['body_busy', 'body_slow']);
+/** Large request bodies (body-budget.js): no room for one, or it came too slowly. A few addresses can fill the budget for everybody. The room for small ones, or all connections (crowd.js), were taken: whoever had the most lost one. */
+export const BODY_ALERTS = Object.freeze(['body_busy', 'body_slow', 'body_small', 'connections_full']);
 /** Captcha (captcha.js): off since boot (bad config, no key, or no kind above its cost), or the service has no balance or a bad key. They inform, never page. */
 // one machine hands over to the next (R-U8 to R-U11): it has the epoch, or gave it away; it goes on after a hand-over that did not
 // take place; ends that never came, or that the other machine refused
@@ -137,7 +137,7 @@ const COUNTERS = Object.freeze({
     ...D_ALERTS,
     ...TOPUP_ALERTS,
   ]),
-  body_refused: new Set(['full', 'sender', 'slow']), // answered `busy` before sign-in, for its size: the whole budget, its sender's part, too slow
+  body_refused: new Set(['full', 'sender', 'slow', 'small', 'small_slow']), // answered `busy` before sign-in: the whole budget, its sender's part, too slow; up to 1 MB: its sender held most of a full room, too slow
   fast_changes: new Set(['qualified', 'withdrawn']), // R-C3
   gateway_probe_failed: new Set(['rejected', 'rate_limited', 'error', 'check_failed']), // E5 gateway probe, no verdict
   dropped_field: null,

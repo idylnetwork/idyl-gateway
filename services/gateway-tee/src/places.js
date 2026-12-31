@@ -8,7 +8,8 @@ import { addressKey } from './address.js';
 
 export const PLACES = Object.freeze({ TOTAL: 256, EACH: 16, STRANGER_MS: 60_000 });
 
-const groupOf = (peer) => {
+/** Whom a connection or a request counts for: an IPv4 address, or an IPv6 /48. */
+export const groupOf = (peer) => {
   const k = addressKey(peer);
   return k.startsWith('6:') ? k.slice(0, k.lastIndexOf(':')) : k;
 };

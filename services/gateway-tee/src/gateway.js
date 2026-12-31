@@ -2788,11 +2788,15 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     publicStatus,
     plainAuth,
     offers: (id) => catalog.has(id),
-    /** R-V4a: a large request was answered `busy` before anything of it was read (body-budget.js says why). */
+    /** R-V4a: a request was answered `busy` for the memory its body takes, before anything of it was opened (body-budget.js says why). */
     bodyRefused(why, where) {
       counters.inc('body_refused', why);
       errorCounts.saw({ kind: ERR.BUSY, where }); // R-E3; nothing of the request was read, so its model is not known
-      counters.inc('alert', why === 'slow' ? 'body_slow' : 'body_busy');
+      if (why !== 'small_slow') counters.inc('alert', { slow: 'body_slow', small: 'body_small' }[why] ?? 'body_busy'); // a small one that stops halfway is a connection that was lost
+    },
+    /** All connections of the public port were taken, and one had to go (crowd.js). */
+    crowded() {
+      counters.inc('alert', 'connections_full');
     },
     /** R-E3: the OpenAI-compatible API answered an error before its request came this far (its own code). */
     plainRefused(code) {
