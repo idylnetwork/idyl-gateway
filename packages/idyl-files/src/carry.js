@@ -97,7 +97,7 @@ export function marked(what, text, { from = 1, skip = 0 } = {}) {
   return out.join('\n');
 }
 /** The whole text of a file, its sheets one after the other. */
-function wholeText(about, text) {
+export function wholeText(about, text) {
   if (!(about.parts?.length > 1)) return marked(about.what, text);
   const out = [];
   let at = 0;

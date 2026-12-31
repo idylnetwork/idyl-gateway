@@ -50,4 +50,3 @@ export const GROUPS_MAX = 100_000;
 /** What reading may cost in one answer (R-F9). Micro-USD, or this many times what the request itself costs. */
 export const READING_MOST = 250_000;
 export const READING_TIMES = 4;
-export const LOOKS_IN_ANSWER = 24;

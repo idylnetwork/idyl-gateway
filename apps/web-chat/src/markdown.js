@@ -9,12 +9,18 @@
 //     system browser. Any other scheme (javascript:, data:, file:, …) stays plain text.
 //   - What is stored and hashed is never touched: this only reads the text it is given (the Evidence answer hash and
 //     the re-check cover the stored text, not this view of it).
+// Formulas between $…$, $$…$$, \(…\) and \[…\] become MathML (math.js); a price such as "$5 and $10" does not (looksLikeMath).
+// Code whose language is named gets colours (code-colors.js); its text stays the same, letter for letter.
 // Cost: one pass over the lines for blocks, one forward scan per inline run with cached "next delimiter" lookups, and a
 // fixed nesting limit, so any input, however hostile, renders in linear time (no regular expression backtracks over
 // more than one line).
 
+import { colors } from './code-colors.js';
+import { mathDom, toMath } from './math.js';
+
 const MAX_DEPTH = 6; // nested lists and quotes beyond this are shown as text
 const MAX_COLS = 32;
+const MAX_FORMULA = 5000; // a longer one stands as it was written: browsers take quadratic time for the children of one math element
 const SAFE_SCHEMES = new Set(['http:', 'https:', 'mailto:']);
 
 // Characters that can make a URL read differently from what it is: controls, the soft hyphen, bidi marks and
@@ -45,6 +51,68 @@ export function safeUrl(raw) {
   if (!SAFE_SCHEMES.has(u.protocol) || u.username || u.password) return null;
   if (u.protocol !== 'mailto:' && (!u.hostname || !s.slice(u.protocol.length, u.protocol.length + 2).startsWith('//'))) return null;
   return u.href;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Formulas
+
+const words = (t) => t.match(/(?<![\p{L}_\\])\p{L}{3,}/gu)?.length ?? 0;
+/** Whether what stands between two signs is a formula: it has a sign of one and is no sentence, or it has no word in it. */
+export function looksLikeMath(v) {
+  const t = v.trim();
+  if (t.length < 2) return /[^\s,.;:!?'"]/.test(t);
+  if (!/[\p{L}\p{N}\\]/u.test(t)) return false;
+  if (/\\[A-Za-z]|[_^]\{/.test(t)) return true;
+  if (/[\\^_=<>+]/.test(t)) return words(t) < (/^\d/.test(t) ? 1 : 2); // "20+ and 30" is none
+  return !/\p{L}{2}/u.test(t) || /^[A-Za-z]{2,3}$/.test(t);
+}
+/** The same for \[…\], which is also how a plain bracket is written: "\[1\]" and "\[x\] done" are none. */
+const looksLikeMathInBrackets = (v) => /[-\\^_=<>+*/(|]/.test(v) && !/^[\d\s,;–-]+$/.test(v) && looksLikeMath(v);
+/**
+ * The same for one $ on each side, which is a price more often than not: "$20+", "$5," and "$a=" end nowhere. With a space inside at both
+ * ends, as some models write it, it must say more: "$ x $", "$ y = 2 $", "$ \\alpha $", not "5 $ or 6 $".
+ */
+function looksLikeMathInDollars(v) {
+  if (/[\n`]/.test(v)) return false;
+  if (/^\s/.test(v) || /\s$/.test(v)) return /^\s.*\S\s$/.test(v) && looksLikeMath(v) && /\\[A-Za-z]|[_^]|^\s+[A-Za-z]\s+$|^\s+[A-Za-z]\S*\s*[=<>]/.test(v);
+  return !(v.length > 1 && /(?:^|[^\\])[-+*/=<>([{]$|^[\d.,]*[.,]$/.test(v)) && looksLikeMath(v);
+}
+/** What follows the $ that closes: "$n$th" and "$k$s" are formulas, "$HOME:$PATH" and "$5-$10" are none. */
+const closesBefore = (rest) => !/^[A-Za-z0-9$]/.test(rest) || /^(?:th|st|nd|rd|s)(?![A-Za-z0-9])/.test(rest);
+
+const DISPLAY = [['$$', '$$'], ['\\[', '\\]']];
+/** The formulas that stand on lines of their own: (i) → { v, next } or null. Where a sign closes is looked up once for all lines before it. */
+function mathBlocks(lines) {
+  const found = new Map(); // closing sign → { from, at: the line with it, -1: none before the next empty line, to: the last line looked at }
+  const closing = (d, from) => {
+    const c = found.get(d);
+    if (c && c.from <= from && from <= c.to) return c.at;
+    let k = from;
+    while (k < lines.length && !blank(lines[k]) && !lines[k].includes(d)) k++;
+    const at = k < lines.length && !blank(lines[k]) ? k : -1;
+    found.set(d, { from, at, to: k });
+    return at;
+  };
+  return (i) => {
+    const line = lines[i].trimStart();
+    const signs = DISPLAY.find(([open]) => line.startsWith(open));
+    if (!signs) return null;
+    const [open, close] = signs;
+    const first = line.slice(open.length);
+    const here = first.indexOf(close);
+    const at = here === -1 ? closing(close, i + 1) : i;
+    if (at === -1) return null;
+    if (open !== close && here === -1) { // the innermost pair: no line is read twice
+      const again = closing(open, i + 1);
+      if (again !== -1 && again <= at) return null;
+    }
+    const last = here === -1 ? lines[at] : first;
+    const end = last.indexOf(close);
+    const after = last.slice(end + close.length).trim();
+    if (!/^[.,;:]?$/.test(after)) return null; // the sentence goes on: a formula in a line
+    const v = [...(here === -1 ? [first, ...lines.slice(i + 1, at)] : []), last.slice(0, end)].join('\n');
+    return (open === '$$' ? looksLikeMath : looksLikeMathInBrackets)(v) ? { v, raw: lines.slice(i, at + 1).join('\n').trim(), after, next: at + 1 } : null;
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -100,7 +168,8 @@ function blocks(lines, depth) {
   const out = [];
   let i = 0;
   const n = lines.length;
-  const startsBlock = (l, next) => fence(l) || HEADING.test(l) || isHr(l) || QUOTE.test(l) || ITEM.test(l) || (l.includes('|') && isTableSep(next));
+  const mathAt = mathBlocks(lines);
+  const startsBlock = (l, next, k) => fence(l) || HEADING.test(l) || isHr(l) || QUOTE.test(l) || ITEM.test(l) || (l.includes('|') && isTableSep(next)) || mathAt(k);
   while (i < n) {
     const line = lines[i];
     if (blank(line)) {
@@ -127,6 +196,12 @@ function blocks(lines, depth) {
       out.push({ type: 'code', lang: m[2] || '', text: body.join('\n'), closed });
       continue;
     }
+    m = mathAt(i);
+    if (m) {
+      out.push({ type: 'math', v: m.v, after: m.after, raw: m.raw });
+      i = m.next;
+      continue;
+    }
     if (isHr(line)) {
       out.push({ type: 'hr' });
       i++;
@@ -142,7 +217,7 @@ function blocks(lines, depth) {
       const inner = [];
       while (i < n && !blank(lines[i]) && (QUOTE.test(lines[i]) || inner.length)) {
         const q = QUOTE.exec(lines[i]);
-        if (!q && startsBlock(lines[i], lines[i + 1])) break;
+        if (!q && startsBlock(lines[i], lines[i + 1], i)) break;
         inner.push(q ? q[1] : lines[i]);
         i++;
       }
@@ -170,7 +245,7 @@ function blocks(lines, depth) {
     }
     const para = [line];
     i++;
-    while (i < n && !blank(lines[i]) && !startsBlock(lines[i], lines[i + 1])) para.push(lines[i++]);
+    while (i < n && !blank(lines[i]) && !startsBlock(lines[i], lines[i + 1], i)) para.push(lines[i++]);
     out.push({ type: 'para', text: para.join('\n') });
   }
   return out;
@@ -249,7 +324,7 @@ function list(lines, i, depth) {
 // Inline
 
 /**
- * Inline text to nodes: { t: 'text'|'code'|'strong'|'em'|'del'|'link'|'br', … }. One forward scan; each delimiter's
+ * Inline text to nodes: { t: 'text'|'code'|'math'|'strong'|'em'|'del'|'link'|'br', … }. One forward scan; each delimiter's
  * "next occurrence" is cached, so a run of unclosed openers costs one lookup in total, not one each.
  */
 export function inline(text, depth = 0, noLinks = false) {
@@ -283,9 +358,46 @@ export function inline(text, depth = 0, noLinks = false) {
   };
   const nest = (v, plain = noLinks) => (depth < MAX_DEPTH ? inline(v, depth + 1, plain) : [{ t: 'text', v }]);
   const word = (c) => c !== undefined && /[\p{L}\p{N}]/u.test(c);
+  let dollars = null; // where a $ stands that no backslash takes its meaning from, one pass
+  let passed = 0;
+  const nextDollar = (from) => {
+    if (!dollars) {
+      dollars = [];
+      for (let k = 0; k < s.length; k++) if (s[k] === '\\') k++; else if (s[k] === '$') dollars.push(k);
+    }
+    while (dollars[passed] < from) passed++;
+    return dollars[passed] ?? -1;
+  };
+  /** A formula from i on, between these signs. */
+  const math = (open, close, ok) => {
+    const from = i + open.length;
+    const at = close === '$' ? nextDollar(from) : next(close, from);
+    if (at === -1) return false;
+    if (open !== close) { // the innermost pair: no text is read twice
+      const again = next(open, from);
+      if (again !== -1 && again < at) return false;
+    }
+    const v = s.slice(from, at);
+    if (!ok(v, at + close.length)) return false;
+    flush();
+    i = at + close.length;
+    out.push({ t: 'math', v, raw: open + v + close, display: close === '$$' || close === '\\]' });
+    return true;
+  };
   let i = 0;
   while (i < s.length) {
     const c = s[i];
+    if (c === '\\' && s[i + 1] === '(' && math('\\(', '\\)', looksLikeMath)) continue;
+    if (c === '\\' && s[i + 1] === '[' && math('\\[', '\\]', looksLikeMathInBrackets)) continue;
+    if (c === '$' && s[i + 1] === '$') {
+      let k = i;
+      while (s[k] === '$') k++;
+      if (k === i + 2 && math('$$', '$$', (v, end) => s[end] !== '$' && looksLikeMath(v))) continue;
+      buf += s.slice(i, k); // "$$$": how dear a place is
+      i = k;
+      continue;
+    }
+    if (c === '$' && !/[A-Za-z0-9]/.test(s[i - 1] ?? '') && math('$', '$', (v, end) => closesBefore(s.slice(end, end + 4)) && looksLikeMathInDollars(v))) continue;
     if (c === '\\' && i + 1 < s.length && /[!-/:-@[-`{-~]/.test(s[i + 1])) {
       buf += s[i + 1];
       i += 2;
@@ -416,10 +528,36 @@ const defaultOpts = () => {
   };
 };
 
+/** A formula drawn, or, where math.js does not know a command in it, as the model wrote it. */
+function formula(doc, { v, raw, after = '', display = false }) {
+  const nodes = v.length > MAX_FORMULA ? null : toMath(v + after);
+  if (!nodes) return [doc.createTextNode(raw)];
+  const els = mathDom(doc, nodes, { display });
+  if (!display) return els;
+  const box = doc.createElement('span'); // wider than the page: it scrolls, not the page
+  box.className = 'md-math';
+  box.append(...els);
+  return [box];
+}
+
 function inlineDom(doc, nodes, opts, parent) {
-  for (const nd of nodes) {
-    if (nd.t === 'text') parent.append(doc.createTextNode(nd.v));
+  let cut = 0; // of the text after a formula: the comma that already stands with it
+  for (const [k, nd] of nodes.entries()) {
+    if (nd.t === 'text') parent.append(doc.createTextNode(nd.v.slice(cut)));
     else if (nd.t === 'br') parent.append(doc.createElement('br'));
+    else if (nd.t === 'math') {
+      const els = formula(doc, nd);
+      const sign = !nd.display && nodes[k + 1]?.t === 'text' ? /^[.,;:!?)\]]{1,3}/.exec(nodes[k + 1].v)?.[0] : null;
+      if (sign) {
+        const keep = doc.createElement('span'); // no line begins with a comma
+        keep.className = 'md-keep';
+        keep.append(els.pop(), doc.createTextNode(sign));
+        els.push(keep);
+      }
+      parent.append(...els);
+      cut = sign?.length ?? 0;
+      continue;
+    }
     else if (nd.t === 'code') {
       const el = doc.createElement('code');
       el.className = 'md-code-inline';
@@ -447,6 +585,7 @@ function inlineDom(doc, nodes, opts, parent) {
       inlineDom(doc, nd.c, opts, el);
       parent.append(el);
     }
+    cut = 0;
   }
   return parent;
 }
@@ -476,7 +615,14 @@ function codeBlock(doc, b, opts) {
   head.append(lang, btn);
   const pre = doc.createElement('pre');
   const code = doc.createElement('code');
-  code.textContent = b.text;
+  const parts = b.lang ? colors(b.text, b.lang) : null;
+  if (parts) for (const [kind, piece] of parts) {
+    if (!kind) { code.append(doc.createTextNode(piece)); continue; }
+    const el = doc.createElement('span');
+    el.className = `code-${kind}`;
+    el.textContent = piece;
+    code.append(el);
+  } else code.textContent = b.text;
   pre.append(code);
   box.append(head, pre);
   return box;
@@ -486,6 +632,11 @@ function blockDom(doc, b, opts) {
   switch (b.type) {
     case 'code':
       return codeBlock(doc, b, opts);
+    case 'math': {
+      const p = doc.createElement('p');
+      p.append(...formula(doc, { ...b, display: true }));
+      return p;
+    }
     case 'hr':
       return doc.createElement('hr');
     case 'heading': {

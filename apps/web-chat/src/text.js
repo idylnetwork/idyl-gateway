@@ -187,7 +187,7 @@ const SEARCH_REFUSAL = {
 };
 /** Web pages in an answer (read.js, R-WL6). The same switch in Settings as for the search, what leaves; the step, while it runs and after. None of these texts is approved yet. */
 export const WEB_SWITCH = (search, pages) => (search && pages ? 'Web search and links in Chat' : pages ? 'Links in Chat' : SEARCH_SWITCH);
-export const READ_NOTE = 'The model can open a link that you write or that a search found. IDYL’s gateway fetches the page itself: the site gets the whole link and sees our server, not you. Nothing of your conversation or account goes along. Opening a page is free; the text the model reads counts as input.';
+export const READ_NOTE = 'The model can open a link that you write, that a search found or that stands on a page it has opened. IDYL’s gateway fetches it itself: the site gets the whole link and sees our server, not you. Nothing else of your conversation or account goes along. Opening a page is free; the text the model reads counts as input.';
 export const READING_PAGES = (sites) => (sites.length === 1 ? `Reading ${sites[0]}` : `Reading ${sites.length} pages`);
 export const READ = 'Read ';
 export const NOT_READ = (stopped) => (stopped ? 'Stopped reading ' : 'Could not read ');
@@ -199,7 +199,7 @@ const NOT_READ_WHY = {
   missing: 'there is no such page.',
   site_error: 'the site has a fault right now.',
   scripts: 'the page shows its text only in a browser.',
-  not_text: 'the link leads to a file, not to a page.',
+  not_text: 'the link leads to a file that cannot be read here.',
   empty: 'there is no text on the page.',
   no_answer: 'the site does not answer.',
   not_allowed: 'this is not a public web page.',
@@ -251,6 +251,8 @@ export const answerErrorText = (m) => {
   return m.charge > 0 ? 'The answer could not be finished. What was made before is charged.' : 'The answer could not be finished. What was made before may be charged.';
 };
 export const refusalText = (code) => REFUSAL_TEXT[code] || GATEWAY_CHECK_TEXT[code] || 'The request was refused.';
+/** Under an answer that failed, or where the answer before it came back in its place. */
+export const whyNoAnswer = (m) => (m.error === 'stopped' ? stoppedText(m) : m.sentNothing && !m.why ? `${refusalText(m.error)} Nothing was sent.` : answerErrorText(m));
 /** Why the pictures of a message cannot be used, found by this page before anything was sent (idyl-protocol checkSight). Not yet approved. */
 const UNREADABLE = 'A picture in this message can’t be read.';
 export const SIGHT_WHY = Object.freeze({
@@ -324,6 +326,14 @@ export const CONTINUE = 'Continue';
 export const CONTINUE_TEXT = 'Continue from where your answer stopped.';
 export const SEND_SOON = 'Your message goes out as soon as the gateway is checked.';
 export const DELETED_ELSEWHERE = 'This conversation was deleted from this browser. What you still see here is not kept.';
+// Versions of an answer and of a person's own message (versions.js)
+export const ANSWER_AGAIN = 'Answer again';
+export const EDIT_MESSAGE = 'Edit';
+export const VERSION = (n, of) => `Version ${n} of ${of}`;
+export const VERSION_BEFORE = 'Previous version';
+export const VERSION_AFTER = 'Next version';
+export const ANSWERED_BLIND = 'This model can’t see the pictures here. Choose at the message box how to go on, then try again.';
+export const WORDS_ALONE = 'This model makes pictures from words alone. Pick another model for a message with pictures or files.';
 export const NOT_SAVED = 'This browser could not save the change.';
 export const OTHER_TAB = 'Being answered in another tab.';
 export const NOT_PICKED_HERE = 'Nothing was sent: this conversation is with a model of another kind. Pick the model again if you want to use it here.';

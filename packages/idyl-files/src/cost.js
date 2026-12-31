@@ -1,6 +1,6 @@
 // What reading a large file may cost in one answer (R-F9), reckoned before the model gets a part. Money in micro-USD; prices in USD
 // for a million tokens, which is micro-USD for one.
-import { BYTES_A_TOKEN, LOOKS_IN_ANSWER, READING_MOST, READING_TIMES } from './limits.js';
+import { BYTES_A_TOKEN, READING_MOST, READING_TIMES } from './limits.js';
 
 const MORE = 1.1;
 const LAST = 4000; // what the last request has more: a refused call and our word for it
@@ -15,11 +15,11 @@ export const readingLimit = (bytes, priceIn) => Math.max(READING_MOST, READING_T
 /**
  * How many bytes more the model may be given; 0: no further look. After them there is always room for one last request, in which it
  * answers. Every byte counts as a token here: no reader of any model makes more of it.
- * @param {{ limit: number, spent: number, tokens: number, priceIn: number, looks: number }} o spent: what the requests after the first
- *   one were charged; tokens: what the provider counted for the last request, in and out; looks: those given so far
+ * There is no count of looks (2026-12-31): what they cost is the limit.
+ * @param {{ limit: number, spent: number, tokens: number, priceIn: number }} o spent: what the requests after the first
+ *   one were charged; tokens: what the provider counted for the last request, in and out
  */
-export function roomLeft({ looks, ...o }) {
-  if (looks >= LOOKS_IN_ANSWER) return 0;
+export function roomLeft(o) {
   const bytes = Math.floor(spare(o) / 2);
   return bytes >= 1000 ? bytes : 0;
 }

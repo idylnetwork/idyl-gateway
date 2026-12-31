@@ -4,7 +4,10 @@
 // copy). The sign-in stays in this browser until the gateway ends it, or in this tab only (session.js); never a cookie.
 import { createWebGateway } from './gateway.js';
 import { createChat, CAP_CHOICES, DEFAULT_CAP, NO_LIMIT, effortsOf, priceNow, acceptedPrice, askedAgain, dearerThan, askedPrice, nothingCame, kindAgreed, canContinue, newDay, turns } from './chat.js';
-import { mergeMessages, openHistory, memoryHistory, titleOf } from './history.js';
+import { openHistory, memoryHistory, titleOf } from './history.js';
+import { everyMessage, mergeWays, nothingIn, setAside, showMessage, showWay, takeOut, versionsAt } from './versions.js';
+import { findIn, small } from './find.js';
+import { againButton, editButton, editorEl, waysEl } from './versions-view.js';
 import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
 import { viewOf } from './steps.js';
@@ -59,7 +62,11 @@ const state = {
   unsaid: null, // why it did not say: the code of the last read of login.methods that failed
   history: null, files: null /* createFiles() */, storedFiles: null, fileDraft: null /* the files of the message being written */, gone: new Set() /* ids of files of the open conversation that are not kept any more */, pictures: null /* where they are kept */, seen: new Map() /* picture id → { bytes, type, src } of the open conversation */,
   shown: new Map() /* the pictures a person sent in it: id → sight.js kept(), null = gone */, draft: null /* those of the message being written */, saw: new Set() /* the models that took pictures at some time since this page is open */, sawLast: null /* the last of them that was picked */, kept: new Set(), wrote: new Set() /* ids of the messages written in this tab */, dropped: new Set() /* and taken back */, elsewhere: new Set() /* answers another tab is writing */, convs: [], conv: null, pref: noPick(), abort: null,
-  asks: null, // { id, price, sent, at, moved }: the message in the box, sent with `sent`, waits for the yes to this price of this model (R-P7, askedAgain)
+  asks: null, // { id, price, sent, at, moved, again, box }: the message in the box (again: or what was asked for anew, as send() takes it; box: boxNow() then), sent with `sent`, waits for the yes to this price of this model (R-P7, askedAgain)
+  editing: null, // { id, text, was }: a message of one's own that is being changed
+  unsent: new Map(), // id of such a message → the words in its editor when something else was opened: they wait there, as a draft waits in the box
+  renaming: null, // { id, el }: the conversation that is getting another name, and the field for it
+  turned: 0, // how often another version was put on the shown line: what was read before is older
 };
 /** What is picked: a model (open: it is not private, R-O1), its settings; pickedIn: the id of the conversation a person picked it in; own: the pick of a new chat while the open conversation has a model of the other kind. */
 function noPick() { return { offering: null, open: false, pickedIn: null, last: null /* the model the person picked last, for a new conversation */, effort: null, cap: DEFAULT_CAP }; }
@@ -537,6 +544,7 @@ function shell(config) {
     kept: ['M6 11h12v9H6ZM8.5 11V7.5a3.5 3.5 0 0 1 7 0V11', 12, 15.5],
     pin: ['M9 3h6l-1 7 4 4H6l4-4ZM12 14v7'],
     more: ['M5 12h.01M12 12h.01M19 12h.01'],
+    rename: ['M5 19l.9-4L16.2 4.7a1.6 1.6 0 0 1 2.3 0l.8.8a1.6 1.6 0 0 1 0 2.3L9 18.1z'],
     trash: ['M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6'],
   };
   const icon = (id) => {
@@ -637,6 +645,7 @@ function shell(config) {
         h('div', { id: 'side-chat', class: 'wc-side-chat', hidden: true },
           h('button', { class: 'wc-new', type: 'button', onclick: () => { openConv(null); $('#prompt').focus(); } }, icon('new'), 'New chat'),
           h('div', { class: 'wc-history-title', text: 'Conversations' }),
+          h('input', { id: 'find', class: 'wc-find', type: 'search', placeholder: 'Search', 'aria-label': 'Search conversations', autocomplete: 'off', spellcheck: 'false', hidden: true, oninput: renderConvs, onkeydown: findKeys, onfocus: () => $('#side-chat').classList.add('is-finding'), onblur: () => setTimeout(foundOut, 250) }),
           h('nav', { id: 'convs', class: 'wc-convs', 'aria-label': 'Conversations' }),
           h('div', { id: 'convs-foot', class: 'wc-kept' }))),
       h('main', { class: 'wc-main' },
@@ -737,6 +746,9 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   state.topup = null;
   state.unsaid = null; // the card asks again
   state.asks = null;
+  state.editing = null;
+  state.unsent.clear();
+  state.renaming = null;
   state.conv = null;
   state.seen.clear();
   state.shown = new Map();
@@ -756,6 +768,7 @@ function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   act();
   for (const part of ['#top .wc-top-right', '#convs', '#thread']) $(part).replaceChildren(); // nothing of the account stays in the page
   $('#prompt').value = '';
+  $('#find').value = '';
   $('#app').hidden = true;
   renderSignIn();
 }
@@ -919,21 +932,110 @@ function emailForm(second) {
 
 // ---- conversations ----------------------------------------------------------------------------------------------
 function renderSide() {
-  const at = menu?.el.contains(document.activeElement) ? menu.opener : document.activeElement;
-  const focused = at?.closest('.wc-row')?.dataset.conv;
-  const button = at?.classList.contains('wc-more') ? '.wc-more' : '.wc-conv';
-  closeMenu();
-  $('#convs').replaceChildren(...state.convs.map((c) => h('div', { class: `wc-row${state.conv?.id === c.id ? ' is-on' : ''}${c.pinnedAt ? ' is-pinned' : ''}`, dataset: { conv: c.id } },
-    h('button', { type: 'button', class: 'wc-conv', onclick: () => openConv(c.id), title: c.title, 'aria-current': state.conv?.id === c.id ? 'true' : null }, c.pinnedAt ? [state.icon('pin'), h('span', { class: 'sr', text: 'Pinned: ' })] : null, c.title),
-    h('button', { type: 'button', class: 'wc-more', title: 'Pin or delete', 'aria-label': `Pin or delete: ${c.title}`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (ev) => openMenu(c, ev.currentTarget) }, state.icon('more')))));
-  if (focused) document.querySelector(`.wc-row[data-conv="${focused}"] ${button}`)?.focus();
+  if (!state.convs.length) $('#find').value = ''; // also after signing out
+  $('#find').hidden = !state.convs.length;
+  renderConvs();
   const kept = state.history.persistent;
   $('#convs-foot').replaceChildren(
     h('span', { title: kept ? T.HISTORY_NOTE : null, text: kept ? T.KEPT_HERE : T.NOT_KEPT }),
     state.convs.length ? h('button', { type: 'button', id: 'delete-all', title: 'Delete every conversation kept in this browser', onclick: deleteAll }, state.icon('trash'), 'Delete all') : '');
 }
 
-// The menu of one conversation: pin or delete. Closed by a choice, a click elsewhere, Escape, Tab, scrolling the list, a new width or leaving the chat.
+/** The list: every conversation, or those in which every word of the search stands. */
+function renderConvs() {
+  const at = menu?.el.contains(document.activeElement) ? menu.opener : document.activeElement;
+  const { renaming } = state;
+  const { selectionStart: a, selectionEnd: b } = renaming?.el ?? {};
+  const typing = renaming && at === renaming.el;
+  const focused = !typing && at?.closest('.wc-row')?.dataset.conv;
+  const button = at?.classList.contains('wc-more') ? '.wc-more' : '.wc-conv';
+  closeMenu();
+  const rows = findIn(state.convs, $('#find').value);
+  state.renaming = null; // the field leaves the page for a moment: that does not end it
+  $('#convs').replaceChildren(...rows.map((x) => rowEl(x, renaming)), ...(rows.length || !state.convs.length ? [] : [h('p', { class: 'wc-none', text: 'Nothing found' })]));
+  if (renaming?.el.isConnected) state.renaming = renaming;
+  if (typing && state.renaming) { renaming.el.focus({ preventScroll: true }); renaming.el.setSelectionRange(a, b); }
+  if (focused) document.querySelector(`.wc-row[data-conv="${focused}"] ${button}`)?.focus();
+}
+function rowEl({ conv: c, at }, renaming) {
+  const on = state.conv?.id === c.id;
+  const cls = `wc-row${on ? ' is-on' : ''}${c.pinnedAt ? ' is-pinned' : ''}`;
+  if (renaming?.id === c.id) return h('div', { class: `${cls} is-renaming`, dataset: { conv: c.id } }, renaming.el);
+  return h('div', { class: cls, dataset: { conv: c.id } },
+    h('button', { type: 'button', class: 'wc-conv', onclick: () => openFound(c.id, at), title: c.title, 'aria-current': on ? 'true' : null }, c.pinnedAt ? [state.icon('pin'), h('span', { class: 'sr', text: 'Pinned: ' })] : null, c.title,
+      at && h('small', { class: 'wc-hit' }, at.before, h('mark', { text: at.hit }), at.after)),
+    h('button', { type: 'button', class: 'wc-more', title: 'Rename, pin or delete', 'aria-label': `Rename, pin or delete: ${c.title}`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (ev) => openMenu(c, ev.currentTarget) }, state.icon('more')));
+}
+
+/** Enter opens the first one that was found; Escape empties the field. */
+function findKeys(ev) {
+  if (ev.isComposing) return;
+  if (ev.key === 'Enter') document.querySelector('#convs .wc-conv')?.click();
+  else if (ev.key === 'Escape' && ev.target.value) { ev.preventDefault(); ev.target.value = ''; renderConvs(); }
+}
+// On a phone the list lies above the conversation, in one row; while someone searches it is open. Not closed at once: a tap on a row must still meet it.
+function foundOut() { if (document.activeElement !== $('#find') && !$('#find').value) $('#side-chat').classList.remove('is-finding'); }
+/** at: where the words of the search stand (find.js), null: only the conversation. */
+async function openFound(id, at) {
+  if (!await openConv(id, at?.id)) return;
+  if (globalThis.matchMedia('(max-width: 760px)').matches && $('#side-chat').classList.contains('is-finding')) { $('#find').value = ''; $('#find').blur(); foundOut(); renderConvs(); }
+  const el = at && document.querySelector(`#thread [data-id="${at.id}"]`);
+  if (!el) return;
+  const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let place = el;
+  while (walk.nextNode()) {
+    const i = small(walk.currentNode.data).indexOf(at.word);
+    if (i < 0 || !walk.currentNode.parentElement.checkVisibility?.()) continue;
+    place = document.createRange();
+    place.setStart(walk.currentNode, i);
+    place.setEnd(walk.currentNode, i + at.word.length);
+    break;
+  }
+  const t = $('#thread');
+  following = false;
+  t.scrollTop += place.getBoundingClientRect().top - t.getBoundingClientRect().top - t.clientHeight / 3;
+}
+
+/** Another name for a conversation, written in its row. Enter or a click elsewhere keeps it, Escape does not; an empty one changes nothing. */
+function renameConv(c) {
+  let up = null; // resolves when the click that takes the focus away is over: until then the rows stay the same, or it would meet none
+  const off = new AbortController();
+  globalThis.addEventListener('pointerdown', (ev) => {
+    if (ev.target !== el) up = new Promise((over) => { for (const type of ['pointerup', 'pointercancel']) globalThis.addEventListener(type, () => { up = null; setTimeout(over); }, { capture: true, once: true, signal: off.signal }); });
+  }, { capture: true, signal: off.signal });
+  const end = (yes) => renamed(c, el, yes, up).finally(() => off.abort());
+  const el = h('input', { class: 'wc-rename', type: 'text', value: c.title, 'aria-label': 'Name of the conversation', autocomplete: 'off', onblur: () => end(true), onkeydown: (ev) => {
+    if (ev.isComposing || (ev.key !== 'Enter' && ev.key !== 'Escape')) return;
+    ev.preventDefault();
+    end(ev.key === 'Enter');
+  } });
+  state.renaming = { id: c.id, el };
+  renderConvs();
+  el.focus();
+  el.select();
+}
+async function renamed(c, el, yes, up) {
+  if (state.renaming?.el !== el) return; // over already
+  const { session } = state;
+  const byKey = document.activeElement === el;
+  state.renaming = null;
+  const title = el.value.replace(/\s+/g, ' ').trim();
+  if (yes && title && title !== c.title) {
+    try {
+      // only the name changes: another tab may have kept newer messages
+      if (await state.history.update(c.id, (old) => ({ ...old, title }))) { if (state.conv?.id === c.id) state.conv.title = title; } else notice(T.DELETED_ELSEWHERE);
+      const convs = await state.history.list(session.account_id);
+      if (state.session !== session) return; // signed out meanwhile
+      state.convs = convs;
+    } catch { notice(T.NOT_SAVED); }
+  }
+  await up;
+  if (state.session !== session) return;
+  renderSide();
+  if (byKey) document.querySelector(`.wc-row[data-conv="${c.id}"] .wc-conv`)?.focus();
+}
+
+// The menu of one conversation: rename, pin or delete. Closed by a choice, a click elsewhere, Escape, Tab, scrolling the list, a new width or leaving the chat.
 let menu = null;
 function closeMenu(refocus = false) {
   if (!menu) return;
@@ -950,7 +1052,7 @@ function openMenu(c, opener) {
   closeMenu();
   if (again) return;
   const item = (id, icon, name, fn) => h('button', { type: 'button', role: 'menuitem', id, onclick: () => { closeMenu(true); fn(c); } }, state.icon(icon), name);
-  const el = h('div', { class: 'wc-menu', role: 'menu', 'aria-label': c.title }, item('pin-conv', 'pin', c.pinnedAt ? 'Unpin' : 'Pin', togglePin), item('delete-conv', 'trash', 'Delete', deleteConv));
+  const el = h('div', { class: 'wc-menu', role: 'menu', 'aria-label': c.title }, item('rename-conv', 'rename', 'Rename', renameConv), item('pin-conv', 'pin', c.pinnedAt ? 'Unpin' : 'Pin', togglePin), item('delete-conv', 'trash', 'Delete', deleteConv));
   $('#side-chat').append(el);
   const at = opener.getBoundingClientRect();
   const { innerWidth: w, innerHeight: hh } = globalThis;
@@ -1005,7 +1107,8 @@ async function deleteConv(conv) {
 }
 
 let opening = 0; // the click (its number in `acts`) whose conversation is still being read: until it is there, nothing is sent, since the one before it is still in place (R-O3)
-async function openConv(id) {
+/** to: a message that must be on the shown line. → true: it is open */
+async function openConv(id, to = null) {
   if (state.abort) return notice(T.STILL_ANSWERING);
   const { session } = state;
   const at = act();
@@ -1017,12 +1120,17 @@ async function openConv(id) {
   opening = id ? at : 0;
   try {
     if (id) [held, conv] = [await answersHeld(), await state.history.get(id)];
+    if (conv && to) showMessage(conv, to);
     if (conv) [shown, gone] = [await readShown(conv.messages, shown), await goneOf(conv.messages)];
   } finally { if (opening === at) opening = 0; }
   if (state.session !== session || state.abort || at !== acts) return; // signed out, something was sent, or another one opened meanwhile
   act();
   if (state.conv?.id !== id) state.seen.clear();
   state.conv = conv;
+  leaveEditor();
+  const left = conv?.messages.filter((m) => state.unsent.has(m.id)).at(-1);
+  if (left) openEditor(left);
+  if (state.asks?.again) state.asks = null; // it was about a message of the other one
   state.trialRefused = null;
   state.shown = shown;
   state.gone = gone;
@@ -1036,6 +1144,7 @@ async function openConv(id) {
   renderSide();
   renderThread();
   renderComposer();
+  return true;
 }
 /**
  * What a new conversation begins with (R-FC1): the model the person picked last, else the first choice, which is private. Never the model of the
@@ -1137,7 +1246,7 @@ async function readOthers(conv) {
 /** The conversation as this tab has it, with what another tab wrote. */
 function merged(kept, conv) {
   const spent = kept.taskId === conv.taskId ? { taskSpent: Math.max(kept.taskSpent || 0, conv.taskSpent || 0) } : {};
-  return { ...conv, ...spent, pinnedAt: kept.pinnedAt, messages: mergeMessages(kept.messages, conv.messages, state) };
+  return { ...conv, ...spent, title: kept.title, pinnedAt: kept.pinnedAt, ...mergeWays(kept, conv, state) };
 }
 
 /** Keeps the conversation. One that was kept before is only changed, never brought back after a delete in another tab. */
@@ -1150,12 +1259,16 @@ async function keep(conv) {
   }
   const isHeld = await answersHeld();
   let next = null;
-  if (await state.history.update(conv.id, (old) => (next = merged(old, conv))) === null) return false;
-  // What came from the other tab is shown and sent along from here on. Messages this tab added while it was being kept stay.
-  const here = new Set(next.messages.map((m) => m.id));
-  conv.messages = [...next.messages, ...conv.messages.filter((m) => state.wrote.has(m.id) && !state.dropped.has(m.id) && !here.has(m.id))];
+  let { turned } = state;
+  if (await state.history.update(conv.id, (old) => { ({ turned } = state); return (next = merged(old, conv)); }) === null) return false;
+  conv.title = next.title;
   conv.pinnedAt = next.pinnedAt;
   if (conv.taskId === next.taskId) conv.taskSpent = Math.max(conv.taskSpent || 0, next.taskSpent || 0);
+  if (turned !== state.turned) return true; // another version was put in place meanwhile: the next keeping brings what the other tab wrote
+  // What came from the other tab is shown and sent along from here on. Messages this tab added while it was being kept stay.
+  const here = new Set(everyMessage(next).map((m) => m.id));
+  conv.messages = [...next.messages, ...conv.messages.filter((m) => state.wrote.has(m.id) && !state.dropped.has(m.id) && !here.has(m.id))];
+  conv.aside = next.aside;
   if (state.conv === conv) othersAnswers(conv, conv.messages.filter((m) => !state.wrote.has(m.id)), isHeld);
   return true;
 }
@@ -1177,12 +1290,71 @@ async function save(conv, { quiet = false } = {}) {
   renderSide();
 }
 
+/** Shows another version of a message or an answer, with what came after it. The place on the screen stays. */
+async function turnTo(from, id, way) {
+  if (state.abort) return notice(T.STILL_ANSWERING);
+  const { conv, session } = state;
+  const elOf = (m) => document.querySelector(`#thread [data-id="${m}"]`);
+  const top = elOf(from).getBoundingClientRect().top;
+  if (!showWay(conv, id)) return;
+  state.turned++;
+  act();
+  if (state.asks?.again) state.asks = null;
+  const [isHeld] = [await answersHeld(), await readShown(conv.messages, state.shown), await readGone(conv)];
+  if (state.conv !== conv || state.abort) return;
+  othersAnswers(conv, conv.messages.filter((m) => !state.wrote.has(m.id)), isHeld);
+  following = false;
+  renderThread();
+  renderComposer();
+  const el = elOf(id);
+  if (el) {
+    $('#thread').scrollTop += el.getBoundingClientRect().top - top;
+    el.querySelector(`.wc-ways [data-act=${way}]:not(:disabled), .wc-ways .wc-act:not(:disabled)`)?.focus({ preventScroll: true });
+  }
+  // Only the place among the versions changes: the conversation does not move up in the list.
+  try {
+    if (await state.history.update(conv.id, (old) => ({ ...merged(old, conv), updatedAt: old.updatedAt })) === null) notice(T.DELETED_ELSEWHERE);
+    const convs = await state.history.list(session.account_id);
+    if (state.session === session) state.convs = convs;
+  } catch { notice(T.NOT_SAVED); }
+}
+
+/** The same message once more, with the model chosen now. */
+function answerAgain(asked) {
+  if (state.abort) return notice(T.STILL_ANSWERING);
+  send({ from: asked.id });
+}
+function openEditor(m) {
+  const was = onlyPicture(m) ? '' : m.content;
+  state.editing = { id: m.id, was, text: state.unsent.get(m.id) ?? was };
+}
+/** Something else is opened: the words in the editor wait. */
+function leaveEditor() {
+  const { editing } = state;
+  if (editing && editing.text !== editing.was) state.unsent.set(editing.id, editing.text); else state.unsent.delete(editing?.id);
+  state.editing = null;
+}
+/** null: no change after all. */
+function editMessage(m) {
+  if (state.abort) return notice(T.STILL_ANSWERING);
+  touched();
+  const was = state.editing?.id ?? null;
+  leaveEditor();
+  if (m) openEditor(m); else state.unsent.delete(was);
+  if (state.asks?.again) state.asks = null; // the price was asked for a change that is given up, or for another place
+  renderThread();
+  renderComposer();
+  if (m) return document.querySelector('.wc-edit textarea').focus();
+  document.querySelector(`#thread [data-id="${was}"] [data-act=edit]`)?.focus({ preventScroll: true });
+}
+
 async function deleteAll() {
   if (state.abort) return notice(T.STILL_ANSWERING); // it would be saved again when it ends
   if (!globalThis.confirm('Delete every conversation kept in this browser? This cannot be undone.')) return;
   try { await state.history.clear(); await state.pictures.clear(); await state.files.clear(); } catch { return notice(T.NOT_SAVED); }
   state.convs = [];
   await openConv(null);
+  state.unsent.clear();
   if (!$('#view-chat').hidden) $('#prompt').focus();
 }
 
@@ -1228,7 +1400,11 @@ function renderThread() {
   }
   const open = new Set([...t.querySelectorAll('.wc-think[open]')].map((el) => el.closest('[data-id]').dataset.id)); // stays as the reader left it
   const at = t.scrollTop;
+  const editor = document.activeElement?.closest('.wc-edit') ? document.activeElement : null;
+  const { selectionStart: a, selectionEnd: b } = editor ?? {};
   t.replaceChildren(...conv.messages.map((m) => messageEl(m, open.has(m.id))));
+  const now = editor && t.querySelector('.wc-edit textarea');
+  if (now) { now.focus({ preventScroll: true }); if (a !== undefined) now.setSelectionRange(a, b); }
   renderTrial();
   if (following) toEnd(true); else t.scrollTop = at;
 }
@@ -1264,20 +1440,30 @@ function thinkingEl(m, open) {
 }
 
 function messageEl(m, open = false) {
-  if (m.role === 'user') return h('div', { class: 'chat-msg is-user', dataset: { id: m.id } }, m.shown?.length ? shownEl(m, state.shown, goingOn()) : null, m.files?.length ? filesEl(m, state.gone) : null, onlyPicture(m) || !m.content ? null : h('div', { class: 'chat-text', text: m.content }));
+  const versions = versionsAt(state.conv, m);
+  const ways = versions && !m.pending ? waysEl(versions, (id, way) => turnTo(m.id, id, way)) : null;
+  if (m.role === 'user') {
+    const editing = state.editing?.id === m.id ? state.editing : null;
+    return h('div', { class: `chat-msg is-user${editing ? ' is-editing' : ''}`, dataset: { id: m.id } }, m.shown?.length ? shownEl(m, state.shown, goingOn()) : null, m.files?.length ? filesEl(m, state.gone) : null,
+      editing ? editorEl(editing, { alone: Boolean(m.shown?.length || m.files?.length), typed: touched, cancel: () => editMessage(null), send: () => (state.abort ? notice(T.STILL_ANSWERING) : send({ from: m.id, text: editing.text })) })
+        : [onlyPicture(m) || !m.content ? null : h('div', { class: 'chat-text', text: m.content }), h('div', { class: 'wc-own' }, ways, editButton(() => editMessage(m)))]);
+  }
   const cls = ['chat-msg', 'is-assistant', m.pending ? 'is-pending' : '', m.label ? `is-${m.label}` : '', m.error ? 'is-error' : ''].join(' ');
   // The last piece is always there: the answer goes on in it.
   const view = viewOf(m); // what it wrote between its looks into files stands folded with them
   const body = pieces(view).map(({ text, picture, search, read }) => [text.trim() ? markdownEl(document, text) : picture || search || read ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : search ? searchEl(search) : read ? readEl(read) : null]);
   const foot = [];
   if (!m.pending && view.content.trim()) foot.push(copyAnswer(view.content));
+  const asked = m === state.conv?.messages.at(-1) ? state.conv.messages.at(-2) : null;
+  if (!m.pending && asked?.role === 'user' && !(m.direct && m.pictures?.some((p) => p.state === 'done'))) foot.push(againButton(() => answerAgain(asked))); // under a picture stands "Again"
+  if (ways) foot.push(ways);
   if (m.pending && state.elsewhere.has(m.id)) foot.push(h('span', { class: 'muted', text: T.OTHER_TAB }));
   else if (m.pending && !making(m)) foot.push(pendingEl(view)); // a picture's own row says it
   if (m.label === 'open' && !m.pending) foot.push(h('span', { class: 'wc-badge is-open', dataset: { tip: T.LABEL_TITLE.open }, text: T.LABEL_TEXT.open }));
   else if (m.label && !m.pending) foot.push(h('span', { class: `wc-badge is-${m.label}`, title: [T.LABEL_TITLE[m.label], T.PROOF_TEXT[m.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[m.label] }));
   if (Number.isSafeInteger(m.charge) && !m.pending && !m.direct) foot.push(h('span', { class: 'wc-charge tnum', text: `Charged ${fmtMicro(m.charge)}` }));
   if (m.evidence && !m.pending) foot.push(evidenceEl(m)); // of an answer that takes several requests: when all are there
-  const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, m.sentNothing && !m.why ? `${T.refusalText(m.error)} Nothing was sent.` : T.answerErrorText(m), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: T.stoppedText(m) }) : null;
+  const err = m.error && m.error !== 'stopped' ? h('p', { class: 'wc-err', role: 'alert' }, T.whyNoAnswer(m), m.error === 'no_funds' ? [' ', state.topup === 'paused' ? `${T.CREDIT_PAUSED} ` : null, topUpLink(state.topup === 'paused' || state.topup === false ? 'Billing →' : 'Top up →')] : null) : m.error === 'stopped' ? h('p', { class: 'muted', text: T.stoppedText(m) }) : null;
   const silent = !m.pending && !m.error && (m.thinking || m.searches?.length || m.reads?.length) && !m.content.trim() && !m.pictures?.length ? h('p', { class: 'muted', text: T.NO_ANSWER_TEXT }) : null;
   const early = earlyEl(m);
   return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, looksEl(m, (t) => markdownEl(document, t)), body, silent, early, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
@@ -1524,7 +1710,7 @@ function renderFiles(off) {
   else {
     const at = `${conv?.id} ${off.id} ${off.price_in}`;
     const typed = typedRoom($('#prompt').value);
-    const key = JSON.stringify([at, conv?.messages.length, off.context_window, off.tools_mode, off.tools, list.map((f) => f.id), typed]);
+    const key = JSON.stringify([at, conv?.messages.length, conv?.messages.at(-1)?.id, off.context_window, off.tools_mode, off.tools, list.map((f) => f.id), typed]);
     if (filesSaid.key !== key) {
       const said = (filesSaid = { ...(filesSaid.at === at ? filesSaid : {}), key, at, model: off.id });
       const messages = [...(conv?.messages ?? []), { role: 'user', content: '', files: list }];
@@ -1581,6 +1767,15 @@ function renderSight(off) {
   return Boolean(word);
 }
 
+const boxNow = () => JSON.stringify([$('#prompt').value.trim(), [...state.draft.list, ...state.fileDraft.list].map((x) => x.id)]);
+/** What goes with the yes to the price, as send() takes it: always what is on the screen now. null: the message in the box, also when something was written there after the question. */
+function askedFor() {
+  const { again, box } = state.asks;
+  if (!again || (boxNow() !== box && $('#prompt').value.trim())) return null;
+  if (!again.from || again.text === undefined) return again;
+  const { editing } = state; // while it waits the editor is open: closing it takes the question back
+  return editing?.id !== again.from || document.querySelector('.wc-edit [type=submit]').disabled ? { empty: true } : { ...again, text: editing.text };
+}
 /** R-P7: the provider of this model took nothing and another one would, for more: its price and "Send", once for each model. Only this button says yes; the big Send waits. */
 function renderSpare(off) {
   const { asks } = state;
@@ -1597,10 +1792,12 @@ function renderSpare(off) {
       h('button', { type: 'button', class: 'wc-link', text: 'Review in Pro', onclick: () => switchView('pro') }),
     ] : [h('span', { title: tip }, h('span', { class: 'wc-this', text: 'This model ' }), h('span', { class: 'wc-why', text: T.SPARE_PRICE(fmtMicro(asks.price.price_in), fmtMicro(asks.price.price_out)) })),
       h('button', { type: 'button', class: 'wc-link', 'aria-label': name, title: name, onclick: () => {
+        const again = askedFor();
+        if (again?.empty) return document.querySelector('.wc-edit textarea')?.focus();
         agreeToPrice(asks.id, asks.price);
         state.asks = null;
         renderComposer();
-        send();
+        send(again);
       }, text: 'Send' })]));
     if (had) $('#prompt').focus();
   }
@@ -1838,7 +2035,10 @@ async function setCap(v) {
   renderComposer();
 }
 
-/** again: { text, size } of a picture to be made once more; else what is in the box goes out. */
+/**
+ * again: instead of what is in the box: { text, size } of a picture to be made once more, { text }: that text, { from }: the message with this id is answered anew,
+ * { from, text }: it is changed to this text and sent, with its pictures and files. What stood there before stays (versions.js).
+ */
 async function send(again = null) {
   const trial = Boolean(state.account?.trial); // preserve intent even if the account changes while the warning is open
   for (let asked = false; ; asked = true) {
@@ -1856,21 +2056,27 @@ async function send(again = null) {
 async function sendNow(again, wrote) {
   const ta = $('#prompt');
   const draft = ta.value;
-  const text = again?.text ?? draft.trim();
+  const line = state.conv?.messages ?? [];
+  const place = again?.from ? line.findIndex((m) => m.id === again.from) : -1;
+  if (again?.from && place < 0) return; // not shown any more
+  const old = line[place] ?? null; // the message that is answered anew, or changed
+  const edit = Boolean(old && again.text !== undefined);
+  const text = edit ? again.text.trim() : old?.content ?? again?.text ?? draft.trim();
+  const own = { shown: old?.shown ?? [], files: edit ? old.files ?? [] : [] };
   const waiting = again ? [] : state.draft.list;
   const off = picked();
   const drawing = off?.kind === 'picture';
   const attached = again || drawing ? [] : state.fileDraft.list; // the picture model gets words alone: they stay in the box
-  if (!text && !waiting.length && !attached.length) return;
+  if (!text && !waiting.length && !attached.length && !own.shown.length && !own.files.length) return;
   const trial = state.account?.trial;
   if (trial && (trial.state !== 'active' || !trial.remaining || (off && !trialModel(off, trial)))) {
     renderTrial();
     return;
   }
-  if (!trialMore(trial) && (again || waiting.length || attached.length || !plainHistory(state.conv?.messages ?? []))) return notice('Files and pictures need a balance. Start a new chat without them, or top up.');
+  if (!trialMore(trial) && ((again && !old) || waiting.length || attached.length || !plainHistory(old ? line.slice(0, place + 1) : line))) return notice('Files and pictures need a balance. Start a new chat without them, or top up.');
   if (state.gw.state === 'checking' || !state.catalogRead) { // just opened: goes out by itself in a moment
     if (trial) return notice('Wait for the model list, then send your message.');
-    if (!paidInTab() || waiting.length || attached.length) return notice('Checking your account. Send again when it is ready.');
+    if (!paidInTab() || waiting.length || attached.length || old) return notice('Checking your account. Send again when it is ready.');
     state.sendLater = { conv: state.conv?.id, open: state.pref.open, draft };
     return notice(T.SEND_SOON);
   }
@@ -1885,11 +2091,14 @@ async function sendNow(again, wrote) {
     return notice(T.NOT_PICKED_HERE);
   }
   if (waiting.some((x) => x.reading) || (!again && !drawing && state.fileDraft.reading) || (!again && sightWord(off))) return; // the line beside the box asks; what is written stays
+  if (old && drawing && (old.shown?.length || old.files?.length)) return notice(T.WORDS_ALONE);
+  if (old && !drawing && !seesNow(off) && agreed() !== off.id && going(line.slice(0, place + 1), state.shown, sightLimits()).size) return notice(T.ANSWERED_BLIND);
   if (state.asks?.id === off.id) { // R-P7: asked for a price: only the button there says yes, so the keys stay in the box
+    Object.assign(state.asks, { again, box: boxNow() }); // the question is about what was sent last
     $('#spare').dataset.key = ''; // said once more to a screen reader
     return renderComposer();
   }
-  if (!text && !attached.length && !seesNow(off)) return sayAttach(T.WRITE_FIRST); // only pictures, for a model that gets the text alone
+  if (!text && !attached.length && !own.files.length && !seesNow(off)) return old ? notice(T.WRITE_FIRST) : sayAttach(T.WRITE_FIRST); // only pictures, for a model that gets the text alone
   if (isOpen(off) && !saidYes()) return 'send';
   if (attached.length) {
     const { conv: was, session: who } = state;
@@ -1909,6 +2118,13 @@ async function sendNow(again, wrote) {
   if (isOpen(off)) conv.open = true; else delete conv.open;
   conv.effort = state.pref.effort;
   if (!again) ta.value = '';
+  const was = old ? line[place + (edit ? 0 : 1)] ?? null : null; // what stood there
+  if (old) {
+    setAside(conv, place + (edit ? 0 : 1));
+    state.turned++;
+    if (edit) { state.editing = null; state.unsent.delete(old.id); }
+    if (!edit) state.wrote.add(old.id); // what is noted on it now is kept
+  }
   const { session, shown: have } = state;
   for (const x of waiting) have.set(x.id, x.kept);
   state.abort = new AbortController();
@@ -1957,10 +2173,10 @@ async function sendNow(again, wrote) {
     await giveFiles();
   };
   const pending = state.chat[drawing ? 'sendPicture' : 'send']({
-    conv, offering: off, trial: trial ?? null, agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(), searchNow: () => (wantSearch() ? state.api.search() : null), pagesNow: () => wantSearch() && state.api.pages(),
-    shown: waiting.map(({ id, type, w, h: high, name }) => ({ id, type, w, h: high, name })),
-    attached,
-    refusedOnce: waiting.some((x) => x.refusedIn === conv.id),
+    conv, asked: edit ? null : old, offering: off, trial: trial ?? null, agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(), searchNow: () => (wantSearch() ? state.api.search() : null), pagesNow: () => wantSearch() && state.api.pages(),
+    shown: old ? own.shown : waiting.map(({ id, type, w, h: high, name }) => ({ id, type, w, h: high, name })),
+    attached: old ? own.files : attached,
+    refusedOnce: old ? old.refused === true : waiting.some((x) => x.refusedIn === conv.id),
     sightOf: (messages) => readShown(messages, have),
     beforeSight: keepShown,
     beforePicture: async (reply) => { await holdAnswer(reply.id); await keep(conv).catch(() => { /* said when the answer ends */ }); }, // it is paid for from here on: a closed page must not lose it
@@ -2036,14 +2252,34 @@ async function sendNow(again, wrote) {
   const trialRefusal = trial && trialRefused(reply);
   if (trial && here() && reply?.error === 'no_funds') state.trialRefused = off.id;
   if (reply?.error === 'consent_required') {
-    ask = trial ? null : ta.value ? 'ask' : 'send';
+    ask = trial ? null : ta.value && !old ? 'ask' : 'send';
     state.account = { ...state.account, open_consent: { ...state.account?.open_consent, since: null } };
   }
   let takenBack = false;
   let undone = []; // the pictures of the message that is taken back: what was kept of them goes, after the conversation is kept without it
   const undo = async () => { if (undone.length) await state.pictures.remove(undone).catch(() => { /* with the conversation */ }); };
+  const back = trialRefusal || nothingCame(reply, waiting.length > 0 || (edit && own.shown.length > 0), price);
+  const sayWhy = () => {
+    if (price) state.asks = askedAgain({ id: off.id, price, sent: acceptedPrice(off, yes), at: Date.now(), ...(old ? { again, box: boxNow() } : {}) }, state.offerings.find((o) => o.id === off.id));
+    else if (trial && state.account?.trial?.state === 'busy') notice(null);
+    else if (trial && reply.error === 'no_funds') notice(state.account?.trial ? null : 'The trial ended. Review your balance before sending again.');
+    else notice(back ? T.replyRefusal(reply) : T.whyNoAnswer(reply));
+  };
+  // Asked for anew and nothing came: what stood there stands there again, and a changed message is in its editor.
+  if (old && was && (!wrote.length || (edit ? back && here() : (back || nothingIn(reply)) && (back || !nothingIn(was))))) {
+    takenBack = true;
+    for (const id of wrote) state.dropped.add(id);
+    takeOut(conv, new Set(wrote));
+    showWay(conv, was.id);
+    state.turned++;
+    if (here()) {
+      if (edit) state.editing = { id: old.id, text };
+      if (reply) sayWhy();
+    }
+  } else if (old) {
+    if (!edit && was && nothingIn(was)) { state.dropped.add(was.id); takeOut(conv, new Set([was.id])); } // an answer that had only failed is no version
   // The model went away before it answered, takes no pictures now, or waits for the person's yes or for the yes to a price: the text and its pictures go back to the box
-  if ((trialRefusal || nothingCame(reply, waiting.length > 0, price)) && !ta.value && !state.draft.list.length && !state.fileDraft.any && here()) {
+  } else if (back && !ta.value && !state.draft.list.length && !state.fileDraft.any && here()) {
     takenBack = true;
     ta.value = trial ? draft : text;
     undone = waiting.map((x) => x.id);
@@ -2054,10 +2290,7 @@ async function sendNow(again, wrote) {
     }
     for (const id of wrote) state.dropped.add(id);
     conv.messages = conv.messages.filter((m) => !state.dropped.has(m.id));
-    if (price) state.asks = askedAgain({ id: off.id, price, sent: acceptedPrice(off, yes), at: Date.now() }, state.offerings.find((o) => o.id === off.id));
-    else if (trial && state.account?.trial?.state === 'busy') notice(null);
-    else if (trial && reply.error === 'no_funds') notice(state.account?.trial ? null : 'The trial ended. Review your balance before sending again.');
-    else notice(T.replyRefusal(reply));
+    sayWhy();
     if (!conv.messages.length) {
       // Kept before the picture was asked for: goes again, unless another tab wrote in it meanwhile.
       const more = state.kept.has(conv.id) && await state.history.update(conv.id, (old) => { const next = merged(old, conv); return next.messages.length ? next : null; }).catch(() => null);

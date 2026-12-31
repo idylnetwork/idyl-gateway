@@ -2,7 +2,7 @@
 export * from './limits.js';
 export * from './kinds.js';
 export * from './say.js';
-export { carry, fileText, messageText, missing, startOf, startText, summary, weight } from './carry.js';
+export { carry, fileText, messageText, missing, startOf, startText, summary, weight, wholeText } from './carry.js';
 export { check, definitions, isFileTool, lookLine, reachable, tell, TOOL_NAMES, TOOLS, wanted } from './tools.js';
 export { ENOUGH, fewer, inputMost, readingLimit, roomLeft } from './cost.js';
 export { readBefore, reading } from './answer.js';

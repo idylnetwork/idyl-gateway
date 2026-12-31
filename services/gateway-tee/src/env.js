@@ -161,6 +161,8 @@ export function checkDataWritable(dir) {
 
 /** Set by Docker and by the node base image; carry no secret and are never read by the gateway. */
 export const SYSTEM_NAMES = Object.freeze(['PATH', 'HOME', 'HOSTNAME', 'NODE_VERSION', 'YARN_VERSION', 'TERM']);
+/** The C library keeps memory for fewer threads apart, literally in the compose like the mode (2026-12-31): no other value. */
+export const ARENAS = Object.freeze({ name: 'MALLOC_ARENA_MAX', value: '2' });
 
 const KEY_RE = /^[A-Za-z0-9._\-]{16,512}$/;
 
@@ -175,7 +177,7 @@ export class BootRefused extends Error {
 
 /** Returns { provider: [key, ...] } for the providers whose secret is present. Throws BootRefused. */
 export function validateEnv(env) {
-  const unknown = Object.keys(env).filter((n) => !SECRET_NAMES.includes(n) && !SYSTEM_NAMES.includes(n) && n !== MODE_NAME);
+  const unknown = Object.keys(env).filter((n) => !SECRET_NAMES.includes(n) && !SYSTEM_NAMES.includes(n) && n !== MODE_NAME && !(n === ARENAS.name && env[n] === ARENAS.value));
   if (unknown.length) throw new BootRefused('unknown env', unknown.sort());
   const pools = {};
   const bad = [];
@@ -347,7 +349,7 @@ export function ownPortOpen(appCompose) {
 
 /**
  * R-G5 / R-G3.6: the ONE allowed measured compose. Its only parameter is the pinned image digest; the env
- * is the literal `- IDYL_ENV=production` plus `${NAME}` references to SECRET_NAMES in that order (allowed_envs); the
+ * is the literals `- IDYL_ENV=production` and `- MALLOC_ARENA_MAX=2` plus `${NAME}` references to SECRET_NAMES in that order (allowed_envs); the
  * dstack socket is mounted; the service keys are image, restart, ports, volumes, environment, ulimits, mem_limit,
  * memswap_limit (= mem_limit: no swap), stop_grace_period, labels. deploy/gateway-tee/docker-compose.yml is this text
  * with PLACEHOLDER_DIGEST and PLACEHOLDER_CODE_SHA256 (a test checks it byte for byte); the release step renders it
@@ -380,6 +382,7 @@ export function renderCompose({ image_digest, code_sha256 = PLACEHOLDER_CODE_SHA
     '      - gateway-data:/data',
     '    environment:',
     `      - ${MODE_NAME}=production`,
+    `      - ${ARENAS.name}=${ARENAS.value}`,
     ...SECRET_NAMES.map((n) => `      - ${n}=\${${n}}`),
     '    ulimits:',
     '      core: 0',

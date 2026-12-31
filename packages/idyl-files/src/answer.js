@@ -60,7 +60,7 @@ export function reading(plan, { priceIn, priceOut = 0, contextTokens, limit = RE
     async look(name, args, { signal = null, at = 0 } = {}) {
       let text = null;
       const left = contextTokens - Math.min(FOR_THE_ANSWER, contextTokens / 4) - tokens - given;
-      const room = over ? 0 : Math.min(roomLeft({ limit, spent, tokens: tokens + given, priceIn, looks }), left);
+      const room = over ? 0 : Math.min(roomLeft({ limit, spent, tokens: tokens + given, priceIn }), left);
       if (room >= 1000) text = await plan.answer(name, args, { room, signal });
       to = at;
       if (text === null) { over = short = true; return { text: ENOUGH, room: 0 }; }

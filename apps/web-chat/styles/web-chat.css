@@ -116,6 +116,15 @@ body { overflow: hidden; }
 .wc-conv .wc-icon { display: inline-block; width: 15px; height: 15px; margin: 0 8px -2px 0; color: var(--mute); }
 .is-on .wc-conv .wc-icon { color: var(--gold); }
 .wc-conv:focus-visible { outline-offset: -2px; }
+/* The search above the list, a found place under its title, and the field for another name */
+.wc-find, .wc-rename { min-width: 0; border: 1px solid var(--line); border-radius: 9px; background: var(--ink-900); color: var(--bone); font: 13.5px/1.45 var(--font-ui); }
+.wc-find { flex: none; appearance: none; height: 36px; margin: 0 0 8px; padding: 0 8px 0 33px; background: var(--ink-900) url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2398a2b3' stroke-width='1.8' stroke-linecap='round'><circle cx='10.5' cy='10.5' r='6.5'/><path d='m15.5 15.5 5 5'/></svg>") 10px center / 16px no-repeat; }
+.wc-find::placeholder { color: var(--mute); opacity: 1; }
+.wc-find:focus, .wc-rename:focus { outline: none; border-color: var(--mute); }
+.wc-none { margin: 0; padding: 6px 10px; font-size: 13px; color: var(--mute); }
+.wc-hit { display: block; margin: 2px 0 0 22px; overflow: hidden; text-overflow: ellipsis; font-size: 12px; color: var(--mute); }
+.wc-hit mark { background: none; color: var(--gold); }
+.wc-rename { flex: 1; height: 38px; padding: 0 9px; }
 .wc-main, .wc-chat { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
 .wc-chat { flex: 1; container-type: inline-size; --chat-inset: max(20px, calc((100% - 800px) / 2)); }
 .wc-top, .wc-top-right, .wc-balance { display: flex; align-items: center; gap: 12px; }
@@ -204,6 +213,13 @@ body { overflow: hidden; }
   .wc-convs { flex: 1; min-width: 0; flex-direction: row; scrollbar-width: none; }
   .wc-conv::before { display: none; }
   .wc-row { max-width: min(200px, 100%); }
+  .wc-row.is-renaming { flex-basis: min(280px, 100%); max-width: 100%; }
+  .wc-find, .wc-rename { height: 36px; font-size: 16px; }
+  .wc-find { width: 36px; margin: 0; padding: 0; text-indent: -99px; cursor: pointer; }
+  .is-finding .wc-find { flex: 1; padding: 0 8px 0 33px; text-indent: 0; cursor: text; }
+  .is-finding .wc-convs { flex: 1 0 100%; flex-direction: column; max-height: 42dvh; }
+  .is-finding .wc-row { max-width: none; }
+  .is-finding .wc-hit { margin-left: 0; }
   .wc-conv { padding: 6px 2px 6px 10px; }
   .wc-kept { width: 100%; min-height: 48px; margin: 0; padding: 0 2px; border: 0; align-items: center; } /* two lines from the start: the first conversation must not move the thread */
   .wc-top { min-height: 46px; padding: 6px 14px; gap: 6px; flex-wrap: wrap; }
@@ -388,13 +404,33 @@ body { overflow: hidden; }
 .wc-copy-end { white-space: nowrap; }
 .wc-copy-icon { display: inline-block; width: 13px; height: 13px; margin-left: 6px; vertical-align: -2px; }
 .wc-copy-icon svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.wc-copy-answer { position: relative; display: inline-grid; place-items: center; width: 28px; height: 26px; margin: -3px -4px -3px -6px; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--mute); cursor: pointer; }
-.wc-copy-answer::after { content: ''; position: absolute; inset: -7px -4px; } /* room for a finger, without a higher row */
-.wc-copy-answer > .wc-copy-icon, .wc-copy-answer svg { width: 16px; height: 16px; margin: 0; }
-.wc-copy-answer svg { display: block; stroke-width: 1.8; }
-.wc-copy-answer:hover { background: var(--ink-800); color: var(--bone); }
+:is(.wc-copy-answer, .wc-act) { position: relative; display: inline-grid; place-items: center; width: 28px; height: 26px; margin: -3px -4px -3px -6px; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--mute); cursor: pointer; }
+:is(.wc-copy-answer, .wc-act)::after { content: ''; position: absolute; inset: -7px -4px; } /* room for a finger, without a higher row */
+.wc-copy-answer > .wc-copy-icon, .wc-copy-answer svg, .wc-act svg { width: 16px; height: 16px; margin: 0; }
+:is(.wc-copy-answer, .wc-act) svg { display: block; stroke-width: 1.8; }
+.wc-act svg { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
+:is(.wc-copy-answer, .wc-act:not(:disabled)):hover { background: var(--ink-800); color: var(--bone); }
+.wc-act:disabled { opacity: .35; cursor: default; }
 .wc-copy-answer.is-copied { color: var(--meadow); }
-.wc-copy-answer:focus-visible { outline-offset: -2px; }
+:is(.wc-copy-answer, .wc-act):focus-visible { outline-offset: -2px; }
+
+/* The versions of an answer, and a person's own message: the pencil and its versions stand in the gap below it, the editor in the message */
+.wc-ways { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; }
+.wc-ways .wc-act { width: 22px; }
+.wc-ways .wc-act::after { inset: -7px -2px; }
+.chat-msg.is-user { position: relative; margin-bottom: 6px; }
+.wc-own { position: absolute; top: 100%; right: 0; display: flex; align-items: center; gap: 10px; height: 26px; padding: 4px 6px 0 0; color: var(--mute); }
+.wc-own .wc-act { margin-right: -4px; }
+.wc-own .wc-act::after { inset: -2px -6px -5px; }
+.wc-own .wc-act svg { width: 15px; height: 15px; }
+@media (hover: hover) {
+  .wc-own [data-act=edit] { opacity: 0; transition: opacity .12s; }
+  .chat-msg.is-user:hover [data-act=edit], .wc-own [data-act=edit]:focus-visible { opacity: 1; }
+}
+.chat-msg.is-user.is-editing { width: min(100%, 640px); max-width: 100%; box-shadow: 0 0 0 1px var(--line-strong); }
+.wc-edit textarea { display: block; box-sizing: border-box; width: 100%; max-height: min(46vh, 420px); padding: 2px 0; border: 0; outline: 0; resize: none; background: none; color: var(--bone); font: 14px/1.55 var(--font-ui); }
+@media (max-width: 760px) { .wc-edit textarea { font-size: 16px; } } /* less, and a phone zooms in */
+.wc-edit-row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 .wc-copy:hover { color: var(--bone-2); }
 .wc-copy.is-copied .wc-copy-icon { color: var(--meadow); }
 
@@ -614,6 +650,37 @@ body { overflow: hidden; }
 .chat-text.is-md th { min-width: 6.5em; font-weight: 560; background: var(--ink-800); }
 .chat-text.is-md [data-align="right"] { text-align: right; }
 .chat-text.is-md [data-align="center"] { text-align: center; }
+/* Colours in code (code-colors.js) */
+.chat-text.is-md .code-comment { color: var(--mute); }
+.chat-text.is-md .code-string { color: #9bd8ae; }
+.chat-text.is-md .code-number { color: #f2bf72; }
+.chat-text.is-md .code-word { color: #b8a6ff; }
+.chat-text.is-md .code-call { color: #7ec3ff; }
+.chat-text.is-md .code-name { color: #f0aeb9; }
+.chat-text.is-md .code-in { color: #63dfb2; }
+.chat-text.is-md .code-out { color: #ff9c85; }
+/* Formulas (math.js): MathML that the browser draws, in the mathematics font of the system. One wider than the text scrolls by itself. */
+.chat-text.is-md math { font-family: "STIX Two Math", "Cambria Math", "Latin Modern Math", "Noto Sans Math", math; font-size: 1.08em; overflow-wrap: normal; }
+.chat-text.is-md .md-math { display: block; overflow: auto hidden; padding: 2px 0 6px; }
+.chat-text.is-md .md-math math { width: max-content; min-width: 100%; }
+.chat-text.is-md p:has(> math, > .md-keep) { overflow: auto hidden; }
+.chat-text.is-md .md-keep { white-space: nowrap; }
+.chat-text.is-md math :is(.tex-b, .tex-bi) { font-weight: 700; }
+.chat-text.is-md math :is(.tex-i, .tex-bi) { font-style: italic; }
+.chat-text.is-md math .tex-sf { font-family: var(--font-ui); }
+.chat-text.is-md math .tex-tt { font-family: var(--font-mono); }
+.chat-text.is-md math .tex-over { border-top: 1px solid; padding-top: .14em; }
+.chat-text.is-md math .tex-under { border-bottom: 1px solid; padding-bottom: .14em; }
+.chat-text.is-md math .tex-box { border: 1px solid; padding: .3em .45em; }
+.chat-text.is-md math .tex-cancel { background: linear-gradient(to bottom right, transparent calc(50% - .6px), currentColor calc(50% - .6px) calc(50% + .6px), transparent calc(50% + .6px)); }
+.chat-text.is-md math .tex-wide { padding-inline: .4em; }
+.chat-text.is-md math mtd { padding: .22em .45em; text-align: center; }
+.chat-text.is-md math .tex-small mtd { padding: .06em .25em; }
+.chat-text.is-md math mtd.tex-l { text-align: left; }
+.chat-text.is-md math mtd.tex-r { text-align: right; }
+.chat-text.is-md math .tex-lines mtd { padding-inline: 0; }
+.chat-text.is-md math .tex-lines mtd.tex-r:not(:first-child) { padding-left: 2em; }
+.chat-text.is-md math mtd.tex-line { border-right: 1px solid; }
 .wc-keep { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink, inherit); margin-bottom: 6px; cursor: pointer; }
 .wc-keep input { accent-color: var(--gold, #e9b75a); }
 

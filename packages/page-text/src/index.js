@@ -34,7 +34,7 @@ export function decode(bytes, type) {
 }
 
 /** Without what a person cannot see on the page: control characters, signs that turn the direction, invisible letters. */
-const seen = (s) => s.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u200b\u2060-\u2069\u202a-\u202e\ufeff\u{e0000}-\u{e007f}]/gu, '');
+export const seen = (s) => s.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u200b\u2060-\u2069\u202a-\u202e\ufeff\u{e0000}-\u{e007f}]/gu, '');
 const tidy = (s) => seen(s).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 
 /**

@@ -1907,6 +1907,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     if (ctx.sink.closed) abort();
     cutters.set(abort, () => true); // a page costs nothing to ask for again
     count(concurrent, account.id, 1);
+    ctx.forwarded = true; // R-U8: it is at the site and holds nothing of ours, so the switch to another machine does not wait for it
     try {
       const d = await reader.read({ url: ctx.request.payload.url, account: account.id, signal: ac.signal });
       counters.inc('pages_read', d.problem ?? 'read');

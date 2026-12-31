@@ -50,6 +50,7 @@ COPY packages/idyl-verify/src/quote-verifier.js /app/packages/idyl-verify/src/qu
 COPY packages/idyl-verify/src/index.js /app/packages/idyl-verify/src/index.js
 # Attached files: what reads them in the browser, and the libraries it uses (packages/idyl-files/vendor/build.mjs makes these).
 COPY packages/idyl-files/src /app/packages/idyl-files/src
+COPY packages/idyl-files/package.json /app/packages/idyl-files/package.json
 COPY packages/idyl-files/vendor/parts.js /app/packages/idyl-files/vendor/parts.js
 COPY packages/idyl-files/vendor/pdf.js /app/packages/idyl-files/vendor/pdf.js
 COPY packages/idyl-files/vendor/cmaps.js /app/packages/idyl-files/vendor/cmaps.js

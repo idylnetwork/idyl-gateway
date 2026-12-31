@@ -48,7 +48,8 @@ export function foundRows(rows) {
 export const SEARCH_RESULT = Object.freeze({
   none: 'No usable search results.',
   bad_call: `Not searched: use 1 to ${QUERY_MAX} characters of public search terms.`,
-  limit: 'Not searched: this answer cannot take more searches. Answer now with what you have found.',
+  again: 'Not searched again: you have already searched for exactly this in this answer, and what came of it stands above.',
+  no_room: 'Not given: there is no room for more search results in this conversation. Answer now with what you have found.',
   off: 'Not searched: web search is switched off. Answer with what you know and say briefly that you did not search.',
   no_funds: 'Not searched: the user’s balance is too low for a search. Tell the user briefly.',
   no_trial: 'Not searched: the rest of the user’s free trial does not cover a search. Tell the user briefly; a top-up makes it possible.',

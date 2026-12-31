@@ -17,7 +17,7 @@
 //   - Web search (search.js, R-WS1, R-WS2): a model with the tool may search. Only its short query leaves for the search service, in a request
 //     of its own that counts under the conversation's cap once; those of one step go at the same time. The rounds of searches have the bound
 //     of the looks into files, so that an answer always ends.
-//   - Web pages (read.js, R-WL1 to R-WL6): the same for addresses that the person wrote or a search found. The gateway fetches them, all of one
+//   - Web pages (read.js, R-WL1 to R-WL6): the same for addresses that the person wrote, a search found or a read page names. The gateway fetches them, all of one
 //     step at the same time, each once for an answer; they cost nothing, and nothing of the conversation goes along.
 //   - Pictures the person sends (sight.js): only to a model that sees, checked before anything is sent (checkSight, R-V7), and counted
 //     with the catalog's bound. What does not go along is a line of text in its place (R-V10, R-V11).
@@ -31,7 +31,7 @@ import { LIMITS } from '../../../packages/idyl-protocol/src/constants.js';
 import { createPictureAssembler } from '../../../packages/idyl-protocol/src/pictures.js';
 import { checkSight } from '../../../packages/idyl-protocol/src/sight.js';
 import { bytesOf, turnsBytes } from '../../../packages/idyl-files/src/bytes.js';
-import { BYTES_A_TOKEN, LOOKS_IN_ANSWER } from '../../../packages/idyl-files/src/limits.js';
+import { BYTES_A_TOKEN } from '../../../packages/idyl-files/src/limits.js';
 import { definitions, isFileTool, lookLine } from '../../../packages/idyl-files/src/tools.js';
 import { plainHistory, trialModel, trialRefused, trialHas, trialMore } from './trial.js';
 import { isOpen } from './model-info.js';
@@ -39,7 +39,7 @@ import { modelOf } from './files.js';
 import { TOOL_NAME, SYSTEM_TEXT, TOOL_RESULT, pictureMode, pictureTool, pictureArgs, resultFor, addToolCalls, cleanCalls, stepMessages, earlierPictures, madeIn } from './pictures.js';
 import { earlierAnswer } from './steps.js';
 import { SEARCH_TOOL, SEARCH_RESULT, foundIn, foundRows, resultText, searchFor, searchQuery, searchRefusal, searchTool } from './search.js';
-import { READ_TOOL, READ_RESULT, openable, readArgs, readFor, readIn, readRefusal, readText, readTool } from './read.js';
+import { READ_TOOL, READ_RESULT, hasPart, linksOf, openable, readArgs, readFor, readIn, readSaid, readTool } from './read.js';
 import { SEE_TEXT, contentOf, fits, going, seesNow } from './sight.js';
 
 /** Provider evidence kept with an answer in this browser at most this big (larger: its hash stays in the bundle). */
@@ -163,6 +163,11 @@ export const canContinue = (conv, m) => m.atLength === true && !m.pending && !m.
 const newEnd = () => ({ final: false, data: 0, calls: [], search: null, settlement: null, evidence: null, providerEvidence: null, error: null, replayed: false, finish: null, spare: null });
 const WORST = ['cut', 'unverified', 'open', 'verified'];
 const FOR_THE_ANSWER = 16_000; // tokens
+/** Bytes that the results of one search may take, eight of the longest; of a model that takes in little, less. */
+const searchRoom = (offering) => Math.min(32_000, modelOf(offering).contextTokens);
+/** An answer has no count of searches, pages or looks (2026-12-31): the cap, the balance or the free trial, Stop and the model end it. This is no limit of the work: so many steps one after the other in which no call did anything new, and the model goes round in a circle that only the money would end. */
+export const IN_A_CIRCLE = 8;
+const CIRCLE_ENDS = 'Not done: your last calls brought nothing new, and no further call is followed. Answer now with what you have.';
 /** Bytes that still go into the next request of an answer, beside what it answers. */
 function roomFor({ offering, messages }) {
   const { contextTokens } = modelOf(offering);
@@ -174,7 +179,7 @@ const capOf = (v) => (v === NO_LIMIT ? null : v);
 /**
  * createChat({ gateway, credential: () => cred|null, files, now })
  * files: createFiles() (files.js), for the files of the messages
- *   .send({ conv, offering, agreed, text, effort, images, shown, attached, refusedOnce, sightOf, beforeSight, onDelta, onThinking, onPicture, beforePicture, keepPicture }) → the reply message (also appended to conv.messages)
+ *   .send({ conv, asked, offering, agreed, text, effort, images, shown, attached, refusedOnce, sightOf, beforeSight, onDelta, onThinking, onPicture, beforePicture, keepPicture }) → the reply message (also appended to conv.messages)
  *   conv: { id, messages: [], capMicro (number|'none'), taskId?, gwCap?, spentMicro? } (mutated; the caller saves it)
  */
 export function createChat({ gateway, credential, files = null, now = Date.now, newId = () => globalThis.crypto.randomUUID() }) {
@@ -274,6 +279,8 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     if (signal?.aborted) Object.assign(r, { state: 'stopped' });
     else if (code) Object.assign(r, { state: 'failed', error: code });
     else Object.assign(r, { state: 'done', title: page.title, ...(page.url === url ? {} : { to: page.url }) });
+    const links = page && !signal?.aborted ? linksOf(page) : [];
+    if (links.length) r.links = links; // these may be opened next, also after a reload (R-WL2)
     onPicture(reply);
     return { page, code: signal?.aborted ? 'stopped' : code };
   }
@@ -351,12 +358,12 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
    * The picture model picked by the person: the message is the prompt, as it is and alone; the answer is one picture. What was refused
    * at no charge is an error of the message, as with a chat model.
    */
-  async function sendPicture({ conv, text, size, images, trial = null, shown = [], beforeSight = async () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
+  async function sendPicture({ conv, asked = null, text, size, images, trial = null, shown = [], beforeSight = async () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
     busy.add(conv.id);
-    conv.messages.push({ id: newId(), role: 'user', content: text, at: now(), ...(shown.length ? { shown } : {}) });
+    if (!asked) conv.messages.push({ id: newId(), role: 'user', content: text, at: now(), ...(shown.length ? { shown } : {}) });
     const reply = { id: newId(), role: 'assistant', content: '', offering: images.offering, direct: true, pending: true, at: now() };
     conv.messages.push(reply);
     try {
@@ -386,30 +393,38 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     return got;
   }
 
-  /** What came of a step's calls, in their order: its pictures, searches and pages at the same time, its looks into files beside them, one after the other. lastRound: only one more request follows. */
-  async function runCalls(calls, ctx, own, lastRound = false) {
+  /** What came of a step's calls, in their order: its pictures, searches and pages at the same time, its looks into files beside them, one after the other. → { said, news }: for each call what the model is told; whether any of them did something that was not done before in this answer */
+  async function runCalls(calls, ctx, own) {
     const said = [];
     const looked = calls.map(() => null); // for each call: what a look gave, null: it was for something else
     const looks = [];
     const parts = new Map(); // place among the calls → picture or search
     const asked = new Map(); // place among the calls → { url, part } of a page
+    const waits = []; // searches that go when it is known how much room the ones before them left
     const at = ctx.reply.content.length;
+    let free = roomFor(ctx) - bytesOf(own);
     for (const [i, c] of calls.entries()) {
       const pictures = c.name === TOOL_NAME && ctx.draws;
       if (c.name === SEARCH_TOOL && ctx.seeks) {
         const query = searchQuery(c.arguments);
         if (!query) said[i] = SEARCH_RESULT.bad_call;
-        else if (lastRound) said[i] = SEARCH_RESULT.limit;
-        else parts.set(i, beginSearch(ctx, query));
+        else if (ctx.once.has(`? ${query.toLowerCase()}`)) said[i] = SEARCH_RESULT.again;
+        else {
+          ctx.once.add(`? ${query.toLowerCase()}`);
+          if (free < searchRoom(ctx.offering)) waits.push({ i, query });
+          else parts.set(i, beginSearch(ctx, query));
+          free -= searchRoom(ctx.offering);
+        }
         continue;
       }
       if (c.name === READ_TOOL && ctx.opens) {
         const args = readArgs(c.arguments);
         const url = args && openable(args.url, ctx.conv.messages);
         if (!url) said[i] = args ? READ_RESULT.not_written : READ_RESULT.bad_call;
-        else if (lastRound) said[i] = READ_RESULT.limit;
+        else if (ctx.once.has(`${args.part} ${url}`)) said[i] = READ_RESULT.again;
         else {
-          asked.set(i, { url, part: args.part });
+          ctx.once.add(`${args.part} ${url}`);
+          asked.set(i, { url, part: args.part, first: !ctx.pages.has(url) });
           if (!ctx.pages.has(url)) ctx.pages.set(url, open(ctx, url));
         }
         continue;
@@ -427,18 +442,39 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       looked[i] = await lookInto(ctx, calls[i], at) ?? { text: TOOL_RESULT.lost, room: 0 };
       said[i] = looked[i].text;
     }
-    for (const [n, text] of (await drawn).entries()) said[[...parts.keys()][n]] = text;
+    let news = parts.size + looks.length > 0;
+    let room = roomFor(ctx) - bytesOf(own) - said.reduce((n, text) => n + bytesOf(text), 0);
+    for (const [n, text] of (await drawn).entries()) {
+      const i = [...parts.keys()][n];
+      said[i] = parts.get(i).query !== undefined && bytesOf(text) > Math.max(room, 1000) ? SEARCH_RESULT.no_room : text; // several at the same time
+      room -= bytesOf(said[i]);
+    }
     if (asked.size) {
-      let room = roomFor(ctx) - bytesOf(own) - said.reduce((n, text) => n + bytesOf(text), 0);
-      for (const [i, { url, part }] of asked) {
+      for (const [i, { url, part, first }] of asked) {
         const { page, code } = await ctx.pages.get(url);
-        said[i] = code ? readRefusal(code, page) : readText(page, part);
-        if (bytesOf(said[i]) > room) said[i] = READ_RESULT.no_room;
+        said[i] = readSaid(code, page, part);
+        if (bytesOf(said[i]) > room) {
+          said[i] = READ_RESULT.no_room;
+          ctx.once.delete(`${part} ${url}`);
+        } else if (first || hasPart(page, part)) news = true;
         room -= bytesOf(said[i]);
       }
     }
+    while (waits.length) {
+      const next = ctx.signal?.aborted ? [] : waits.splice(0, Math.max(0, Math.floor(room / searchRoom(ctx.offering))));
+      if (!next.length) { // it would be paid for and could not be given
+        for (const { i, query } of waits.splice(0)) {
+          said[i] = SEARCH_RESULT.no_room;
+          ctx.once.delete(`? ${query.toLowerCase()}`);
+        }
+        break;
+      }
+      news = true;
+      const texts = await draw(ctx, next.map(({ query }) => beginSearch(ctx, query)));
+      next.forEach(({ i }, n) => { said[i] = texts[n]; room -= bytesOf(texts[n]); });
+    }
     ctx.look?.step(own.trim(), calls, looked, at, { pictures: (ctx.reply.pictures?.length ?? 0) + (ctx.reply.searches?.length ?? 0) + (ctx.reply.reads?.length ?? 0) }); // none of them is reading a file
-    return said;
+    return { said, news };
   }
 
   /** images, wantPictures: the catalog's `images`, and this person's own switch. onPicture(reply): one began, came or failed, or a search did. beforePicture(reply): keeps the conversation before a picture or a search is paid for. keepPicture(picture, bytes).
@@ -448,14 +484,17 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
    *  agreed: the price the person agreed to for this model (R-P7), or null. On the reply then: spare, the price of another provider, when only that was in the way; paidMore, when one answered.
    *  trial: the account's view of its free trial, or null: then this message is paid by the trial or refused (R-FC2), in a task of nobody.
    *  attached: the records of the files of this message (files.js add).
+   *  asked: the last message of the conversation, the person's own, answered anew (2026-12-31): nothing is added to it, and text, shown and attached are its own.
    *  refusedOnce: it was refused before with some of them; if it is again, the pictures before it are taken for the cause (R-V7). */
-  async function send({ conv, offering, trial = null, agreed = null, text, effort = null, images = null, wantPictures = true, searchNow = () => null, pagesNow = () => false, shown = [], attached = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
+  async function send({ conv, asked = null, offering, trial = null, agreed = null, text, effort = null, images = null, wantPictures = true, searchNow = () => null, pagesNow = () => false, shown = [], attached = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
     busy.add(conv.id);
-    const user = { id: newId(), role: 'user', content: text || (shown.length ? SEE_TEXT : text), at: now(), ...(shown.length ? { shown } : {}), ...(attached.length ? { files: attached } : {}) };
-    conv.messages.push(user);
+    const wasRefused = asked?.trialRefused === true;
+    if (asked) delete asked.trialRefused; // it is sent now
+    const user = asked ?? { id: newId(), role: 'user', content: text || (shown.length ? SEE_TEXT : text), at: now(), ...(shown.length ? { shown } : {}), ...(attached.length ? { files: attached } : {}) };
+    if (!asked) conv.messages.push(user);
     const open = isOpen(offering);
     const day = newDay(conv.messages.slice(0, -1), now());
     const reply = { id: newId(), role: 'assistant', content: '', offering: offering.id, ...(open ? { open } : {}), ...(day ? { day } : {}), pending: true, at: now() };
@@ -497,8 +536,10 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
         if (level) params.reasoning_effort = level;
       }
       if (Object.keys(params).length) payload.params = params;
-      const lastStep = (mode === 'tool' ? images.per_answer + 1 : 0) + (look || search || reads ? LOOKS_IN_ANSWER + 1 : 0);
+      const lastStep = search || reads || look ? Infinity : mode === 'tool' ? images.per_answer + 1 : 0;
       const pages = new Map(); // address → what came of it, once for this answer
+      const once = new Set(); // the searches and the parts of pages that this answer has had
+      let circling = 0;
       for (let step = 0; ; step++) {
         const thoughtBefore = reply.thinkingMs ?? 0;
         let started = false; // the answer itself, not blank lines before the thinking
@@ -555,7 +596,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
         if (atLength) reply.atLength = true;
         const { usage, charge } = end.settlement ?? {};
         look?.counted({ charge: end.settlement ? Number(charge) || 0 : null, tokensIn: usage?.tokens_in || null, tokensOut: usage?.tokens_out ?? null, bytes: look ? bytesOf(JSON.stringify(messages)) : 0 });
-        let calls = whole && !atLength && step < lastStep ? cleanCalls(end.calls, newId) : [];
+        let calls = whole && !atLength && step < lastStep && circling < IN_A_CIRCLE ? cleanCalls(end.calls, newId) : [];
         if (look) calls = look.follow(calls); // at the limit for reading the answer ends here
         if (!calls.length) {
           if (look?.short) reply.limit = true;
@@ -563,16 +604,17 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
           return reply;
         }
         const own = reply.content.slice(from);
-        const said = await runCalls(calls, { conv, cred, reply, images, trial, draws: mode === 'tool', seeks: search && seeks, opens: reads && opens, pages, messages, offering, look, signal, onPicture, beforePicture, keepPicture }, own, step === lastStep - 1);
+        const { said, news } = await runCalls(calls, { conv, cred, reply, images, trial, draws: mode === 'tool', seeks: search && seeks, opens: reads && opens, pages, once, messages, offering, look, signal, onPicture, beforePicture, keepPicture }, own);
+        circling = news ? 0 : circling + 1;
         const lost = [...reply.pictures ?? [], ...reply.searches ?? [], ...reply.reads ?? []].find((p) => p.error === 'auth_failed');
         if (lost) return fail(reply, 'auth_failed', false);
         if (signal?.aborted) return Object.assign(reply, { error: 'stopped', label: 'cut' });
-        messages.push(...stepMessages(own, calls, said));
+        messages.push(...stepMessages(own, calls, circling === IN_A_CIRCLE ? calls.map(() => CIRCLE_ENDS) : said));
       }
     } finally {
       // If another draft is already being typed the failed pair stays in history.
       // Never send that declined question as context for the next free or paid request.
-      if (trial && trialRefused(reply)) user.trialRefused = true;
+      if (trial && trialRefused(reply) && (!asked || wasRefused)) user.trialRefused = true;
       if (trial && reply.error === 'no_funds') reply.trial = true; // for its words: there is no balance that was too low
       reply.pending = false;
       busy.delete(conv.id);

@@ -87,7 +87,7 @@ function dictationHealth({ dictation: d, ...rest }, off) {
   return { ...rest, dictation: { on: d.on === true, available: d.available === true, out_since: at(d.out_since), reserve_since: at(d.reserve_since), in_flight: at(d.in_flight) ?? 0, switched: at(d.switched) ?? 0, routes } };
 }
 
-export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, dictationOff = null, alsoByRule = [], nearRule = null, captchaOff = null, startedAt = null, now = Date.now }) {
+export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, dictationOff = null, alsoByRule = [], nearRule = null, captchaOff = null, reader = null, startedAt = null, now = Date.now }) {
   const d = providers?.describe?.() ?? null;
   const admitted = [...(d?.admitted_by_rule ?? []), ...alsoByRule.flatMap((x) => x?.describe?.()?.admitted_by_rule ?? [])]; // alsoByRule: the provider-tee of pictures and of dictation
   let tls = null;
@@ -128,7 +128,8 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     ...dictationHealth(picturesHealth(gateway.healthState?.() ?? {}, picturesOff), dictationOff), ...captchaHealth(gateway.healthState?.() ?? {}, captchaOff),
     ...(topup ? { topup } : {}), // crypto top-ups: { state, since, last_ok_at, full_since, credited_hour, credited_day, largest_day, taken_back_day, day_limit (null: none), take_back_limit, holds, queued, rechecks, paused } (topup.js health)
     ...(ledger.load ? { ledger_load: ledger.load() } : {}), // { accounts, state_kb, checkpoints, checkpoint_ms, checkpoint_max_ms } (ledger.js load)
-    memory: { heap_mb: Math.round(process.memoryUsage().heapUsed / 2 ** 20), tables: gateway.memory?.() ?? null },
+    // MB: heap of the gateway; resident of it, and of the processes beside it that read pages (R-WL4), with the most those held since the start
+    memory: { heap_mb: Math.round(process.memoryUsage().heapUsed / 2 ** 20), rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20), ...(reader ? { reading: reader.memory() } : {}), tables: gateway.memory?.() ?? null },
     alerts,
     refused,
     body_refused: labelled('body_refused'), // large requests answered `busy` (body-budget.js): the budget full, a sender's part, too slow; small ones: `small`, `small_slow`
@@ -137,7 +138,7 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
 }
 
 // Lists live 7 days (policy 2026-12-15, weekly signing): warn two days before one runs out.
-export const HEALTH_RULES = Object.freeze({ LIST_EXPIRY_WARN_MS: 48 * 3_600_000, TLS_EXPIRY_WARN_MS: 14 * 86_400_000, NAME_WITHOUT_CERT_WARN_MS: 24 * 3_600_000, REFUSAL_SPIKE: 10, TCB_GRACE_WARN_MS: 24 * 3_600_000, TOPUP_DOWN_PAGE_MS: 30 * 60_000, TOPUP_FULL_PAGE_MS: 6 * 3_600_000, TOPUP_DAY_WARN: 25, TOPUP_DAY_PAGE: 60,
+export const HEALTH_RULES = Object.freeze({ LIST_EXPIRY_WARN_MS: 48 * 3_600_000, TLS_EXPIRY_WARN_MS: 14 * 86_400_000, NAME_WITHOUT_CERT_WARN_MS: 24 * 3_600_000, REFUSAL_SPIKE: 10, TCB_GRACE_WARN_MS: 24 * 3_600_000, MEMORY_MB: 1_200, TOPUP_DOWN_PAGE_MS: 30 * 60_000, TOPUP_FULL_PAGE_MS: 6 * 3_600_000, TOPUP_DAY_WARN: 25, TOPUP_DAY_PAGE: 60,
   // The ledger writes its whole state at every checkpoint. Measured on one CPU: 0.1 s with 5,000 accounts, fine; 0.25 s with 10,000,
   // people notice; 0.5 s with 20,000, too slow. The time counts from LEDGER_TIMES_MIN checkpoints on.
   LEDGER_ACCOUNTS_WARN: 5_000, LEDGER_ACCOUNTS_PAGE: 9_000, LEDGER_CHECKPOINT_WARN_MS: 150, LEDGER_CHECKPOINT_PAGE_MS: 250, LEDGER_TIMES_MIN: 20,
@@ -246,6 +247,7 @@ export function evaluateHealth(h, previous = null, now = h.at) {
     const level = accounts >= HEALTH_RULES.LEDGER_ACCOUNTS_PAGE || ms >= HEALTH_RULES.LEDGER_CHECKPOINT_PAGE_MS ? page : accounts >= HEALTH_RULES.LEDGER_ACCOUNTS_WARN || ms >= HEALTH_RULES.LEDGER_CHECKPOINT_WARN_MS ? warn : null;
     level?.(`ledger size: ${accounts} accounts, a checkpoint takes ${checkpoint_ms ?? '?'} ms`);
   }
+  if (h.memory?.rss_mb > HEALTH_RULES.MEMORY_MB) page(`gateway memory: ${h.memory.rss_mb} MB`);
   const sameProcess = previous && previous.started_at === h.started_at;
   if (previous && !sameProcess) warn('gateway restarted since the last check (alert counters start again from 0)');
   for (const [name, n] of Object.entries(h.alerts ?? {})) {

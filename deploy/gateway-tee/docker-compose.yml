@@ -18,6 +18,7 @@ services:
       - gateway-data:/data
     environment:
       - IDYL_ENV=production
+      - MALLOC_ARENA_MAX=2
       - IDYL_PROVIDER_KEYS_TINFOIL=${IDYL_PROVIDER_KEYS_TINFOIL}
       - IDYL_PROVIDER_KEYS_NEARAI=${IDYL_PROVIDER_KEYS_NEARAI}
       - IDYL_PROVIDER_KEYS_PHALA=${IDYL_PROVIDER_KEYS_PHALA}

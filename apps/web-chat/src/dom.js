@@ -41,7 +41,7 @@ export function mark(size = 26) {
 
 /** Outline icons on a 24 x 24 grid: two sheets, a check mark, a padlock closed over one and open. */
 const LOCK = 'M7 11h10a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z';
-const ICONS = { private: [LOCK, 'M8.5 11V7.5a3.5 3.5 0 0 1 7 0V11', 'M9.5 15.5l1.8 1.8 3.3-3.6'], open: [LOCK, 'M8.5 11V7.5a3.5 3.5 0 0 1 6.8-1.2'], copy: ['M10 8h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z', 'M5 16a1 1 0 0 1-1-1V6a2 2 0 0 1 2-2h9a1 1 0 0 1 1 1'], done: ['M5 12.5l4.5 4.5L19 7.5'] };
+const ICONS = { private: [LOCK, 'M8.5 11V7.5a3.5 3.5 0 0 1 7 0V11', 'M9.5 15.5l1.8 1.8 3.3-3.6'], open: [LOCK, 'M8.5 11V7.5a3.5 3.5 0 0 1 6.8-1.2'], copy: ['M10 8h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z', 'M5 16a1 1 0 0 1-1-1V6a2 2 0 0 1 2-2h9a1 1 0 0 1 1 1'], done: ['M5 12.5l4.5 4.5L19 7.5'], again: ['M19.5 12a7.5 7.5 0 1 1-2.2-5.3L20 9.4', 'M20 4.5v4.9h-4.9'], edit: ['M5 19l.9-4L16.2 4.7a1.6 1.6 0 0 1 2.3 0l.8.8a1.6 1.6 0 0 1 0 2.3L9 18.1z', 'M14.2 6.7l3.1 3.1'], back: ['M14.5 6l-6 6 6 6'], next: ['M9.5 6l6 6-6 6'] };
 function outline(name) {
   const svg = document.createElementNS(SVG, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
@@ -89,6 +89,9 @@ export function copyAnswer(text) {
   const b = h('button', { type: 'button', class: 'wc-copy-answer', title: 'Copy', 'aria-label': 'Copy' }, icon);
   return h('span', { class: 'wc-copyable' }, b, copies(b, icon, text));
 }
+
+/** A small button of an icon alone, under a message. */
+export const iconButton = (icon, name, onclick, props = {}) => h('button', { type: 'button', class: 'wc-act', title: name, 'aria-label': name, onclick, ...props }, outline(icon));
 
 /** The padlock of a kind of models: closed, or open where the provider itself reads the text. */
 export const lockIcon = (section) => h('span', { class: 'wc-lock' }, outline(section));
