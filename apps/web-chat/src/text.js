@@ -132,7 +132,7 @@ export const dearerText = (name, is, was) => `${name} costs more now, per 1M tok
 export const DICTATION_PRICE = (line) => `Dictation: ${line}`;
 
 /** Pictures in an answer (pictures.js). */
-export const PICTURES_NOTE = (price, n) => `A Standard or fast model can create a picture when you ask for one: ${price} each, at most ${n} in one answer. Pictures are kept with their conversation, in this browser only.`;
+export const PICTURES_NOTE = (price, n) => `Every chat model can create a picture when you ask for one: ${price} each, at most ${n} in one answer. Pictures are kept with their conversation, in this browser only.`;
 export const PICTURES_AWAY = 'Pictures are not available right now.';
 /** The picture model, picked in the model list. */
 export const PICTURE_GROUP = Object.freeze({ title: 'Image generation', note: 'Your message is the prompt, the answer is one picture.' });

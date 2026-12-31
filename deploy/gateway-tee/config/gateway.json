@@ -841,7 +841,7 @@
     "host": "api.refuseless.com",
     "consent_version": "2026-12-26"
   },
-  "_comment_pictures": "Pictures in our own apps (services/gateway-tee/src/pictures.js), apart from the routes and the catalog. Off until the operator switches them on. price_image: micro-USD for one picture. tiers: the chat models that may get the tool; the operator can say fewer, never more. no_tool: chat models of those tiers left out of the tool (they do not use it well).",
+  "_comment_pictures": "Pictures in our own apps (services/gateway-tee/src/pictures.js), apart from the routes and the catalog. Off until the operator switches them on. price_image: micro-USD for one picture. tiers: the chat models that get the tool, every one since 2026-12-31; the operator can say fewer, never more. no_tool (none now): chat models of those tiers left out of the tool.",
   "pictures": {
     "offering": "pictures",
     "route": {
@@ -858,10 +858,8 @@
     ],
     "tiers": [
       "standard",
-      "fast"
-    ],
-    "no_tool": [
-      "qwen2.5-7b-standard"
+      "fast",
+      "unrestricted"
     ]
   },
   "_comment_dictation": "Dictation in our own apps: one recording of up to 2 minutes to text. price: micro-USD for one recording, the same on both routes. routes: the main one, then the reserve; both need a cost price in IDYL_PROVIDER_PRICES. Off until ops.mjs dictation --on.",
