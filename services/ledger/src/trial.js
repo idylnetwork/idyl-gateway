@@ -1,19 +1,17 @@
-// R-FC2–4. A trial is never a payment or a balance. Its two counters include the
+// R-FC2–4. A trial is never a payment or a balance. What is spent includes the
 // single open reservation, so a restart cannot expose an unfinished call's room.
 // The gateway supplies prices only for eligible models on the chosen route.
-// Besides texts it covers the steps of a task and what is sold by the piece (2026-12-30): a picture, a captcha, a recording. Each of
-// these holds a place while it runs and gives it back, so that the money alone bounds them; the 20th text ends the allowance for all.
+// It covers texts, the steps of a task and what is sold by the piece (2026-12-30): a picture, a captcha, a recording. Only its money
+// ends it (R-FC3, 2026-12-31). `used` is there for the release before, which stopped at a number of texts and may take over (R-U9): every call
+// holds a place while it runs and gives it back, also there (trial_step), so nothing of what is done here counts against it.
 import { isAmount, isCount, maxCost, outputHeldBy, exactCost, cachedOf, inputBound } from './money.js';
 import { LedgerError } from './errors.js';
 
-const CALLS = 20;
 const BUDGET = 30_000; // micro-USD per account
 const MIN_OUTPUT = 256;
-const MAX_OUTPUT = 2_048;
-const MAX_OUTPUT_CHEAP = 4_096; // where that holds at most a third of BUDGET: thinking counts too, and 2,048 can end before the first word
 // R-FC2 (2026-12-30): new accounts have the allowance since the first gateway with it started, 41 s after this. No gateway ran at this moment.
 const OFFERED_SINCE = Date.UTC(2026, 11, 30, 7, 53);
-const supplierRates = new WeakMap(); // working reservation only. Never in a snapshot, history, or settlement.
+const supplierRates = new WeakMap(); // working reservation only. Never in a snapshot, history, or settlement; of a call that was sent, in the journal on this disk.
 
 /** Lower bound supplied by the gateway for the cheapest eligible input, with any route overhead included. */
 export const trialMinimum = (prices, input, margin) => maxCost(trialPrice(prices), input, MIN_OUTPUT, margin);
@@ -32,11 +30,9 @@ export function trialView(state, acct, floor = 1) {
   const t = trialOf(acct);
   if (!t) return undefined;
   // Accounts with a payment are excluded from the public view by Ledger.account.
-  if (t.closed) return { state: 'ended', remaining: 0 };
-  const remaining = Math.max(0, CALLS - t.used);
-  if (Object.values(state.reservations).some((r) => r.account_id === acct.id && r.trial_hold)) return { state: 'busy', remaining };
-  if (!remaining || BUDGET - t.spent < Math.max(1, floor)) return { state: 'ended', remaining: 0 };
-  return { state: 'active', remaining };
+  if (t.closed) return { state: 'ended' };
+  if (Object.values(state.reservations).some((r) => r.account_id === acct.id && r.trial_hold)) return { state: 'busy' };
+  return { state: BUDGET - t.spent < Math.max(1, floor) ? 'ended' : 'active' };
 }
 
 export function trialPrice(p) {
@@ -60,22 +56,21 @@ export function fitPiece(s, acct, most, units) {
   return room === null || most > room ? null : { tokens: units, hold: most };
 }
 
-/** Called inside reserve's mutation, with no changes until all admission checks pass. `text`: one of the 20; else a step, which may write a file. */
-export function fitTrial(s, acct, prices, input, wanted, margin, text = true) {
+/** Called inside reserve's mutation, with no changes until all admission checks pass. `wanted`: how long a paid answer of this model is by default; shorter where the money ends. */
+export function fitTrial(s, acct, prices, input, wanted, margin) {
   const room = roomOf(s, acct);
   if (room === null) return null;
-  const most = Math.max(MAX_OUTPUT, text ? Math.min(MAX_OUTPUT_CHEAP, outputHeldBy(BUDGET / 3, prices, input, margin)) : outputHeldBy(BUDGET / 2, prices, input, margin));
-  const tokens = Math.min(wanted, most, outputHeldBy(room, prices, input, margin));
+  const tokens = Math.min(wanted, outputHeldBy(room, prices, input, margin));
   if (tokens < MIN_OUTPUT) return null;
   return { tokens, hold: maxCost(prices, input, tokens, margin) };
 }
 
-export function holdTrial(acct, res, prices, fit, text = true) {
+export function holdTrial(acct, res, prices, fit) {
   acct.trial = trialOf(acct);
   acct.trial.used++;
   acct.trial.spent += fit.hold;
   res.trial_hold = fit.hold;
-  if (!text) res.trial_step = true; // gives its place back; an older release, which does not know it, keeps the place of a call that was sent
+  res.trial_step = true; // gives its place back; without it, a text of the release before, which keeps the place
   if (prices) supplierRates.set(res, prices);
 }
 
@@ -86,14 +81,16 @@ export function takeRates(res, prices) {
 }
 
 /**
- * A known unsent call returns both holds. Once sent, keep the slot and settle at
- * the supplier's count, including reasoning. An estimate, a synthetic zero on a
- * disconnect, or a crash with no trusted count keeps the full reservation.
+ * A known unsent call returns its hold. Once sent, settle at the supplier's
+ * count, including reasoning. An estimate, a synthetic zero on a
+ * disconnect, or a crash with no trusted count keeps the most the provider can have written by then (2026-12-31): the whole input, what
+ * arrived, and `unseen`, the most its route writes in the time that passed. Without `unseen` nothing bounds it, and all that was held stays spent.
  * Only a measured cost may explain an actual provider bill at reconciliation.
- * `unbilled`: the provider refused the call before a word and says itself that it bills nothing (R-P7). The slot stays used.
+ * `unbilled`: the provider refused the call before a word and says itself that it bills nothing (R-P7).
+ * `whole`: the person had left, and the answer was read to its end all the same (R-O9): its count is final, whatever the outcome is called.
  * `piece`: it has no count of tokens. `cost` says what of it was really ordered; left out, nobody knows, and all of it stays spent.
  */
-export function finishTrial(acct, res, forwarded, usage, alert, { outcome, proof, trialLowerBound, unbilled = false, estimate, journalOut, piece = false, cost } = {}) {
+export function finishTrial(acct, res, forwarded, usage, alert, { outcome, proof, trialLowerBound, unbilled = false, whole = false, estimate, journalOut, unseen = null, piece = false, cost } = {}) {
   const t = acct.trial;
   const held = res.trial_hold;
   if (!forwarded) {
@@ -123,12 +120,18 @@ export function finishTrial(acct, res, forwarded, usage, alert, { outcome, proof
     t.spent -= held;
     return 0;
   }
-  // A cut can carry an earlier chunk's usage, even if the supplier kept writing.
-  // Open routes have no proof by design. A completed open answer still has a final count.
-  if (outcome !== 'settled' || !['valid', 'channel_only', 'none'].includes(proof)) return 0;
   const prices = supplierRates.get(res);
-  if (!prices || !isAmount(usage?.input_tokens) || !isCount(usage.output_tokens)) return 0;
-  if (usage.output_tokens === 0 && (estimate?.output_tokens > 0 || journalOut > 0)) return 0;
+  const uncertain = () => {
+    if (!prices || !isCount(unseen)) return 0;
+    const arrived = Math.max(...[usage?.output_tokens, trialLowerBound?.output_tokens, estimate?.output_tokens, journalOut].map((n) => (isCount(n) ? n : 0)));
+    t.spent -= Math.max(0, held - maxCost(prices, res.input_tokens, Math.min(res.max_tokens, arrived + unseen), res.margin_permille));
+    return 0;
+  };
+  // A cut can carry an earlier chunk's usage, even if the supplier kept writing.
+  // Open routes have no proof by design, and a proof may not have come: a completed answer still has a final count. One that does not match its proof has none.
+  if (whole !== true && (outcome === 'refused' || !['valid', 'channel_only', 'none', 'missing'].includes(proof))) return uncertain();
+  if (!prices || !isAmount(usage?.input_tokens) || !isCount(usage.output_tokens)) return uncertain();
+  if (usage.output_tokens === 0 && (estimate?.output_tokens > 0 || journalOut > 0)) return uncertain();
   const actual = exactCost(prices, usage.input_tokens, usage.output_tokens, cachedOf(usage));
   if (actual > BigInt(held)) return breach();
   t.spent -= held - Number(actual);

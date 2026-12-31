@@ -882,7 +882,7 @@
     ],
     "price": 12000
   },
-  "_comment_captcha": "Captchas for the agent (services/gateway-tee/src/captcha.js), apart from the routes and the catalog. On by default (2026-12-29): the operator turns them off with ops.mjs captcha --off. The service is called by the gateway with the IDYL_CAPTCHA_KEY secret: the app never holds a captcha key. host: 2captcha.com or rucaptcha.com (one API, two hosts). price: micro-USD for one captcha of each kind - ours, never the service's: image, recaptcha-v2, recaptcha-v3, hcaptcha, turnstile, and the kinds since v0.28; one of these left out is not sold (R-C1: its cost is unknown or has no top). tiers: the offerings that may get the tool (2026-12-28: every unrestricted one). per_task: at most this many captchas in one task. wait_seconds: how long the gateway waits for the service within one call.",
+  "_comment_captcha": "Captchas for the agent (services/gateway-tee/src/captcha.js), apart from the routes and the catalog. On by default (2026-12-29): the operator turns them off with ops.mjs captcha --off. The service is called by the gateway with the IDYL_CAPTCHA_KEY secret: the app never holds a captcha key. host: 2captcha.com or rucaptcha.com (one API, two hosts). price: micro-USD for one captcha of each kind - ours, never the service's: image, recaptcha-v2, recaptcha-v3, hcaptcha, turnstile, and the kinds since v0.28; one of these left out is not sold (R-C1: its cost is unknown or has no top). tiers: the offerings that may get the tool, every one since 2026-12-31 (R-CP1). No count per task: a captcha is under the task's spending cap (R-CP7). wait_seconds: how long the gateway waits for the service within one call.",
   "captcha": {
     "offering": "captcha",
     "host": "api.2captcha.com",
@@ -899,9 +899,10 @@
       "drag": 6000
     },
     "tiers": [
+      "standard",
+      "fast",
       "unrestricted"
     ],
-    "per_task": 10,
     "wait_seconds": 180
   },
   "_comment_route_costs": "R-C1: the gateway prices each offering against the IDYL_PROVIDER_PRICES CVM secret (JSON: route id -> { in_usd_micro_per_m, out_usd_micro_per_m, cached_in_usd_micro_per_m? }); any price the provider module's routes() still returns is ignored. Missing or malformed secret, or a catalog route without a price, refuses boot. cached_in_usd_micro_per_m absent: the provider bills cached input as input, and a lower price_cached is then not sold (alert cached_price_below_cost). At boot a route sold below its cost is taken out of its offering (alert offering_price_below_cost). The old route_costs key is refused at boot.",
@@ -939,7 +940,7 @@
     }
   },
   "_comment_login": "Sign-in methods (owner decision 2026-12-21: Google, wallet and email on the website). Wallet is always on. Google: off while google is null; to turn it on put { \"client_id\": \"<number>-<id>.apps.googleusercontent.com\" } there (public, no secret; boot and check-release refuse another form; services/gateway-tee/src/google.js). The client at Google (type Web application) needs the JavaScript origin https://idylnetwork.com (Desktop, through the site) and the redirect URI https://gw.idylnetwork.com/signin/google (web chat, GOOGLE.home in apps/web-chat/config.js), and a published consent screen. Email: off until a mail service account exists; to turn it on: login.email true, a top-level mailer { provider: 'resend', from: 'IDYL <login@your verified domain>' } and the IDYL_MAIL_KEY secret (services/gateway-tee/src/mailer.js); check-release refuses half of it (email_without_mailer, mailer_bad), boot refuses a missing key.",
-  "_comment_first_chat": "R-FC2 to R-FC5. An account gets one sponsored trial in Web and Desktop: a new one, or one from before 2026-12-30 07:53 UTC that never had a credit. It covers everything that is not Fast and whose cost is known: chat, the steps of a task, files, pictures, captchas, dictation, all within one shared cost limit, and at most 20 of a person's own texts. The first top-up ends it. Omit or set false to stop new grants and sponsored forwarding. At most first_chat_new_accounts_per_day new accounts in 24 hours get one; the older ones do not count.",
+  "_comment_first_chat": "R-FC2 to R-FC5. An account gets one sponsored trial in Web and Desktop: a new one, or one from before 2026-12-30 07:53 UTC that never had a credit. It covers everything that is not Fast and whose cost is known: chat, the steps of a task, files, pictures, captchas, dictation, all within one shared cost limit, which alone ends it (2026-12-31). A free answer is at most default_max_tokens long, less where that limit ends. The first top-up ends it too. Omit or set false to stop new grants and sponsored forwarding. At most first_chat_new_accounts_per_day new accounts in 24 hours get one; the older ones do not count.",
   "first_chat": true,
   "first_chat_new_accounts_per_day": 300,
   "login": {

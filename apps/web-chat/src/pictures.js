@@ -44,7 +44,7 @@ export const pictureTool = (images) => ({
   type: 'function',
   function: {
     name: TOOL_NAME,
-    description: `Creates a picture and shows it to the user inside your answer. Only when the user asks for one: each costs them money; at most ${images.per_answer} per answer. You cannot see the pictures you create: for a change, describe the whole new picture.`,
+    description: `Creates a picture and shows it to the user inside your answer. Only when the user asks for one: each costs them money; at most ${images.per_answer} per answer. For several, make all the calls at once: they are created at the same time. You cannot see the pictures you create: for a change, describe the whole new picture.`,
     parameters: {
       type: 'object',
       properties: {

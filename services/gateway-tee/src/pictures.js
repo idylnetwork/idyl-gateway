@@ -5,8 +5,8 @@
 // health (main.js), so nothing that happens to them can take a text route out, page anybody or stop a boot. Whatever is wrong
 // with them turns only them off.
 import { P } from './protocol.js';
-import { RateLimiter } from './ratelimit.js';
-import { PICTURES_PER_MINUTE, PICTURES_CONCURRENT, PICTURES_AT_ONCE } from './constants.js';
+import { createTurns } from './turns.js';
+import { PICTURES_PER_MINUTE, PICTURES_CONCURRENT, PICTURES_AT_ONCE, PICTURES_WAITING } from './constants.js';
 import { loadRoutes } from '../../provider-tee/src/api.js';
 
 export const TIERS = Object.freeze(['standard', 'fast', 'unrestricted']);
@@ -70,9 +70,7 @@ const fail = (code) => { throw Object.assign(new Error(code), { code }); };
  * @param {object} o.checked    route id → whether its check passed before this machine took over (R-U7); without it each route waits for its first check
  */
 export function createPictures({ spec, providers, ledger, checked = {}, now = Date.now }) {
-  const minute = RateLimiter.perMinute(PICTURES_PER_MINUTE, undefined, { now });
-  const running = new Map(); // account id → pictures being made
-  let all = 0;
+  const turns = createTurns({ perAccount: PICTURES_CONCURRENT, atOnce: PICTURES_AT_ONCE, waitingMost: PICTURES_WAITING, perMinute: PICTURES_PER_MINUTE, now });
   let passed = checked[spec.route.id] === true; // the last check of the route left a machine a request may go to
   let outSince = null;
   let checking = null;
@@ -83,7 +81,7 @@ export function createPictures({ spec, providers, ledger, checked = {}, now = Da
   function setting() {
     const s = ledger.pictures?.() ?? {};
     const tiers = spec.tiers.filter((x) => (s.tiers ?? spec.tiers).includes(x));
-    return { on: s.on === true && tiers.length > 0, tiers, per_answer: Math.min(s.per_answer ?? 2, MOST.per_answer), per_task: Math.min(s.per_task ?? 4, MOST.per_task) };
+    return { on: s.on === true && tiers.length > 0, tiers, per_answer: Math.min(s.per_answer ?? 4, MOST.per_answer), per_task: Math.min(s.per_task ?? 4, MOST.per_task) };
   }
 
   async function look() {
@@ -119,19 +117,7 @@ export function createPictures({ spec, providers, ledger, checked = {}, now = Da
       const { route, available } = await look();
       return available && setting().on && !(account.blocked_providers ?? []).includes(route.provider) ? route : null;
     },
-    /** One place, or null: too many at once or in this minute. The caller gives it back. */
-    place(accountId) {
-      const mine = running.get(accountId) ?? 0;
-      if (mine >= PICTURES_CONCURRENT || all >= PICTURES_AT_ONCE || !minute.take(accountId).ok) return null;
-      running.set(accountId, mine + 1);
-      all++;
-      return () => {
-        all--;
-        const n = running.get(accountId) - 1;
-        if (n > 0) running.set(accountId, n);
-        else running.delete(accountId);
-      };
-    },
+    turn: turns.turn,
     /** catalog.images, or undefined while switched off. */
     async catalog(account = {}) {
       const s = setting();

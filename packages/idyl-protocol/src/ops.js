@@ -331,9 +331,10 @@ const CaptchaPrice = (v, p) => {
 };
 
 // v0.27: captcha, only while the operator has it switched on. price: USD micro for one captcha, by kind. tiers: the
-// offering tiers that get the tool (only `unrestricted`). per_task: how many captchas one agent task may ask for.
+// offering tiers that get the tool. per_task: how many captchas one agent task may ask for. v0.34 capped: there is no such count, `per_task` is only
+// for older clients; a captcha takes its `task_id` and counts under that task's spending cap (R-CP7).
 // no_tool: offerings of those tiers that do not get the tool all the same.
-const CaptchaShape = T.obj({ offering: T.nonEmpty(128), price: CaptchaPrice, tiers: T.arr(T.oneOf('standard', 'fast', 'unrestricted'), 3), per_task: T.int(1, 64), available: T.bool(), unavailable_reason: T.opt(T.oneOf(...UNAVAILABLE_REASONS)), no_tool: T.opt(T.arr(T.nonEmpty(128), 64)) });
+const CaptchaShape = T.obj({ offering: T.nonEmpty(128), price: CaptchaPrice, tiers: T.arr(T.oneOf('standard', 'fast', 'unrestricted'), 3), per_task: T.int(1, 64), capped: T.opt(T.lit(true)), available: T.bool(), unavailable_reason: T.opt(T.oneOf(...UNAVAILABLE_REASONS)), no_tool: T.opt(T.arr(T.nonEmpty(128), 64)) });
 const Captcha = (v, p) => {
   CaptchaShape(v, p);
   if (v.tiers.length === 0) throw new ProtocolError('bad_request', `${p}.tiers: none`);
@@ -352,7 +353,7 @@ export const RESULTS = Object.freeze({
   catalog: T.obj({ offerings: T.arr(Offering, 1024), images: T.opt(Images), dictation: T.opt(Dictation), captcha: T.opt(Captcha), search: T.opt(T.obj({ offering: T.nonEmpty(128), price: T.int(1) })) }),
   // owed_usd_micro (v0.12): how far below zero the balance is, only when it is (a top-up was taken back); the balance then reads 0.
   account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), owed_usd_micro: T.opt(T.int(1)), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16), terms: T.opt(T.obj({ version: TermsVersion, sign_in: T.bool(), top_up: T.bool() })), usage: T.opt(AccountUsage),
-    // v0.29. Remaining request slots are an upper bound. Cost may end the trial earlier.
+    // v0.29. `remaining` is no count since 2026-12-31: only the money ends the trial. 20 until then, 0 when it has ended (released clients read both).
     // `covers` (v0.31): the offerings a sponsored chat may name, and what else may carry `trial`. Absent: an older gateway, plain text alone.
     trial: T.opt(T.obj({ remaining: T.int(0, 20), state: T.oneOf('active', 'busy', 'ended'),
       covers: T.opt(T.obj({ offerings: T.arr(T.nonEmpty(128), 1024), tasks: T.bool(), pictures: T.bool(), captchas: T.bool(), dictation: T.bool() })) })),
@@ -486,7 +487,7 @@ export const RESULT_FIELDS_SINCE = Object.freeze({
   account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }, { path: ['open_consent'], since: 23 }, { path: ['trial', 'covers'], since: 31 }, { path: ['trial'], since: 29 }],
   'login.methods': [{ path: ['terms_version'], since: 15 }],
   'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }, { path: ['credits', '*', 'bonus'], since: 20 }],
-  catalog: [{ path: ['search'], since: 32 }, { path: ['offerings', '*', 'sees'], since: 25 }, ...CAPTCHA.KINDS_28.map((k) => ({ path: ['captcha', 'price', k], since: 28 })), { path: ['captcha'], since: 27 }, { path: ['dictation'], since: 22 }, { path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
+  catalog: [{ path: ['captcha', 'capped'], since: 34 }, { path: ['search'], since: 32 }, { path: ['offerings', '*', 'sees'], since: 25 }, ...CAPTCHA.KINDS_28.map((k) => ({ path: ['captcha', 'price', k], since: 28 })), { path: ['captcha'], since: 27 }, { path: ['dictation'], since: 22 }, { path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
   'usage.list': [{ path: ['entries', '*', 'searches'], since: 32 }, { path: ['entries', '*', 'captchas'], since: 27 }, { path: ['entries', '*', 'dictations'], since: 22 }, { path: ['entries', '*', 'images'], since: 21 }, { path: ['entries', '*', 'tokens_cached'], since: 13 }, { path: ['entries', '*', 'api_key_id'], since: 14 }],
   'topup.networks': [{ path: ['before_final_usd_micro'], since: 17 }, { path: ['account_day_usd_micro'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'price'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'own'], since: 20 }],
   'topup.address': [{ path: ['day'], since: 17 }],

@@ -47,6 +47,7 @@ const PayloadShape = T.obj({
   images: T.opt(T.arr(Image, 8)),      // kind 'drag' only: the pieces to carry, each a picture, in the order the service answers
   pageAction: T.opt(T.nonEmpty(128)),  // recaptcha-v3 only: the action the site named
   extra: T.opt(T.obj(Object.fromEntries(CAPTCHA.EXTRA_KEYS.map((k) => [k, T.opt(Extra)])))), // what a kind needs beside the sitekey (geetest's challenge, amazon's iv and context…)
+  task_id: T.opt(T.hex(16)),           // v0.34, only where the catalog says `capped`: it counts under that task's spending cap (R-CP7), as a picture does
   max_price: T.opt(T.int(1)),
   trial: T.opt(T.lit(true)), // v0.31 (ops.js)
 });

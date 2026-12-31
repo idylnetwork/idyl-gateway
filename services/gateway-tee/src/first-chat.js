@@ -6,6 +6,8 @@ import { trialMinimum } from '../../ledger/src/trial.js';
 import { OPEN_ADDED_INPUT } from './constants.js';
 
 export const COVERS_SINCE = 31;
+// Only the money ends the allowance (R-FC3, 2026-12-31). Released apps want a number from 0 to 20 here, and read 0 as ended: the most, until it has ended.
+export const FREE_REMAINING = 20;
 const FAMILIES = ['kimi-k3.1-pro', 'deepseek-v4.1-flash-1214'];
 export function firstChatOffering(o) {
   if (!FAMILIES.includes(o?.model) || !['standard', 'unrestricted'].includes(o.tier)) return false;

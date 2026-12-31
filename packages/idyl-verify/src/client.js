@@ -16,7 +16,7 @@
 //         value, so it cannot send it before the check passed; checked again on the response (R-G4, I8).
 //     (c) the request { v, cred, request_id, issued_at, release_hash, op, payload } is sealed to the record's HPKE
 //         key and POSTed to /v1/sealed (R-G8).
-//     (d) plain 421 reverify → re-verify once and resend the SAME request_id (the envelope was never opened, R-G2,
+//     (d) plain 421 reverify → re-verify (three times at most) and resend the SAME request_id (the envelope was never opened, R-G2,
 //         R-G8) while still inside LIMITS.REPLAY_WINDOW_MS (else envelope_expired: a new id is the caller's choice);
 //         400 → bad_envelope; 503 → draining.
 //     (e) frames are read with createFrameReader and checked with createSequenceChecker (bad_frame).
@@ -118,6 +118,12 @@ export const providerOf = (bundleBody) => String(bundleBody?.route ?? '').split(
  * retry is a NEW request with a new request_id (section 5.4). TO_SET delays.
  */
 export const ANCHOR_RETRY = Object.freeze({ DELAYS_MS: Object.freeze([1_000, 3_000, 9_000]) });
+/**
+ * R-U8 (2026-12-31): while one gateway hands over to the next, both take connections for a moment, so the check can reach the old one and the
+ * request the new one again. The pauses before the second and the third check: by then the old one takes none any more. A gateway that says
+ * `reverify` opened nothing, so asking again costs nothing.
+ */
+export const REVERIFY_RETRY = Object.freeze({ DELAYS_MS: Object.freeze([500, 1_500]) });
 const abortableSleep = (ms, signal) => new Promise((ok, no) => {
   if (signal?.aborted) return no(signal.reason ?? new Error('aborted'));
   const t = setTimeout(() => { signal?.removeEventListener?.('abort', onAbort); ok(); }, ms);
@@ -125,7 +131,7 @@ const abortableSleep = (ms, signal) => new Promise((ok, no) => {
   signal?.addEventListener?.('abort', onAbort, { once: true });
 });
 
-export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey, threshold = 1, store, credential = null, transport = createNodeTransport(), quoteVerifier, providerVerifiers = {}, providerVerify = null, createProviderVerifiers = null, routeProjects = null, jwks = null, now = Date.now, anchorRetryDelaysMs = ANCHOR_RETRY.DELAYS_MS, minListVersion = 0, allowStagingCompose = false, allowUnlabelledCompose = false, tlsUnobservable = false, openOfferings = false } = {}) {
+export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey, threshold = 1, store, credential = null, transport = createNodeTransport(), quoteVerifier, providerVerifiers = {}, providerVerify = null, createProviderVerifiers = null, routeProjects = null, jwks = null, now = Date.now, anchorRetryDelaysMs = ANCHOR_RETRY.DELAYS_MS, reverifyDelaysMs = REVERIFY_RETRY.DELAYS_MS, minListVersion = 0, allowStagingCompose = false, allowUnlabelledCompose = false, tlsUnobservable = false, openOfferings = false } = {}) {
   // openOfferings (v0.23, R-O12): true only from an app that shows models of grade `open` (their provider reads the text) as such:
   // with their label, and the warning before the first use. Else the catalog comes without them: every app built with this
   // library speaks v0.23 to the gateway, also one whose screens know nothing of them.
@@ -344,13 +350,14 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     if (ANSWER_OPS.includes(op) && !resend) { try { const sk = KEYS.sent(requestId); if (!Number.isSafeInteger(await store.get(sk))) await store.set(sk, request.issued_at); } catch { /* hint only */ } }
     let res;
     let answer;
-    for (let reverified = false; ;) {
+    for (let checks = 0; ;) {
       ({ res, answer } = await post(record, request, signal, st)); // (b), (c)
       if (res.status === 200) { st.got200 = true; break; }
       const code = await plainCode(res);
-      if (res.status === 421 && code === 'reverify' && !reverified) { // (d)
-        reverified = true;
+      if (res.status === 421 && code === 'reverify' && checks <= reverifyDelaysMs.length) { // (d)
         st.sent = false; // the gateway did not open that envelope
+        if (checks) await abortableSleep(reverifyDelaysMs[checks - 1], signal);
+        checks++;
         record = await verifyGateway({ signal });
         // The same request_id may be resent only while its envelope is inside the replay window (G7, R-G8); after
         // that a retry is a new request with a new request_id, which is the caller's choice.

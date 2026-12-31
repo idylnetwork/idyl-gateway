@@ -1,5 +1,5 @@
 // R-B4 journal: content-free, per request, on the encrypted disk. JSON lines:
-//   {k:'f', id, t, boot, route, provider, key, in, max}   forwarded (fsynced before the upstream POST)
+//   {k:'f', id, t, boot, route, provider, key, in, max, rates?}   forwarded (fsynced before the upstream POST); rates: of a free call (R-FC4)
 //   {k:'p', id, out, prid?}                               progress: out_tokens, provider_request_id (every 2 s)
 //   {k:'s', id}                                           settled: entry removed
 // A torn last line (crash mid-append) is ignored: an append that did not finish never returned to its caller.
@@ -43,7 +43,7 @@ export class Journal {
 
   #apply(r) {
     if (r.k === 'f') {
-      this.entries.set(r.id, { forwarded_at: r.t, boot_id: r.boot, route_id: r.route, provider: r.provider, provider_key_id: r.key, input_tokens: r.in, max_tokens: r.max, out_tokens: 0, provider_request_id: null });
+      this.entries.set(r.id, { forwarded_at: r.t, boot_id: r.boot, route_id: r.route, provider: r.provider, provider_key_id: r.key, input_tokens: r.in, max_tokens: r.max, ...(r.rates ? { rates: r.rates } : {}), out_tokens: 0, provider_request_id: null });
     } else if (r.k === 'p') {
       const e = this.entries.get(r.id);
       if (e) {
@@ -71,6 +71,7 @@ export class Journal {
     const r = { k: 'f', id, ...info };
     this.#append([r]);
     this.#apply(r);
+    this.entries.get(id).since = performance.now(); // here only: a clock that is set back makes no time shorter
   }
 
   /** In memory; written by flush() (every JOURNAL_INTERVAL_MS). */
@@ -107,7 +108,7 @@ export class Journal {
     for (const id of [...this.entries.keys()]) if (!keep.has(id)) this.entries.delete(id);
     const lines = [];
     for (const [id, e] of this.entries) {
-      lines.push(JSON.stringify({ k: 'f', id, t: e.forwarded_at, boot: e.boot_id, route: e.route_id, provider: e.provider, key: e.provider_key_id, in: e.input_tokens, max: e.max_tokens }));
+      lines.push(JSON.stringify({ k: 'f', id, t: e.forwarded_at, boot: e.boot_id, route: e.route_id, provider: e.provider, key: e.provider_key_id, in: e.input_tokens, max: e.max_tokens, ...(e.rates ? { rates: e.rates } : {}) }));
       lines.push(JSON.stringify({ k: 'p', id, out: e.out_tokens, ...(e.provider_request_id ? { prid: e.provider_request_id } : {}) }));
     }
     if (this.fd !== null) fs.closeSync(this.fd);

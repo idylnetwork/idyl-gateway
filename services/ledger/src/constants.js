@@ -110,6 +110,8 @@ export const REQUEST_MAX_MS = 10 * 60 * 1000;
 
 /** R-B4 (c), 2026-12-27: what a provider is taken to write after the journal's last word while nobody has measured it. Generous. */
 export const UNMEASURED_ROUTE = Object.freeze({ max_tps: 1000, abort_delay_ms: 1000 });
+/** R-FC4: a measured speed is the highest of a few answers, so for the most a route can have written unseen it counts twice, and the route stops no sooner than an unmeasured one. */
+export const UNSEEN_MARGIN_PERMILLE = 2000;
 
 /** R-B4 (d) for a model that left the catalog meanwhile: the longest default_max_tokens any model has. */
 export const USUAL_MAX_TOKENS = 32_768;

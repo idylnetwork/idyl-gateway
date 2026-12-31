@@ -51,6 +51,8 @@ export const DOOR_CUT_MS = 150_000;
 export const DOOR_OPENS_MS = 240_000;
 /** R-U8: so long a new request waits while the gateway changes machines (it takes about a second), then "draining". */
 export const SWITCH_WAIT_MS = 20_000;
+// R-FC4: how long the next free message waits for the end of the answer that was stopped, before it is told that one still runs.
+export const FREE_LEFT_WAIT_MS = 60_000;
 
 /**
  * Input tokens held for an open offering on top of our own bound (R-B1): that provider puts text of its own before a question,
@@ -164,10 +166,20 @@ export const ADMIN_MAX_BODY = 65536;
  * (rate-limits.js BACKOFF_MIN_MS, the least an app is told to wait) through the replay window twice over. */
 export const OWN_REFUSALS_MAX = 100_000;
 export const OWN_REFUSALS_PER_ACCOUNT = ACCOUNT_CONCURRENT_REQUESTS * 60;
-/** Pictures (pictures.js), apart from the chat limits: one account's in a minute and at once, and everybody's at once. */
-export const PICTURES_PER_MINUTE = 10;
-export const PICTURES_CONCURRENT = 1;
-export const PICTURES_AT_ONCE = 8;
+/**
+ * Pictures (pictures.js, turns.js), apart from the chat limits: one account's at once, everybody's at once, one account's in a minute. Since 2026-12-31 one
+ * answer or task can order a handful together, and a picture that finds no place waits for one instead of being refused. A free place goes to the
+ * account with the fewest under way, so no account has more than a quarter of them. Memory: 16 of the largest answers a provider may give (18 MB).
+ */
+export const PICTURES_CONCURRENT = 4;
+export const PICTURES_AT_ONCE = 16;
+export const PICTURES_PER_MINUTE = 60;
+/** One account's that wait beside those. */
+export const PICTURES_WAITING = 32;
+/** R-P7: so long a picture waits in all, for its place and for a provider that takes no more now; then it is refused, free. */
+export const PICTURE_WAIT_MS = 120_000;
+/** The least time before a picture is asked for again that the provider did not take: also when it does not say how long. */
+export const PICTURE_AGAIN_MS = 5_000;
 /** Dictation (dictation.js), the same way. */
 export const DICTATIONS_PER_MINUTE = 10;
 export const DICTATIONS_CONCURRENT = 1;
@@ -190,9 +202,13 @@ export const DICTATION_TOTAL_MS = 30_000;
 export const DICTATION_PAUSE_MS = 60_000;
 export const DICTATION_PAUSE_MAX_MS = 16 * 60_000;
 /** Captcha (captcha.js): the same apart limits, counted in captchas, not in orders at the service. A captcha takes 5 to over 100 seconds there. */
-export const CAPTCHAS_PER_MINUTE = 10;
-export const CAPTCHAS_CONCURRENT = 2;
-export const CAPTCHAS_AT_ONCE = 16;
+export const CAPTCHAS_CONCURRENT = 10;
+/** 2026-12-31. Each is one connection of an app here and at most two at the service (R-CP7), and holds a request of at most 1.2 MB. */
+export const CAPTCHAS_AT_ONCE = 48;
+export const CAPTCHAS_PER_MINUTE = 60;
+/** One account's that wait beside those, as pictures do (turns.js), and how long: it is taken off the time the service gets, since the apps wait three minutes in all. */
+export const CAPTCHAS_WAITING = 20;
+export const CAPTCHA_WAIT_MS = 60_000;
 /** How often the service is asked whether a task is ready: its own least is 5 s. */
 export const CAPTCHA_POLL_MS = 5_000;
 /**

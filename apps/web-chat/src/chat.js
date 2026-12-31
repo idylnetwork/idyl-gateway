@@ -10,9 +10,10 @@
 //     agreed to is then the most a message may cost, and the gateway goes there by itself. A usual answer costs what is shown.
 //   - R-K1 label from the proof at the end; cut answers marked; R-B7 charge and balance from the settlement frame.
 //   - Models that are not private (R-O1): never "Verified" (R-O7); one that is billed to its end says so after Stop (R-O9).
-//   - Pictures (pictures.js): a model with the tool may ask for one; this page gets it from the gateway, shows it and tells the model in
-//     one line. One answer is then several requests: its label is that of the worst of them, its charge the sum. At most the catalog's
-//     per_answer pictures and that many steps and two more, whatever the model asks for.
+//   - Pictures (pictures.js): a model with the tool may ask for some; this page gets them from the gateway, those of one step at the same
+//     time and in the order they were asked for, shows them and tells the model in one line each. One answer is then several requests: its
+//     label is that of the worst of them, its charge the sum. At most the catalog's per_answer pictures and that many steps and two more,
+//     whatever the model asks for.
 //   - Pictures the person sends (sight.js): only to a model that sees, checked before anything is sent (checkSight, R-V7), and counted
 //     with the catalog's bound. What does not go along is a line of text in its place (R-V10, R-V11).
 //   - Files (files.js): read in this browser. A model gets them whole, or a description and the tools to read parts; each look is a step
@@ -146,7 +147,13 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     conv.taskSpent = 0;
   }
 
-  async function taskFor(conv, cred) {
+  /** Several pictures ask at the same time: one task is opened for all. */
+  const tasks = new WeakMap();
+  function taskFor(conv, cred) {
+    if (!tasks.has(conv)) tasks.set(conv, taskNow(conv, cred).finally(() => tasks.delete(conv)));
+    return tasks.get(conv);
+  }
+  async function taskNow(conv, cred) {
     if (!conv.taskId) await openTask(conv, cred);
     else if (conv.gwCap !== conv.capMicro) {
       const t = await gateway.op('task.update', { task_id: conv.taskId, budget_cap: capOf(conv.capMicro) }, { credential: cred });
@@ -155,10 +162,10 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     return conv.taskId;
   }
 
-  /** What the end of a request says of the money: on the reply, and on the conversation's task. */
+  /** What the end of a request says of the money: on the reply, and on the conversation's task. Of requests at the same time the last to end here may be the first that was paid. */
   function settle(conv, reply, settlement) {
     if (!settlement) return;
-    if (settlement.task) conv.taskSpent = settlement.task.spent;
+    if (settlement.task && settlement.task.task_id === conv.taskId) conv.taskSpent = Math.max(conv.taskSpent || 0, settlement.task.spent);
     if (Number.isSafeInteger(settlement.balance_after)) reply.balanceAfter = settlement.balance_after;
     if (Number.isSafeInteger(settlement.charge)) reply.charge = (reply.charge ?? 0) + settlement.charge;
   }
@@ -190,7 +197,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
         thrown = e;
       }
       if (!trial && end.data === 0 && TASK_GONE.has(end.error) && attempt === 0 && !signal?.aborted) {
-        conv.taskId = null;
+        if (conv.taskId === taskId) conv.taskId = null; // else another picture's request has opened it again
         continue;
       }
       return { end, thrown };
@@ -198,17 +205,30 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
   }
   const isWhole = ({ end, thrown }, signal) => Boolean(end.final && end.settlement && !end.error && !thrown && !signal?.aborted);
 
-  /** One picture the model asked for → what the model is told of it. */
-  async function draw({ conv, cred, reply, args, images, trial = null, signal, onPicture, beforePicture, keepPicture }) {
+  /** The place of a picture in the answer, from the moment it is asked for. */
+  function begin({ reply, images, trial = null }, args) {
     const pic = { id: newId(), state: 'making', prompt: args.prompt, size: args.size, at: reply.content.length, startedAt: now(), price: images.price_image, ...(trial ? { trial: true } : {}) };
     (reply.pictures ??= []).push(pic);
+    return pic;
+  }
+
+  /** Makes them, all at the same time → for each what the model is told of it. */
+  async function draw(ctx, pics) {
+    const { conv, cred, reply, trial = null, onPicture, beforePicture } = ctx;
     onPicture(reply);
     if (!trial && !conv.taskId) await taskFor(conv, cred).catch(() => { /* asked for again below, and said there */ }); // kept with the conversation: another tab uses the same one, under the same cap
     await beforePicture(reply);
+    const all = await Promise.allSettled(pics.map((pic) => make(ctx, pic))); // each is paid for: the answer does not end before the last of them
+    const broken = all.find((x) => x.status === 'rejected');
+    if (broken) throw broken.reason;
+    return all.map((x) => x.value);
+  }
+
+  async function make({ conv, cred, reply, images, trial = null, signal, onPicture, keepPicture }, pic) {
     let whole = null;
     let parts;
     const r = await request(conv, cred, signal, (task_id) => {
-      const it = gateway.image({ offering: images.offering, prompt: args.prompt, size: args.size, ...(trial ? { trial: true } : { task_id }), max_price: images.price_image }, { credential: cred, signal });
+      const it = gateway.image({ offering: images.offering, prompt: pic.prompt, size: pic.size, ...(trial ? { trial: true } : { task_id }), max_price: images.price_image }, { credential: cred, signal });
       pic.requestId = it.requestId;
       parts = createPictureAssembler();
       return it;
@@ -250,7 +270,8 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     try {
       if (trial && (cred.kind !== 'session' || !trialHas(trial, 'pictures'))) return fail(reply, 'no_funds', true);
       if (shown.length) await beforeSight(reply); // they stay with the message; this model gets its text alone
-      await draw({ conv, cred, reply, args: { prompt: text, size: images.sizes.includes(size) ? size : images.sizes[0] }, images, trial, signal, onPicture, beforePicture, keepPicture });
+      const ctx = { conv, cred, reply, images, trial, signal, onPicture, beforePicture, keepPicture };
+      await draw(ctx, [begin(ctx, { prompt: text, size: images.sizes.includes(size) ? size : images.sizes[0] })]);
       const [p] = reply.pictures;
       if (p.state !== 'failed' || p.unsure || p.charge > 0) return reply;
       delete reply.pictures;
@@ -273,26 +294,29 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     return got;
   }
 
-  /** What came of a step's calls, in their order; one after the other. */
+  /** What came of a step's calls, in their order: its pictures at the same time, its looks into files beside them, one after the other. */
   async function runCalls(calls, ctx, own) {
     const said = [];
-    const looked = []; // for each call: what a look gave, null: it was for a picture
+    const looked = calls.map(() => null); // for each call: what a look gave, null: it was for a picture
+    const looks = [];
+    const pics = new Map(); // place among the calls → picture
     const at = ctx.reply.content.length;
-    for (const c of calls) {
-      if (ctx.look && !(c.name === TOOL_NAME && ctx.draws)) { // a tool that is not there too: its answer is a request like any other
-        const got = await lookInto(ctx, c, at) ?? { text: TOOL_RESULT.lost, room: 0 };
-        said.push(got.text);
-        looked.push(got);
-        continue;
-      }
-      looked.push(null);
-      const args = c.name === TOOL_NAME && ctx.draws ? pictureArgs(c.arguments, ctx.images) : null;
-      if (c.name !== TOOL_NAME || !ctx.draws) said.push(TOOL_RESULT.no_tool);
-      else if (!args) said.push(TOOL_RESULT.bad_call);
-      else if ((ctx.reply.pictures?.length ?? 0) >= ctx.images.per_answer) said.push(TOOL_RESULT.limit);
-      else if (ctx.signal?.aborted) said.push(TOOL_RESULT.lost);
-      else said.push(await draw({ ...ctx, args }));
+    for (const [i, c] of calls.entries()) {
+      const pictures = c.name === TOOL_NAME && ctx.draws;
+      if (ctx.look && !pictures) { looks.push(i); continue; } // a tool that is not there too: its answer is a request like any other
+      const args = pictures ? pictureArgs(c.arguments, ctx.images) : null;
+      if (!pictures) said[i] = TOOL_RESULT.no_tool;
+      else if (!args) said[i] = TOOL_RESULT.bad_call;
+      else if ((ctx.reply.pictures?.length ?? 0) >= ctx.images.per_answer) said[i] = TOOL_RESULT.limit;
+      else if (ctx.signal?.aborted) said[i] = TOOL_RESULT.lost;
+      else pics.set(i, begin(ctx, args));
     }
+    const drawn = pics.size ? draw(ctx, [...pics.values()]) : [];
+    for (const i of looks) {
+      looked[i] = await lookInto(ctx, calls[i], at) ?? { text: TOOL_RESULT.lost, room: 0 };
+      said[i] = looked[i].text;
+    }
+    for (const [n, text] of (await drawn).entries()) said[[...pics.keys()][n]] = text;
     ctx.look?.step(own.trim(), calls, looked, at, { pictures: ctx.reply.pictures?.length });
     return said;
   }

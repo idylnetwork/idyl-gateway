@@ -866,9 +866,9 @@ export class Ledger {
 
   /**
    * `sight`: the request has pictures as input (R-V6): one yes, and nothing about them. `fit`: the answer may be shorter where the money ends (R-B3).
-   * `trial` (R-FC2): paid by the allowance, at `supplier_prices`, or for a piece at `trial_cost`, the most it can cost. `trial_text`: one of the 20 texts.
+   * `trial` (R-FC2): paid by the allowance, at `supplier_prices`, or for a piece at `trial_cost`, the most it can cost.
    */
-  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null, sight = false, fit = null, trial = false, supplier_prices = null, trial_cost = null, trial_text = true } = {}) {
+  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null, sight = false, fit = null, trial = false, supplier_prices = null, trial_cost = null } = {}) {
     if (typeof request_id !== 'string' || !REQUEST_ID.test(request_id)) throw new LedgerError('bad_request', 'request_id');
     id32(account_id, 'account_id');
     if (api_key_id !== null) id32(api_key_id, 'api_key_id');
@@ -887,10 +887,9 @@ export class Ledger {
     // R-C1: the price of the route the gateway picked at admission; it stays with the reservation, whatever the catalog says later
     if (admitted !== null && !isPrice(admitted)) throw new LedgerError('bad_request', 'prices');
     const piece = Object.hasOwn(PIECES, offering?.kind ?? '');
-    if (typeof trial !== 'boolean' || typeof trial_text !== 'boolean' || (!trial && (supplier_prices !== null || trial_cost !== null))) throw new LedgerError('bad_request', 'trial');
+    if (typeof trial !== 'boolean' || (!trial && (supplier_prices !== null || trial_cost !== null))) throw new LedgerError('bad_request', 'trial');
     if (trial && (api_key_id !== null || (piece ? supplier_prices !== null || !isAmount(trial_cost) : trial_cost !== null))) throw new LedgerError('bad_request', 'trial');
     const rates = trial && !piece ? trialPrice(supplier_prices) : null;
-    const isText = trial_text && !piece && task_id === null;
     // R-FC2: the user's price is zero. No supplier rate enters the durable record.
     const from = trial ? { price_in: 0, price_out: 0 } : admitted ?? offering;
     const prices = offering ? { price_in: from.price_in, price_out: from.price_out, ...cachedPriceField(from) } : null;
@@ -923,7 +922,7 @@ export class Ledger {
       const key = apiKeyOf(s, account_id, api_key_id);
       const keyLeft = keyRoom(s, key, this.now());
       const sponsor = !trial || this.eventsOf.get(account_id)?.length ? null
-        : piece ? fitPiece(s, acct, trial_cost, maxTokens) : fitTrial(s, acct, rates, input_tokens, maxTokens, margin, isText);
+        : piece ? fitPiece(s, acct, trial_cost, maxTokens) : fitTrial(s, acct, rates, input_tokens, maxTokens, margin);
       if (sponsor) maxTokens = sponsor.tokens;
       if (fit && !trial) {
         const room = roomFor(acct, task, keyLeft);
@@ -974,7 +973,7 @@ export class Ledger {
         started_at: this.now(),
         state: 'held',
       };
-      if (sponsor) holdTrial(acct, s.reservations[request_id], rates, sponsor, isText);
+      if (sponsor) holdTrial(acct, s.reservations[request_id], rates, sponsor);
     });
     if (refusal) {
       try {
@@ -1108,7 +1107,8 @@ export class Ledger {
     const before = this.journalFile.get(request_id);
     if (before && !(res.dictations && !res.moved && before.route_id !== route_id)) throw new LedgerError('already_forwarded');
     const t = this.now();
-    this.journalFile.forwarded(request_id, { t, boot: this.vmBootId, route: route_id, provider, key: provider_key_id, in: res.input_tokens, max: res.max_tokens });
+    const rates = res.trial_hold && this.#unseen(route_id, 0) !== null ? ratesOf(res) : null; // R-FC4: what a crash of this call can have cost
+    this.journalFile.forwarded(request_id, { t, boot: this.vmBootId, route: route_id, provider, key: provider_key_id, in: res.input_tokens, max: res.max_tokens, ...(rates ? { rates } : {}) });
     // Policy 2026-12-15 (14): the forward info also goes into the anchored state (content-free), batched into the
     // next checkpoint and not awaited, so a VM restored from a snapshot can settle the reservation by R-B4 (b)/(c)
     // although the journal is lost with the disk. The journal (durable before the POST, more recent) still wins.
@@ -1171,7 +1171,7 @@ export class Ledger {
     return { usage: used, usage_source, charge, loss, loss_exact: p.out_of_range ? (BigInt(p.exact) - BigInt(charge)).toString() : null };
   }
 
-  #closeReservation(request_id, { outcome, reason = null, forwarded, usage = null, trialLowerBound, trialUnbilled = false, trialCost, estimate = null, proof = null, provider_request_id = null, sent = undefined }) {
+  #closeReservation(request_id, { outcome, reason = null, forwarded, usage = null, trialLowerBound, trialUnbilled = false, trialWhole = false, trialCost, trialRan, estimate = null, proof = null, provider_request_id = null, sent = undefined }) {
     const j = sent === undefined ? this.journalFile.get(request_id) : sent; // `sent`: what another machine sent (takeReport)
     const { result, seq } = this.#mutate((s) => {
       const res = s.reservations[request_id];
@@ -1186,7 +1186,7 @@ export class Ledger {
       }
       keyCharge(apiKeyOf(s, res.account_id, res.api_key_id), c.charge, this.now());
       if (c.loss > 0) this.#recordLoss(s, { request_id, offering_id: res.offering_id, loss: c.loss, loss_exact: c.loss_exact, margin_permille: res.margin_permille, price_in: res.price_in, input_tokens: res.input_tokens, sight: res.sight, route_id: j?.route_id ?? null, account_id: res.account_id });
-      const sponsored = res.trial_hold ? finishTrial(acct, res, forwarded, usage, (e) => this.#emit(e), { outcome, proof, trialLowerBound, unbilled: trialUnbilled, estimate, journalOut: j?.out_tokens, piece: pieceOf(res) !== null, cost: trialCost }) : 0;
+      const sponsored = res.trial_hold ? finishTrial(acct, res, forwarded, usage, (e) => this.#emit(e), { outcome, proof, trialLowerBound, unbilled: trialUnbilled, whole: trialWhole, estimate, journalOut: j?.out_tokens, unseen: this.#unseen(j?.route_id, trialRan), piece: pieceOf(res) !== null, cost: trialCost }) : 0;
       const prid = provider_request_id ?? j?.provider_request_id ?? null;
       const rec = {
         request_id,
@@ -1246,6 +1246,7 @@ export class Ledger {
     // Section 4/7: a refusal after forwarding is charged what the provider billed (usually 0). The ledger cannot
     // know that: the caller passes it (usage {0, 0} when the provider billed nothing). No guessing on refusals.
     if (opts.outcome === 'refused' && forwarded && !this.working.reservations[request_id]?.trial_hold && !hasCount(opts.usage) && !hasCount(opts.estimate)) throw new LedgerError('bad_request', 'refused after forwarding: usage required');
+    if (forwarded && this.working.reservations[request_id]?.trial_hold) opts = { trialRan: this.#ranFor(this.journalFile.get(request_id)), ...opts }; // a report has its own from the moment of the end
     if (this.handing) return this.#report(request_id, opts);
     const { seq } = this.#closeReservation(request_id, { ...opts, forwarded });
     await this.#anchored(seq); // R-G3.5: in flight settles when the anchor answers again
@@ -1253,15 +1254,15 @@ export class Ledger {
     return settlementOf(this.committed.records[request_id]);
   }
 
-  /** trialCost: what of a sponsored piece was really ordered (R-FC4). R-B2 / R-B3 / R-K1: usage = provider usage or null; estimate = our own count. → R-B7 settlement content. */
-  settle({ request_id, usage = null, trialLowerBound, trialCost, estimate = null, proof, outcome = 'settled', provider_request_id = null } = {}) {
+  /** trialCost: what of a sponsored piece was really ordered; trialWhole: a sponsored answer was read to its end though the person had left (R-FC4). R-B2 / R-B3 / R-K1: usage = provider usage or null; estimate = our own count. → R-B7 settlement content. */
+  settle({ request_id, usage = null, trialLowerBound, trialWhole, trialCost, estimate = null, proof, outcome = 'settled', provider_request_id = null } = {}) {
     if (!PROOFS.has(proof)) return Promise.reject(new LedgerError('bad_request', 'proof'));
-    return this.#end(request_id, { outcome: outcome === 'unverified' ? 'unverified' : 'settled', usage, trialLowerBound, trialCost, estimate, proof, provider_request_id });
+    return this.#end(request_id, { outcome: outcome === 'unverified' ? 'unverified' : 'settled', usage, trialLowerBound, trialWhole, trialCost, estimate, proof, provider_request_id });
   }
 
   /** Refused: charge 0 unless forwarded; after forwarding, what the provider billed (R-B0). */
-  refuse({ request_id, reason = 'refused', usage = null, trialLowerBound, trialUnbilled = false, trialCost, estimate = null } = {}) {
-    return this.#end(request_id, { outcome: 'refused', reason: String(reason).slice(0, 64), usage, trialLowerBound, trialUnbilled, trialCost, estimate, proof: null });
+  refuse({ request_id, reason = 'refused', usage = null, trialLowerBound, trialUnbilled = false, trialWhole, trialCost, estimate = null } = {}) {
+    return this.#end(request_id, { outcome: 'refused', reason: String(reason).slice(0, 64), usage, trialLowerBound, trialUnbilled, trialWhole, trialCost, estimate, proof: null });
   }
 
   // ---------------------------------------------------------------- hand-over to the next machine (R-U8 to R-U11)
@@ -1559,6 +1560,19 @@ export class Ledger {
     return p && isCount(p.max_tps) && isCount(p.abort_delay_ms) ? p : null;
   }
 
+  /** How long ago a request was sent (ms). */
+  #ranFor(j) {
+    return Math.ceil(Math.max(0, this.now() - j.forwarded_at, j.since === undefined ? 0 : performance.now() - j.since));
+  }
+
+  /** R-FC4 (2026-12-31): the most this route can have written `ran` ms after a request was sent, however little arrived; null: nothing bounds it. */
+  #unseen(route_id, ran) {
+    const p = route_id && isCount(ran) ? this.#routeParams(route_id, C.UNMEASURED_ROUTE) : null;
+    if (!p) return null;
+    const factor = Math.max(this.working.tail_factors?.[route_id] ?? 1000, p === C.UNMEASURED_ROUTE ? 1000 : C.UNSEEN_MARGIN_PERMILLE);
+    return Math.ceil((p.max_tps * (ran + Math.max(p.abort_delay_ms, C.UNMEASURED_ROUTE.abort_delay_ms)) * factor) / 1_000_000);
+  }
+
   /** R-B4 (d): what the usual length of the model would have held for this request; the hold itself may be many times that (R-B3). */
   #usualHold(info, prices) {
     let usual;
@@ -1660,6 +1674,14 @@ export class Ledger {
         forwarded_at: j?.forwarded_at ?? f?.at ?? null,
         deadline: (j?.forwarded_at ?? f?.at ?? res.started_at) + C.PROVIDER_RECORD_WINDOW_MS,
       };
+      if (res.trial_hold && j?.rates && info.vm_lived && this.now() >= j.forwarded_at) { // a clock set back meanwhile says no time
+        try {
+          takeRates(res, j.rates);
+          info.ran = this.#ranFor(j);
+        } catch {
+          /* not readable: as without them */
+        }
+      }
       if (!j && restoreCtx) Object.assign(info, { estimate: unknown ? 'restored_unknown' : 'restored', started_at: res.started_at, restored: restoreCtx });
       decided.push({ info, res, j: j ?? (f ? { route_id: f.route_id, provider: f.provider, provider_key_id: f.provider_key_id ?? null, provider_request_id: f.provider_request_id ?? null, forwarded_at: f.at, input_tokens: res.input_tokens, max_tokens: res.max_tokens, restored: restoreCtx } : null) });
     }
@@ -1715,8 +1737,9 @@ export class Ledger {
           refund_rule: 'd',
           ...(res.sight ? { sight: true } : {}),
         };
-        // Uncertain supplier bill after a restore: retain the reservation, no measured amount for reconciliation.
-        if (res.trial_hold) finishTrial(acct, res, info.forwarded);
+        // R-FC4, as R-B4 (c): only this program died, so the provider stopped by now at the latest. Else, as (d), all that was held: at most the usual length.
+        // No measured amount for reconciliation.
+        if (res.trial_hold) finishTrial(acct, res, info.forwarded, null, undefined, info.ran === undefined ? {} : { journalOut: info.out_tokens, unseen: this.#unseen(info.route_id, info.ran) });
         if (info.estimate === 'restored_unknown') rec.forward_unknown = true; // Policy (14): may be on any route
         delete s.reservations[res.request_id];
         s.records[res.request_id] = rec;

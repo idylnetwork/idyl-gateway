@@ -13,8 +13,8 @@
 import https from 'node:https';
 import { setTimeout as delay } from 'node:timers/promises';
 import { P } from './protocol.js';
-import { RateLimiter } from './ratelimit.js';
-import { CAPTCHAS_PER_MINUTE, CAPTCHAS_CONCURRENT, CAPTCHAS_AT_ONCE, CAPTCHA_POLL_MS, CAPTCHA_SECOND_MS } from './constants.js';
+import { createTurns } from './turns.js';
+import { CAPTCHAS_PER_MINUTE, CAPTCHAS_CONCURRENT, CAPTCHAS_AT_ONCE, CAPTCHAS_WAITING, CAPTCHA_POLL_MS, CAPTCHA_SECOND_MS } from './constants.js';
 
 export const CAPTCHA_PRICED_KINDS = Object.freeze(P.CAPTCHA.KINDS);
 const only = (o, keys) => o !== null && typeof o === 'object' && !Array.isArray(o) && Object.keys(o).every((k) => keys.includes(k));
@@ -26,7 +26,7 @@ export function captchaConfigProblem(config) {
   const c = config?.captcha;
   if (c === undefined) return null;
   const bad = (why) => `captcha_bad: ${why}`;
-  if (!only(c, ['offering', 'host', 'price', 'tiers', 'no_tool', 'per_task', 'wait_seconds'])) return bad('{ offering, host, price, tiers, per_task, wait_seconds, no_tool? }, nothing else');
+  if (!only(c, ['offering', 'host', 'price', 'tiers', 'no_tool', 'wait_seconds'])) return bad('{ offering, host, price, tiers, wait_seconds, no_tool? }, nothing else');
   if (typeof c.offering !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(c.offering)) return bad('offering');
   if ((Array.isArray(config.catalog) ? config.catalog : []).some((o) => o?.id === c.offering) || config.pictures?.offering === c.offering || config.dictation?.offering === c.offering) return bad('offering has the name of another one');
   if (typeof c.host !== 'string' || !HOST_RE.test(c.host)) return bad('host: a host name, such as api.2captcha.com');
@@ -35,7 +35,6 @@ export function captchaConfigProblem(config) {
   const mayMiss = (k) => c.price[k] === undefined && P.CAPTCHA.KINDS_28.includes(k);
   if (!CAPTCHA_PRICED_KINDS.every((k) => mayMiss(k) || (Number.isSafeInteger(c.price[k]) && c.price[k] >= 1))) return bad('price: micro-USD for one captcha of each kind');
   if (!tiersOk(c.tiers)) return bad('tiers: standard, fast or unrestricted, each once');
-  if (!Number.isSafeInteger(c.per_task) || c.per_task < 1 || c.per_task > 64) return bad('per_task: 1 to 64');
   if (!Number.isSafeInteger(c.wait_seconds) || c.wait_seconds < 5 || c.wait_seconds > 300) return bad('wait_seconds: 5 to 300');
   if (c.no_tool !== undefined && !(Array.isArray(c.no_tool) && c.no_tool.length > 0 && c.no_tool.length <= 64 && new Set(c.no_tool).size === c.no_tool.length && c.no_tool.every((x) => typeof x === 'string' && /^[a-z0-9][a-z0-9._-]{0,127}$/.test(x)))) return bad('no_tool: offering ids, each once');
   return null;
@@ -48,7 +47,7 @@ export function captchaConfigProblem(config) {
 export function captchaOf(config, costPrices = null) {
   if (config?.captcha === undefined) return null;
   if (captchaConfigProblem(config)) return { off: 'bad_config' };
-  const { offering: id, host, price: asked, tiers, no_tool = [], per_task, wait_seconds } = config.captcha;
+  const { offering: id, host, price: asked, tiers, no_tool = [], wait_seconds } = config.captcha;
   // R-C1: the cost of one captcha of each kind is `captcha:<kind>` in IDYL_PROVIDER_PRICES (out_usd_micro_per_m); a kind
   // sold below its cost is not sold; none left: off. No cost price of a kind: it is sold as asked (no check).
   const cost = (k) => (costPrices instanceof Map ? costPrices.get(`captcha:${k}`)?.price_out : costPrices?.[k]);
@@ -60,7 +59,7 @@ export function captchaOf(config, costPrices = null) {
   // as pictures.js: the ledger's offering, kind 'captcha' (charged whole or not at all); price_out is the dearest
   // kind's price, the kind's own price goes with the reservation
   const offering = Object.freeze({ id, kind: 'captcha', price_in: 0, price_out: Math.max(...Object.values(price)), default_max_tokens: P.CAPTCHA.UNITS, routes: Object.freeze(['captcha']) });
-  return Object.freeze({ offering, host, price: Object.freeze(price), tiers: Object.freeze([...tiers]), no_tool: Object.freeze([...no_tool]), per_task, wait_seconds, twice: Object.freeze(twice), unused: Object.freeze(unused) });
+  return Object.freeze({ offering, host, price: Object.freeze(price), tiers: Object.freeze([...tiers]), no_tool: Object.freeze([...no_tool]), wait_seconds, twice: Object.freeze(twice), unused: Object.freeze(unused) });
 }
 
 /** The admin op's payload: {} shows; { on } switches. */
@@ -290,9 +289,7 @@ export function solveAtService({ host, key, payload, signal, waitMs, secondMs = 
  * @param {string} o.key     the captcha service's key (a CVM secret; never logged, never in an answer)
  */
 export function createCaptcha({ spec, ledger, key = null, post = httpsPost, now = Date.now, waitMs = null, pollMs = CAPTCHA_POLL_MS }) {
-  const minute = RateLimiter.perMinute(CAPTCHAS_PER_MINUTE, undefined, { now });
-  const running = new Map(); // account id → captchas on their way
-  let all = 0;
+  const turns = createTurns({ perAccount: CAPTCHAS_CONCURRENT, atOnce: CAPTCHAS_AT_ONCE, waitingMost: CAPTCHAS_WAITING, perMinute: CAPTCHAS_PER_MINUTE, now });
   let outSince = null;
   let solved = 0;
   let failed = 0;
@@ -312,25 +309,14 @@ export function createCaptcha({ spec, ledger, key = null, post = httpsPost, now 
     catalog(account = {}) {
       if (!onNow()) return undefined;
       const available = !!key;
-      return { offering: spec.offering.id, price: { ...spec.price }, tiers: [...spec.tiers], per_task: spec.per_task, ...(spec.no_tool.length ? { no_tool: [...spec.no_tool] } : {}), available, ...(available ? {} : { unavailable_reason: 'temporary' }) };
+      // R-CP7 (2026-12-31): no count, the task's spending cap alone; an app from before v0.34 is told the most it can read
+      return { offering: spec.offering.id, price: { ...spec.price }, tiers: [...spec.tiers], per_task: 64, capped: true, ...(spec.no_tool.length ? { no_tool: [...spec.no_tool] } : {}), available, ...(available ? {} : { unavailable_reason: 'temporary' }) };
     },
-    /** One place, or null: too many at once or in this minute. The caller gives it back. */
-    place(accountId) {
-      const mine = running.get(accountId) ?? 0;
-      if (mine >= CAPTCHAS_CONCURRENT || all >= CAPTCHAS_AT_ONCE || !minute.take(accountId).ok) return null;
-      running.set(accountId, mine + 1);
-      all++;
-      return () => {
-        all--;
-        const n = running.get(accountId) - 1;
-        if (n > 0) running.set(accountId, n);
-        else running.delete(accountId);
-      };
-    },
-    /** One captcha at the service: → { value, taskId, orders }. Throws { code }. wanted: whether somebody still waits for it. */
-    async solve(payload, signal, wanted) {
+    turn: turns.turn,
+    /** One captcha at the service: → { value, taskId, orders }. Throws { code }. wanted: whether somebody still waits for it. waited: so long it has waited for its place already. */
+    async solve(payload, signal, wanted, waited = 0) {
       if (!key) throw fail('captcha_out', 'no key');
-      const r = await solveAtService({ host: spec.host, key, payload, signal, waitMs: waitMs ?? spec.wait_seconds * 1000, secondMs: secondAfter(spec.twice, payload), wanted, post, pollMs });
+      const r = await solveAtService({ host: spec.host, key, payload, signal, waitMs: (waitMs ?? spec.wait_seconds * 1000) - waited, secondMs: secondAfter(spec.twice, payload), wanted, post, pollMs });
       solved++;
       return r;
     },
@@ -348,7 +334,7 @@ export function createCaptcha({ spec, ledger, key = null, post = httpsPost, now 
     health() {
       const on = onNow();
       const available = on && !!key;
-      return { on, available, host: spec.host, key_set: !!key, in_flight: all, solved, failed, twice: Object.keys(spec.twice), out_since: available ? null : outSince };
+      return { on, available, host: spec.host, key_set: !!key, in_flight: turns.running, solved, failed, twice: Object.keys(spec.twice), out_since: available ? null : outSince };
     },
   };
 }
