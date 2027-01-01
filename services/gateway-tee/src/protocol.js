@@ -49,11 +49,13 @@ export const ERR = Object.freeze({
   KEY_LIMIT: 'key_limit', // v0.14, R-U3: the ledger's API_KEYS_*_MAX
   TERMS_NOT_CURRENT: 'terms_not_current', // v0.15: not the version of the Terms in force, or none is
   TERMS_REQUIRED: 'terms_required', // v0.15: topup.address before the Terms in force are accepted for top-ups
-  CONSENT_REQUIRED: 'consent_required', // v0.23, R-O4: a model of grade open before this account said yes to the warning
+  CONSENT_REQUIRED: 'consent_required', // v0.23, R-O4: a model of grade open before this account said yes to the warning; v0.37: a picture of the open way without its own yes
   CONSENT_NOT_CURRENT: 'consent_not_current', // v0.23: not the version of the warning in force, or none is
   KEY_LIMIT_REACHED: 'key_limit_reached', // v0.14: the key's own monthly spending limit
   AUDIO_UNREADABLE: 'audio_unreadable', // v0.22, dictation only: no provider can read the recording
   NOTHING_HEARD: 'nothing_heard', // v0.22: no word was understood in it
+  NO_PICTURE: 'no_picture', // v0.37, there too: the model answered in words and drew nothing (free)
+  CONTENT_REFUSED: 'content_refused', // v0.37, the open way to draw only: the service declined what was asked for (free)
   CAPTCHA_UNSOLVABLE: 'captcha_unsolvable', // v0.27, captcha only: the captcha service could not solve it (free)
   NO_SIGHT: 'no_sight', // v0.25, R-V7: this model takes no pictures, or not now
   PICTURE_REFUSED: 'picture_refused', // v0.25, R-V7: a picture that cannot be used

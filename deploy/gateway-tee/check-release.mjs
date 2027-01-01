@@ -242,9 +242,14 @@ export async function checkGatewayConfig(config, { rehearsal = false, prices = n
   const pictures = picturesConfigProblem(config); // pictures_bad
   if (pictures) problems.push(pictures);
   else if (config.pictures && prices) {
-    const { off } = picturesOf(config, prices);
+    const { off, edits_off } = picturesOf(config, prices);
+    if (edits_off) problems.push(`pictures_price: ${edits_off} (${config.pictures.route.id}:edit; one changed picture as 1M output units)`);
     if (off) problems.push(`pictures_price: ${off} (${config.pictures.route.id}; one picture as 1M output units)`);
   }
+  const { picturesOpenProblem, picturesOpenOf } = await import('../../services/gateway-tee/src/pictures-open.js');
+  const openWay = picturesOpenProblem(config); // pictures_open_bad
+  if (openWay) problems.push(openWay);
+  else if (config.pictures_open && prices) for (const { offering, why } of picturesOpenOf(config, prices).unused) problems.push(`pictures_open_price: ${why} (${offering}; one picture as 1M units: out as a rule, in at the most)`);
   const { dictationConfigProblem, dictationOf } = await import('../../services/gateway-tee/src/dictation.js');
   const dictation = dictationConfigProblem(config); // dictation_bad
   if (dictation) problems.push(dictation);

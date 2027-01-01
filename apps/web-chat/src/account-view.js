@@ -323,15 +323,15 @@ export function createAccountView({ api, actions, gatewayState }) {
   // Activity may include an old model or an API request. Keep the records intact for Pro.
   const usageName = (r) => {
     if (!actions.simpleModels?.()) return r.model;
-    if (r.images) return 'Pictures';
+    if (r.images != null) return r.images ? 'Pictures' : r.model; // none came: which way it was asked for
     if (r.searches != null) return 'Web search';
     if (r.dictations) return 'Dictation';
     const match = actions.offerings().find((o) => o.id === r.model || modelName(o) === r.model);
     return simpleName(match) ?? 'Pro model';
   };
   const usageTable = (rows) => table('Requests and charges', ['When', 'Model', 'Tokens in / out', 'Result', 'Charged'], rows.map((r) => [
-    when(r.at), r.api_key_id ? h('span', {}, usageName(r), h('small', { class: 'ac-cached muted', text: `API key: ${r.key_name}` })) : usageName(r), r.searches != null ? pieces(r.searches, 'search', 'searches') : r.images ? pieces(r.images, 'picture', 'pictures') : r.dictations ? pieces(r.dictations, 'dictation', 'dictations') : h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
-    h('span', { class: r.outcome === 'settled' ? 'ac-ok' : 'ac-warn', text: OUTCOME[r.outcome] ?? r.outcome }), `${fmtMicro(r.charge_micro)}${r.refund_pending ? ' (may be reduced)' : ''}`,
+    when(r.at), r.api_key_id ? h('span', {}, usageName(r), h('small', { class: 'ac-cached muted', text: `API key: ${r.key_name}` })) : usageName(r), r.searches != null ? pieces(r.searches, 'search', 'searches') : r.images != null ? pieces(r.images, 'picture', 'pictures') : r.dictations ? pieces(r.dictations, 'dictation', 'dictations') : h('span', {}, `${num(r.tokens_in)} / ${num(r.tokens_out)}`, r.tokens_cached > 0 ? h('small', { class: 'ac-cached muted', text: `${num(r.tokens_cached)} cached` }) : null),
+    h('span', { class: r.outcome === 'settled' ? 'ac-ok' : 'ac-warn', text: r.no_picture ? 'Answered in words' : OUTCOME[r.outcome] ?? r.outcome }), `${fmtMicro(r.charge_micro)}${r.refund_pending ? ' (may be reduced)' : ''}`,
   ]));
   /** `add`: how balance is added: 'link' = in Billing, 'paused' = there, but it is credited later, 'here' = in the card below, null = not now. */
   const balanceCard = (a, add = null) => h('section', { class: `ac-card ac-balance${add === 'link' || add === 'here' ? '' : ' has-note'}` }, horizon(),
@@ -558,6 +558,12 @@ export function createAccountView({ api, actions, gatewayState }) {
           btn.disabled = false;
           document.querySelector('#open-yes [role=alert]')?.replaceChildren(problem(r));
         }
+        /** R-PQ5: the two ways to draw. What best quality means stands under the line: choosing it is the yes to it, for pictures alone (R-PQ7b). */
+        function pictureWay() {
+          const { now, set } = actions.pictureWay;
+          const box = h('select', { id: 'picture-way', 'aria-describedby': 'picture-way-note', onchange: () => set(box.value) }, Object.entries(T.PICTURE_WAYS.of).map(([value, text]) => h('option', { value, selected: value === now(), text })));
+          return [h('div', { class: 'ac-way' }, h('label', { for: 'picture-way', text: T.PICTURE_WAYS.title }), h('span', { class: 'wc-sel' }, box)), h('p', { id: 'picture-way-note', class: 'muted', text: T.PICTURE_WAYS.note })];
+        }
         return [
           card('Sign-in', facts([['Sign-in method', a.sign_in_methods.map((m) => METHOD[m] ?? m).join(', ')], ['Account ID', copyValue(a.account_id)]]),
             note(T.RECOVERY_NOTICE), h('button', { type: 'button', id: 'sign-out', class: 'btn-ghost btn-sm', onclick: actions.signOut, text: 'Sign out' })),
@@ -572,7 +578,7 @@ export function createAccountView({ api, actions, gatewayState }) {
           card('This browser',
             h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'keep-history', checked: actions.keepHistory(), onchange: (e) => actions.setKeepHistory(e.target.checked, e.target) }), ' Keep conversations in this browser'),
             note(T.HISTORY_NOTE), h('button', { type: 'button', class: 'wc-link', onclick: actions.deleteAllConversations, text: 'Delete all conversations' }),
-            api.images() ? [h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'want-pictures', checked: actions.wantPictures(), onchange: (e) => actions.setWantPictures(e.target.checked) }), ' Let models create pictures in Chat'), note(T.PICTURES_NOTE(fmtMicro(api.images().price_image), api.images().per_answer))] : null,
+            api.images() ? [h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'want-pictures', checked: actions.wantPictures(), onchange: (e) => actions.setWantPictures(e.target.checked) }), ' Let models create pictures in Chat'), note(api.imagesOpen?.() ? T.PICTURES_NOTE_WAYS(actions.pictureWay.price(), fmtMicro(api.images().price_image), api.images().per_answer) : T.PICTURES_NOTE(fmtMicro(api.images().price_image), api.images().per_answer)), api.imagesOpen?.() ? pictureWay() : null] : null,
             (api.search() && trialHas(a.trial, 'searches')) || api.pages() ? [h('label', { class: 'wc-keep' }, h('input', { type: 'checkbox', id: 'want-search', checked: actions.wantSearch(), onchange: (e) => actions.setWantSearch(e.target.checked) }), ` ${T.WEB_SWITCH(api.search() && trialHas(a.trial, 'searches'), api.pages())}`), api.search() && trialHas(a.trial, 'searches') ? note(T.SEARCH_NOTE(fmtMicro(api.search().price))) : null, api.pages() ? note(T.READ_NOTE) : null] : null),
           a.open_consent?.since ? h('section', { class: 'ac-card', id: 'open-yes' }, h('h2', { text: OPEN_YES.title }), note(OPEN_YES.given(new Date(a.open_consent.since).toLocaleDateString('en-US', { dateStyle: 'long' }))),
             h('button', { type: 'button', class: 'btn-ghost btn-sm', onclick: (ev) => stopOpen(ev.currentTarget), text: OPEN_YES.takeBack }), h('div', { role: 'alert' })) : null,

@@ -19,13 +19,14 @@ export const needsBalance = (o, account) => account?.balance_usd_micro === 0 && 
 export const trialRefused = (reply) => !reply?.content && !reply?.pictures?.length && !reply?.searches?.length && !reply?.reads?.length && !reply?.made?.length && !reply?.read?.length && ['no_funds', 'busy', 'rate_limited', 'price_changed', 'consent_required'].includes(reply?.error);
 export const plainHistory = (messages) => messages.every((m) => !m.files?.length && !m.shown?.length && !m.pictures?.length && !m.searches?.length && !m.reads?.length && !m.made?.length && !m.read?.length && typeof m.content === 'string');
 
-export const trialStatus = (trial) => trial.state === 'busy' ? 'Trial in use' :
-  trial.state === 'ended' || !trial.remaining ? 'Trial ended' : 'Free trial';
+/** Nothing is left, not even for a text; no trial at all is none that has ended. */
+export const trialOver = (trial) => Boolean(trial) && trial.state !== 'busy' && (trial.state === 'ended' || !trial.remaining);
+export const trialStatus = (trial) => trial.state === 'busy' ? 'Trial in use' : trialOver(trial) ? 'Trial ended' : 'Free trial';
 
 export function trialCard(trial, { refused, eligible, picture = false }) {
   if (!trial) return null;
   if (trial.state === 'busy') return ['Trial in use', 'Wait for the other request to finish, then send your message.'];
-  if (trial.state === 'ended' || !trial.remaining) return ['Your free trial has ended', 'Top up to continue this chat. Your draft stays here until you send it.'];
+  if (trialOver(trial)) return ['Your free trial has ended', 'Top up to continue this chat. Your draft stays here until you send it.'];
   if (!eligible) return ['This model needs a balance', `Choose ${trial.covers ? 'a model that is not Fast' : 'a model in Simple'} to use the trial, or top up to keep this one.`];
   if (refused && picture) return ['The rest of your trial does not cover a picture', 'You can still chat, or top up to make pictures.'];
   if (refused) return ['The rest of your trial does not cover this message', 'Try a shorter message, a new chat or a cheaper model such as Everyday, or top up to continue.'];

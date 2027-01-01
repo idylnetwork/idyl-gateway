@@ -17,7 +17,7 @@ const GROUND = '#101318';
 const REVEAL_MS = 1400;
 const FADE_MS = 620;
 const READY_MS = 4000; // the browser may take this long to unpack a picture; it is under the canvas already
-const LONG_AFTER = 10; // seconds
+const LONG_AFTER = 60; // seconds: a picture in best quality may take 45 by itself
 const LOST_MS = 1000; // out of the page for so long: over, its memory is given back
 
 const clamp = (x, a = 0, b = 1) => (x < a ? a : x > b ? b : x);

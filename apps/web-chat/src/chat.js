@@ -14,6 +14,10 @@
 //     time and in the order they were asked for, shows them and tells the model in one line each. One answer is then several requests: its
 //     label is that of the worst of them, its charge the sum. At most the catalog's per_answer pictures and that many steps and two more,
 //     whatever the model asks for.
+//   - Two ways to draw (picture-way.js, R-PQ): which one is settled before the picture is asked for, by what the person chose; when they have not, the
+//     answer waits for them. The offering a request names is its way. One that the open way did not draw, at no charge, is asked for once more the private
+//     way, and says so (R-PQ11); never the other way round. The person's yes to the open way goes with each request there and is none to chat models (R-PQ7b).
+//     Pictures of the conversation go along to be changed (R-PQ12), named by the model.
 //   - Web search (search.js, R-WS1, R-WS2): a model with the tool may search. Only its short query leaves for the search service, in a request
 //     of its own that counts under the conversation's cap once; those of one step go at the same time. The rounds of searches have the bound
 //     of the looks into files, so that an answer always ends.
@@ -36,15 +40,16 @@ import { checkSight } from '../../../packages/idyl-protocol/src/sight.js';
 import { bytesOf, turnsBytes } from '../../../packages/idyl-files/src/bytes.js';
 import { BYTES_A_TOKEN } from '../../../packages/idyl-files/src/limits.js';
 import { isFileTool, lookLine } from '../../../packages/idyl-files/src/tools.js';
-import { plainHistory, trialModel, trialRefused, trialHas, trialMore } from './trial.js';
+import { plainHistory, trialModel, trialRefused, trialHas, trialMore, trialOver } from './trial.js';
 import { isOpen } from './model-info.js';
 import { modelOf } from './files.js';
 import { instructionsText } from './instructions.js';
-import { TOOL_NAME, SYSTEM_TEXT, TOOL_RESULT, pictureMode, pictureTool, pictureArgs, resultFor, addToolCalls, cleanCalls, stepMessages, earlierPictures, madeIn } from './pictures.js';
+import { TOOL_NAME, SYSTEM_TEXT, TOOL_RESULT, pictureMode, pictureTool, pictureArgs, resultFor, addToolCalls, cleanCalls, stepMessages, earlierPictures, madeIn, doneText, noSuchPicture } from './pictures.js';
+import { bestOf, namedPictures, namesOf, sizeIn } from './picture-way.js';
 import { earlierAnswer } from './steps.js';
 import { SEARCH_TOOL, SEARCH_RESULT, foundIn, foundRows, resultText, searchFor, searchQuery, searchRefusal, searchTool } from './search.js';
 import { READ_TOOL, READ_RESULT, hasPart, linksOf, openable, readArgs, readFor, readIn, readSaid, readTool } from './read.js';
-import { FILE_RESULT, FILE_TOOL, fileArgs, fileTool, madeFiles, makesFor, nameSoFar, whyNot, withFiles } from './made.js';
+import { FILE_RESULT, FILE_TOOL, fileArgs, fileTool, leftOut, madeFiles, makesFor, nameSoFar, whyNot, withFiles } from './made.js';
 import { createPages } from './pages.js';
 import { SEE_TEXT, contentOf, fits, going, pictureTokens, roomBeside, seesNow } from './sight.js';
 
@@ -113,9 +118,10 @@ export function newDay(messages, at) {
 const READ_ONLY_SO_FAR = 'I have read this much so far.';
 /**
  * Earlier turns as the model gets them: user turns and whole assistant answers (no failed or empty ones, unless a picture came of it). mode: pictureMode(). sight: { have: Map id → sight.js kept(), limits }, null: this model sees no pictures.
- * seeks, opens, makes: the model has the tool for a web search, for a web page, for a file. say(text, files): a message's text with its files. day: newDay() for the last message. read: of an answer that reached the limit for reading, the looks that stand before the rest of its text (idyl-files readBefore).
+ * seeks, opens, makes: the model has the tool for a web search, for a web page, for a file. say(text, files): a message's text with its files. day: newDay() for the last message. read: of an answer that reached the limit for reading, the looks that stand before the rest of its text (idyl-files readBefore). changes, asks: as for pictureTool().
  */
-export function turns(messages, mode = null, sight = null, { say = (text) => text, read = null, seeks = false, opens = false, makes = false, day = null, instructions = '' } = {}) {
+export function turns(messages, mode = null, sight = null, { say = (text) => text, read = null, seeks = false, opens = false, makes = false, day = null, instructions = '', changes = false, asks = false } = {}) {
+  const names = mode === 'tool' && changes ? namesOf(messages) : null;
   if (!makes) messages = messages.map((m) => (madeFiles(m).length ? { ...m, content: withFiles(m), made: [] } : m)); // their words, for a model that makes none
   const lookedUp = (m) => (seeks && foundIn(m).length > 0) || (opens && readIn(m).length > 0) || (makes && madeFiles(m).length > 0);
   const days = dayLines(messages, day);
@@ -124,7 +130,7 @@ export function turns(messages, mode = null, sight = null, { say = (text) => tex
   const kept = messages.filter((m) => !m.trialRefused && typeof m.content === 'string' && (m.role === 'user' || (m.role === 'assistant' && ((!m.error && m.content) || madeIn(m).length || madeFiles(m).length || read?.get(m)))));
   const looked = (m, { steps, rest }) => [...steps.flatMap((s) => stepMessages(s.text, s.calls, s.results)), ...(lookedUp(m) ? earlierAnswer({ ...m, content: '' }, { draws: false, seeks, opens, makes }).slice(0, -1) : []), { role: 'assistant', content: rest || READ_ONLY_SO_FAR }];
   const called = (m) => (mode === 'tool' && madeIn(m).length > 0) || lookedUp(m);
-  const out = kept.flatMap((m) => (m.role === 'assistant' && read?.get(m) && !madeIn(m).length ? looked(m, read.get(m)) : m.role === 'assistant' && called(m) ? earlierAnswer(m, { draws: mode === 'tool', seeks, opens, makes }) : m.role === 'assistant' && madeIn(m).length ? [{ role: 'assistant', content: m.content.trim() ? m.content : 'Here it is.' }] : [{ role: m.role, content: contentOf(m.role === 'user' ? { ...m, content: said(m) } : m, sight?.have, on) }]));
+  const out = kept.flatMap((m) => (m.role === 'assistant' && read?.get(m) && !madeIn(m).length ? looked(m, read.get(m)) : m.role === 'assistant' && called(m) ? earlierAnswer(m, { draws: mode === 'tool', seeks, opens, makes, names, asks }) : m.role === 'assistant' && madeIn(m).length ? [{ role: 'assistant', content: m.content.trim() ? m.content : 'Here it is.' }] : [{ role: m.role, content: contentOf(m.role === 'user' ? { ...m, content: said(m) } : m, sight?.have, on, names) }]));
   const system = [mode === 'tool' ? '' : [SYSTEM_TEXT[mode], earlierPictures(kept)].filter(Boolean).join(' '), instructionsText(instructions)].filter(Boolean).join('\n\n');
   return system ? [{ role: 'system', content: system }, ...out] : out;
 }
@@ -162,7 +168,7 @@ export const kindAgreed = (conv, offering, pickedHere) => !conv?.messages.length
  * the message is taken back, its text and its pictures return to the box. pictures: it has some; then also when there was no room for it.
  * asks: askedPrice(), the person is asked for a price first.
  */
-export const nothingCame = (reply, pictures = false, asks = null) => (Boolean(asks) || ['no_route', 'provider_check_failed', 'consent_required', 'no_sight', 'picture_refused', 'files_unread'].includes(reply?.error) || (pictures && reply?.error === 'busy')) && !reply.content && !reply.pictures && !reply.searches && !reply.reads && !reply.made && !(reply.charge > 0);
+export const nothingCame = (reply, pictures = false, asks = null) => (Boolean(asks) || ['no_route', 'provider_check_failed', 'consent_required', 'no_sight', 'picture_refused', 'files_unread', 'not_chosen'].includes(reply?.error) || (pictures && reply?.error === 'busy')) && !reply.content && !reply.pictures && !reply.searches && !reply.reads && !reply.made && !(reply.charge > 0);
 
 /** The conversation's last answer reached its length and has text to go on from. */
 export const canContinue = (conv, m) => m.atLength === true && !m.pending && !m.error && Boolean(m.content.trim() || madeFiles(m).length) && conv?.messages.at(-1) === m;
@@ -172,6 +178,27 @@ const WORST = ['cut', 'unverified', 'open', 'verified'];
 const FOR_THE_ANSWER = 16_000; // tokens
 /** Bytes that the results of one search may take, eight of the longest; of a model that takes in little, less. */
 const searchRoom = (offering) => Math.min(32_000, modelOf(offering).contextTokens);
+/** R-PQ11: refused by the open way in a word that means nothing was drawn, so nothing is charged, and the private way may still do it; else null. */
+const NOT_THERE_EITHER = new Set(['auth_failed', 'draining', 'busy', 'bad_envelope', 'anchor_unavailable', 'session_required', 'no_picture', 'consent_required']); // the last two: nothing is drawn by itself. The words were none for a picture; or no yes came along (questionAgain)
+const insteadOf = (code) => (NOT_THERE_EITHER.has(code) ? null : { content_refused: 'declined', no_funds: 'funds', agent_cap: 'funds' }[code] ?? 'down');
+const SUMS_TOLD = 'sums told'; // in `once`: the model heard that a formula leaves cells out, and what it writes then is made
+/** What it gives, or null as soon as Stop is pressed: between the answer to the question and the picture nothing holds that up. */
+function orStop(work, signal) {
+  const p = Promise.resolve(work);
+  if (!signal) return p;
+  p.catch(() => {}); // after Stop nobody asks
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise((resolve, reject) => {
+    const end = () => resolve(null);
+    signal.addEventListener('abort', end, { once: true });
+    p.then(resolve, reject).finally(() => signal.removeEventListener('abort', end));
+  });
+}
+const RANK = { plain: 0, words: 1, own: 2 }; // picture-way.js
+const NOTHING_DRAWN = 'nothing drawn'; // in `once`: a picture came back as words; the model may say it better, once
+const DRAWING_OVER = 'drawing over'; // and that did not help: no more pictures in this answer
+const NOT_BEST = 'not best any more'; // of ask()
+const WAY_CLOSED = 'way closed'; // in `once`: the person closed the question, and it does not come again in this answer
 /** An answer has no count of searches, pages or looks (2026-12-31): the cap, the balance or the free trial, Stop and the model end it. This is no limit of the work: so many steps one after the other in which no call did anything new, and the model goes round in a circle that only the money would end. */
 export const IN_A_CIRCLE = 8;
 const CIRCLE_ENDS = 'Not done: your last calls brought nothing new, and no further call is followed. Answer now with what you have.';
@@ -236,8 +263,8 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     };
   }
 
-  /** One request: opens the task again once when it is gone. onEach(it): the frames. → { end, thrown } or { refused: code } (no task: nothing was sent) */
-  async function request(conv, cred, signal, start, read, trial = false) {
+  /** One request: opens the task again once when it is gone. onEach(it): the frames. last(): looked at when nothing else is waited for, each time right before it goes out: a code keeps it here. → { end, thrown } or { refused: code } (nothing was sent) */
+  async function request(conv, cred, signal, start, read, trial = false, last = null) {
     for (let attempt = 0; ; attempt++) {
       let taskId;
       try {
@@ -245,6 +272,8 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       } catch (e) {
         return { refused: e?.code || 'not_sent' };
       }
+      const no = last && await last();
+      if (no) return { refused: no };
       const end = newEnd();
       let thrown = null;
       try {
@@ -263,16 +292,120 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
   /** Asked for and nothing heard of its charge: it may have been done, and is paid then. The balance says it. */
   const chargeUnknown = (r) => Boolean(r.end && !r.end.settlement && !r.end.error && !/^g0_|^(draining|busy|bad_envelope)$/.test(String(r.thrown?.code ?? '')));
 
-  /** The place of a picture in the answer, from the moment it is asked for. */
-  function begin({ reply, images, trial = null }, args) {
-    const pic = { id: newId(), state: 'making', prompt: args.prompt, size: args.size, at: reply.content.length, startedAt: now(), price: images.price_image, ...(trial ? { trial: true } : {}) };
+  /** What is free now, micro-USD: of the balance, and of the conversation's cap, which counts for `needs` as the balance does (protocol v0.37). */
+  const freeNow = ({ conv, reply, ways }) => Math.min(reply.balanceAfter ?? ways?.balance() ?? Infinity, conv.capMicro === NO_LIMIT ? Infinity : conv.capMicro - (conv.taskSpent || 0));
+  /** The open way for one picture → bestOf() */
+  const openWay = (ctx, changes) => bestOf(ctx.ways?.open, { free: freeNow(ctx), trial: Boolean(ctx.trial), changes });
+  /** Why the private way cannot do this one, in words for the model; null: it can. */
+  const notPrivately = (images, changes) => (!changes ? null : !images.edits ? TOOL_RESULT.no_change : changes > images.edits.max ? TOOL_RESULT.one_only : null);
+  const priceOf = (images, off, changes) => (off ? { price: off.price_image, about: off.price_most > off.price_image } : { price: changes ? images.edits?.price_image ?? images.price_image : images.price_image, about: false });
+
+  const orders = new WeakMap(); // a picture being made → what it was asked for as: { kind, goes, file } of ordered(), { kind, typed } of sendPicture()
+  /** Whether "Best quality" is still what the person says for this one: they may have said otherwise, here or in another tab, while it waited for its turn, for the money or for anything else (R-PQ5). Asked in one place, as the last thing before it goes out (ask). */
+  async function holds({ ways, signal }, pic) {
+    await orStop(ways.fresh?.(), signal);
+    const { kind, typed } = orders.get(pic);
+    return ways.standing(typed ? ways.typed(typed.file) : kind) === 'best';
+  }
+  /** The question, while the answer waits. → 'best' | 'private' | null: closed, or stopped */
+  async function question({ reply, images, ways, once, signal, onPicture }, { kind, goes, file }, off, changes) {
+    Object.assign(reply, { choosing: true, choosingFrom: now() });
+    onPicture(reply);
+    const best = priceOf(images, off, changes);
+    const way = await orStop(ways.choose({ kind, goes, file: Boolean(file), best: { micro: best.price, about: best.about }, private: { micro: priceOf(images, null, changes).price }, signal }), signal);
+    delete reply.choosing;
+    delete reply.choosingFrom;
+    if (!way) once.add(WAY_CLOSED);
+    onPicture(reply);
+    return way;
+  }
+  const out = new WeakMap(); // `once` of an answer → its requests to the open way that are under way
+  /** What answers in words may cost in one answer (R-PQ10b): after the first of them one request is out at a time, after the second none goes out. Looked at right before each. → what send() gives; null: it did not go out */
+  async function whileWorth({ once }, send) {
+    if (!out.has(once)) out.set(once, new Set());
+    const now = out.get(once);
+    while (once.has(NOTHING_DRAWN) && now.size) await Promise.allSettled(now);
+    if (once.has(DRAWING_OVER)) return null;
+    const it = send().finally(() => now.delete(it));
+    now.add(it);
+    return it;
+  }
+
+  const asked = new WeakMap(); // `once` of an answer → the question that came again in it
+  /** The gateway heard no yes to the open way, which is a mistake of this page: the person is asked again, once in an answer, also for several pictures (R-PQ7b). */
+  function questionAgain(ctx, pic, off, changes) {
+    if (!asked.has(ctx.once)) asked.set(ctx.once, question(ctx, orders.get(pic), off, changes));
+    return asked.get(ctx.once);
+  }
+
+  /**
+   * R-PQ2, R-PQ3: which way draws these pictures, before the place of any is shown. all: [{ args, kind, goes, file }], kind: picture-way.js, goes: a picture of the person goes along,
+   * file: the message carries a file or a picture, or this answer has opened one;
+   * each gets its `way`, null: they closed the question. It comes at most once, and the one about their own pictures answers for the others.
+   */
+  async function decide(ctx, all) {
+    const { ways, once, signal } = ctx;
+    if (all.length) await orStop(ways?.fresh?.(), signal);
+    for (const o of all) if (ways && o.typed) o.kind = ways.typed(o.typed.file);
+    for (const o of [...all].sort((a, b) => RANK[b.kind] - RANK[a.kind])) {
+      const changes = o.args.from?.length ?? 0;
+      const { off } = openWay(ctx, changes);
+      o.way = ways ? ways.standing(o.kind) ?? (off ? null : 'private') : 'private'; // nothing to choose from: the private one
+      if (o.way || once.has(WAY_CLOSED) || signal?.aborted) continue;
+      o.way = await question(ctx, o, off, changes);
+    }
+  }
+
+  /** What one step asks of the drawing tool → for each call { said }: why not, for the model; or { args, way, sources } */
+  async function ordered(ctx, calls) {
+    const { conv, reply, images, ways, changes, once, signal } = ctx;
+    const file = Boolean(ctx.brought || reply.looks?.length); // R-PQ7a: then words count as the person's, whatever the model says of them
+    const named = changes ? namedPictures(conv.messages) : [];
+    let n = reply.pictures?.length ?? 0;
+    const all = calls.map((c) => {
+      if (once.has(DRAWING_OVER)) return { said: TOOL_RESULT.no_picture_again };
+      const args = pictureArgs(c.arguments, images, changes || ways ? named : null);
+      if (!args) return { said: TOOL_RESULT.bad_call };
+      if (changes && args.unknown !== undefined) return { said: noSuchPicture(args.unknown, named) };
+      if (n >= images.per_answer) return { said: TOOL_RESULT.limit };
+      n++;
+      const goes = Boolean(args.from?.some((p) => p.own));
+      return { args, goes, file, kind: goes ? 'own' : args.personal || file ? 'words' : 'plain' };
+    });
+    for (const o of all) if (!o.said && o.args.from?.length) {
+      const got = await ctx.sources(o.args.from).catch(() => null);
+      if (Array.isArray(got)) o.sources = got; else o.said = got === 'too_large' ? TOOL_RESULT.too_large : TOOL_RESULT.gone;
+    }
+    const left = all.filter((o) => !o.said);
+    await decide(ctx, left);
+    for (const o of left) {
+      if (signal?.aborted) o.said = TOOL_RESULT.lost;
+      else if (!o.way) o.said = TOOL_RESULT.not_chosen;
+      else if (o.way === 'private') o.said = notPrivately(images, o.args.from?.length ?? 0) ?? undefined;
+    }
+    return all;
+  }
+
+  /** The place of a picture in the answer, from the moment it is asked for. o: of ordered(), or { args, way } */
+  function begin(ctx, { args, way = 'private', kind, goes = false, file = false, typed = null, sources = null }) {
+    const { reply, images, ways, trial = null } = ctx;
+    const changes = args.from?.length ?? 0;
+    const { off } = way === 'best' ? openWay(ctx, changes) : {};
+    const pic = {
+      id: newId(), state: 'making', prompt: args.prompt, size: args.size, at: reply.content.length, startedAt: now(), ...priceOf(images, off, changes), ...(trial ? { trial: true } : {}),
+      ...(ways ? { way } : {}), ...(kind ? { own: kind !== 'plain' } : {}), ...(ways && args.personal !== undefined ? { personal: args.personal } : {}), ...(changes ? { from: args.from.map((p) => p.id) } : {}),
+    };
+    if (!pic.about) delete pic.about;
+    if (sources) ctx.sent.set(pic, sources);
+    orders.set(pic, { kind: kind ?? 'words', goes, file, typed });
+    for (const p of reply.pictures ?? []) if (p.error === 'no_picture' && !p.unsure) p.anew = true; // tried again: what it cost stays in one short line, else only the last word on it is shown (R-PQ10b)
     (reply.pictures ??= []).push(pic);
     return pic;
   }
 
   /** The place of a search in the answer, from the moment it is asked for. */
-  function beginSearch({ reply, trial = null }, query) {
-    const s = { id: newId(), state: 'searching', query, at: reply.content.length, startedAt: now(), ...(trial ? { trial: true } : {}) };
+  function beginSearch({ reply, trial = null }, query, startedAt = now()) {
+    const s = { id: newId(), state: 'searching', query, at: reply.content.length, startedAt, ...(trial ? { trial: true } : {}) };
     (reply.searches ??= []).push(s);
     return s;
   }
@@ -297,13 +430,16 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
 
   /** What is paid for by itself: pictures are made, searches go out, all at the same time → for each what the model is told of it. */
   async function draw(ctx, parts) {
-    const { conv, cred, reply, trial = null, onPicture, beforePicture } = ctx;
+    const { conv, cred, reply, trial = null, signal, onPicture, beforePicture } = ctx;
     onPicture(reply);
-    if (!trial && !conv.taskId) await taskFor(conv, cred).catch(() => { /* asked for again below, and said there */ }); // kept with the conversation: another tab uses the same one, under the same cap
-    await beforePicture(reply);
+    if (!trial && !conv.taskId) await orStop(taskFor(conv, cred).catch(() => { /* asked for again below, and said there */ }), signal); // kept with the conversation: another tab uses the same one, under the same cap
+    await orStop(beforePicture(reply), signal);
     const one = (p) => (p.query === undefined ? make(ctx, p) : find(ctx, p));
+    // Each of the open way holds the most it can cost: where that is not free for all at once, but for one, they go one after the other (R-PQ10).
+    const best = parts.filter((p) => p.way === 'best');
+    const inTurn = trial || best.some((p) => openWay(ctx, p.from?.length ?? 0).off?.needs * best.length > freeNow(ctx));
     let before = Promise.resolve();
-    const all = await Promise.allSettled(parts.map((p) => (trial ? (before = before.catch(() => {}).then(() => one(p))) : one(p)))); // a trial has one request at a time (R-FC2). Each is paid for: the answer does not end before the last of them
+    const all = await Promise.allSettled(parts.map((p) => (inTurn ? (before = before.catch(() => {}).then(() => one(p))) : one(p)))); // a trial has one request at a time (R-FC2). Each is paid for: the answer does not end before the last of them
     const broken = all.find((x) => x.status === 'rejected');
     if (broken) throw broken.reason;
     return all.map((x) => x.value);
@@ -315,31 +451,92 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     await beforePicture(reply);
   }
 
-  async function make({ conv, cred, reply, images, trial = null, signal, onPicture, keepPicture }, pic) {
-    let whole = null;
+  /** Whether anything of the trial is left when it did not cover something (R-FC5): only the gateway knows, so it is asked at that moment. No answer: not known. */
+  const over = async (trialNow) => trialOver(await Promise.resolve(trialNow?.()).catch(() => null));
+
+  /** One request for a picture. to: { offering, size, max_price, open }. Refused as NOT_BEST: it was to go the open way, and the person says "Private" by now. */
+  async function ask(ctx, pic, to) {
+    const { conv, cred, trial = null, signal, sent } = ctx;
     let parts;
+    const pictures = sent?.get(pic);
+    const not = (code) => ({ r: { refused: code }, whole: null, unsure: false });
+    if (!trial) try { await orStop(taskFor(conv, cred), signal); } catch (e) { return not(e?.code || 'not_sent'); }
+    if (signal?.aborted) return not('stopped');
     const r = await request(conv, cred, signal, (task_id) => {
-      const it = gateway.image({ offering: images.offering, prompt: pic.prompt, size: pic.size, ...(trial ? { trial: true } : { task_id }), max_price: images.price_image }, { credential: cred, signal });
+      const it = gateway.image({ offering: to.offering, prompt: pic.prompt, size: to.size, ...(pictures ? { pictures } : {}), ...(pictures && to.open ? { own: true } : {}), ...(to.open ? { open_yes: true } : {}), ...(trial ? { trial: true } : { task_id }), max_price: to.max_price }, { credential: cred, signal });
       pic.requestId = it.requestId;
       parts = createPictureAssembler();
       return it;
-    }, (it, end) => readFrames(it, end, () => {}, () => {}, (d) => parts.push(d)), Boolean(trial));
-    if (r.end) settle(conv, reply, r.end.settlement);
-    const unsure = chargeUnknown(r);
-    if (unsure) pic.unsure = true;
+    }, (it, end) => readFrames(it, end, () => {}, () => {}, (d) => parts.push(d)), Boolean(trial), async () => {
+      const best = !to.open || await holds(ctx, pic);
+      return signal?.aborted ? 'stopped' : best ? null : NOT_BEST;
+    });
+    let whole = null;
     if (r.end?.data) try { whole = parts.end(); } catch { /* not whole */ }
+    return { r, whole, unsure: chargeUnknown(r) };
+  }
+
+  /** One picture, the way that was settled for it. In the request the person's yes goes along (R-PQ7b): `open_yes` to the open way, for this picture alone, `own` to a picture of theirs going there (decide). */
+  async function make(ctx, pic) {
+    const { conv, reply, images, once, trial = null, trialNow, signal, onPicture, keepPicture } = ctx;
+    const changes = pic.from?.length ?? 0;
+    let got = null;
+    const none = (code) => ({ r: { refused: code }, whole: null, unsure: false });
+    /** Once the open way. → { got, instead: why the private way has to do it (R-PQ11), unheard: no yes came with it, as the gateway says, turned: "Private" was said before it went out }; null: words came back twice in this answer, and no more goes out */
+    const openly = () => whileWorth(ctx, async () => {
+      const { off, why } = openWay(ctx, changes); // again: what is free has changed since the others of this step
+      if (!off) return { got: none(why === 'funds' ? 'no_funds' : 'no_route'), instead: why };
+      Object.assign(pic, priceOf(images, off, changes));
+      const it = await ask(ctx, pic, { offering: off.offering, size: sizeIn(off.sizes, pic.size), max_price: off.price_most, open: true });
+      if (it.r.refused === NOT_BEST) return { turned: true };
+      if (it.r.end) settle(conv, reply, it.r.end.settlement);
+      if (it.r.end?.error === 'no_picture') once.add(once.has(NOTHING_DRAWN) ? DRAWING_OVER : NOTHING_DRAWN);
+      const refused = !it.whole && !(it.r.end?.settlement?.charge > 0) && !signal?.aborted && (it.r.refused ?? it.r.end?.error);
+      return { got: it, off, instead: refused ? insteadOf(refused) : null, unheard: refused === 'consent_required' };
+    });
+    if (pic.way === 'best') {
+      let way = 'best';
+      let did = await openly();
+      if (did?.unheard) {
+        way = await questionAgain(ctx, pic, did.off, changes);
+        if (way === 'best') did = await openly();
+        if (did?.unheard) did = { got: none('internal'), instead: null }; // no loop, and not the word that asks about chat models (R-O4)
+      }
+      if (way === 'best' && !did) { // as if it had not been asked for: what the two before it cost stands there
+        reply.pictures.splice(reply.pictures.indexOf(pic), 1);
+        onPicture(reply);
+        return TOOL_RESULT.no_picture_again;
+      }
+      if (did?.turned) way = 'private';
+      const instead = way === 'best' ? did.instead : null;
+      const not = notPrivately(images, changes);
+      if (!way) got = none(signal?.aborted ? 'stopped' : 'not_chosen');
+      else if (way === 'best' && (!instead || not)) ({ got } = did);
+      else if (not) got = none(images.edits ? 'one_only' : 'no_change');
+      else Object.assign(pic, { way: 'private', ...(instead ? { instead } : {}) }, priceOf(images, null, changes)); // from here on it is a picture of the private way
+    }
+    if (!got) {
+      got = await ask(ctx, pic, { offering: images.offering, size: pic.size, max_price: changes ? images.edits.price_image : images.price_image, open: false });
+      if (got.r.end) settle(conv, reply, got.r.end.settlement);
+    }
+    const { r, whole, unsure } = got;
+    const words = r.end?.error === 'no_picture'; // they are paid (R-PQ10b)
+    if (unsure || (words && !r.end.settlement && !trial)) pic.unsure = true;
     let said;
     if (whole) {
-      pic.label = isWhole(r, signal) && !r.end.replayed ? answerLabel(r.end.settlement.proof) : 'cut';
+      const open = pic.way === 'best';
+      pic.label = isWhole(r, signal) && !r.end.replayed ? answerLabel(r.end.settlement.proof, { open }) : 'cut';
       Object.assign(pic, { state: 'done', madeAt: now(), type: whole.type, width: whole.width, height: whole.height, proof: r.end.settlement?.proof ?? null, evidence: evidenceOf(r.end) });
       if (Number.isSafeInteger(r.end.settlement?.charge)) pic.charge = r.end.settlement.charge;
       await keepPicture(pic, whole.bytes);
       said = TOOL_RESULT.done;
     } else {
       const paid = r.end?.settlement?.charge > 0;
-      const code = r.refused ?? (paid ? 'lost' : r.end.error || (unsure ? 'lost' : r.thrown?.code) || 'internal');
+      const code = r.refused ?? (words ? 'no_picture' : paid ? 'lost' : r.end.error || (unsure ? 'lost' : r.thrown?.code) || 'internal');
       Object.assign(pic, { state: signal?.aborted ? 'stopped' : 'failed', error: code, ...(paid ? { charge: r.end.settlement.charge } : {}) });
-      said = resultFor(code, trial);
+      if (trial && code === 'no_funds' && await over(trialNow)) pic.over = true;
+      said = resultFor(code, trial, pic.over);
+      if (pic.error === 'no_picture' && once.has(DRAWING_OVER)) said = TOOL_RESULT.no_picture_again;
     }
     onPicture(reply);
     return said;
@@ -368,7 +565,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
    * The picture model picked by the person: the message is the prompt, as it is and alone; the answer is one picture. What was refused
    * at no charge is an error of the message, as with a chat model.
    */
-  async function sendPicture({ conv, asked = null, text, size, images, trial = null, shown = [], beforeSight = async () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
+  async function sendPicture({ conv, asked = null, text, size, images, ways = null, trial = null, trialNow = null, shown = [], beforeSight = async () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
@@ -379,10 +576,16 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     try {
       if (trial && (cred.kind !== 'session' || !trialHas(trial, 'pictures'))) return fail(reply, 'no_funds', true);
       if (shown.length) await beforeSight(reply); // they stay with the message; this model gets its text alone
-      const ctx = { conv, cred, reply, images, trial, signal, onPicture, beforePicture, keepPicture };
-      await draw(ctx, [begin(ctx, { prompt: text, size: images.sizes.includes(size) ? size : images.sizes[0] })]);
+      const ctx = { conv, cred, reply, images, ways, trial, trialNow, once: new Set(), signal, onPicture, beforePicture, keepPicture };
+      const args = { prompt: text, size: images.sizes.includes(size) ? size : images.sizes[0] };
+      // The person writes what is sent, and the question says who sees it: plain. With a file or a picture in the message the words may be about it, as in a chat (R-PQ7a); neither goes along.
+      const file = Boolean(shown.length || asked?.files?.length);
+      const it = { args, kind: file ? 'words' : 'plain', goes: false, typed: { file } };
+      await decide(ctx, [it]);
+      if (!it.way) return signal?.aborted ? Object.assign(fail(reply, 'stopped', true), { label: 'cut' }) : fail(reply, 'not_chosen', true);
+      await draw(ctx, [begin(ctx, it)]);
       const [p] = reply.pictures;
-      if (p.state !== 'failed' || p.unsure || p.charge > 0) return reply;
+      if (p.state !== 'failed' || p.unsure || p.charge > 0 || p.error === 'no_picture') return reply;
       delete reply.pictures;
       return fail(reply, p.error, p.error.startsWith('g0_'));
     } finally {
@@ -404,13 +607,15 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
   }
 
   /** R-MF7: a file of the answer, from the moment its content is there. whole: false where the answer ended inside the call. → what the model is told */
-  function makeFile({ reply }, args, whole = true) {
+  function makeFile({ reply, once = null }, args, whole = true) {
     const file = fileArgs(args, whole);
     if (!file) return FILE_RESULT.bad_call;
     const why = whyNot(file);
     if (why && whole) return why;
     if (why === FILE_RESULT.kind) file.name += '.txt'; // what was written of it is kept all the same
     if (madeFiles(reply).some((f) => f.name === file.name && f.content === file.content)) return FILE_RESULT.again;
+    const cells = once && !once.has(SUMS_TOLD) ? leftOut(file) : [];
+    if (cells.length) { once.add(SUMS_TOLD); return FILE_RESULT.numbers(cells); }
     (reply.made ??= []).push({ id: newId(), ...file, at: reply.content.length, startedAt: now() });
     return FILE_RESULT.done;
   }
@@ -426,6 +631,8 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     const at = ctx.reply.content.length;
     const spent = calls.reduce((n, c) => n + (c.name === FILE_TOOL ? bytesOf(c.arguments) : 0), bytesOf(own)); // a file goes back with its call
     let filed = false; // a new file was made
+    const drawing = calls.map((c, i) => (c.name === TOOL_NAME && ctx.draws ? i : -1)).filter((i) => i >= 0);
+    const orders = new Map((drawing.length ? await ordered(ctx, drawing.map((i) => calls[i])) : []).map((o, n) => [drawing[n], o]));
     for (const [i, c] of calls.entries()) {
       const pictures = c.name === TOOL_NAME && ctx.draws;
       if (c.name === SEARCH_TOOL && ctx.seeks) {
@@ -434,7 +641,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
         else if (ctx.once.has(`? ${query.toLowerCase()}`)) said[i] = SEARCH_RESULT.again;
         else {
           ctx.once.add(`? ${query.toLowerCase()}`);
-          waits.push({ i, query });
+          waits.push({ i, query, asked: now() });
         }
         continue;
       }
@@ -452,16 +659,14 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       }
       if (c.name === FILE_TOOL && ctx.makes) { said[i] = makeFile(ctx, c.arguments); filed ||= said[i] === FILE_RESULT.done; continue; }
       if (ctx.look && !pictures) { looks.push(i); continue; } // a tool that is not there too: its answer is a request like any other
-      const args = pictures ? pictureArgs(c.arguments, ctx.images) : null;
+      const o = orders.get(i);
       if (!pictures) said[i] = TOOL_RESULT.no_tool;
-      else if (!args) said[i] = TOOL_RESULT.bad_call;
-      else if ((ctx.reply.pictures?.length ?? 0) >= ctx.images.per_answer) said[i] = TOOL_RESULT.limit;
-      else if (ctx.signal?.aborted) said[i] = TOOL_RESULT.lost;
-      else parts.set(i, begin(ctx, args));
+      else if (o.said) said[i] = o.said;
+      else parts.set(i, begin(ctx, o));
     }
     // Those that fit whatever they find go at once, unless files are looked into beside them: what is seen there takes of the same room
     const fit = looks.length ? 0 : Math.max(0, Math.floor((roomFor(ctx) - spent) / searchRoom(ctx.offering)));
-    for (const { i, query } of waits.splice(0, fit)) parts.set(i, beginSearch(ctx, query));
+    for (const { i, query, asked: from } of waits.splice(0, fit)) parts.set(i, beginSearch(ctx, query, from)); // it stands before a page that was asked for after it
     const drawn = parts.size ? draw(ctx, [...parts.values()]) : asked.size ? keepNow(ctx).then(() => []) : [];
     const seen = []; // pages that are pictures
     const places = looks.length ? ctx.sheets.places() : 0;
@@ -474,7 +679,8 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
     let room = roomFor(ctx) - spent - said.reduce((n, text) => n + bytesOf(text), 0);
     for (const [n, text] of (await drawn).entries()) {
       const i = [...parts.keys()][n];
-      said[i] = parts.get(i).query !== undefined && bytesOf(text) > Math.max(room, 1000) ? SEARCH_RESULT.no_room : text; // several at the same time
+      const p = parts.get(i);
+      said[i] = p.query !== undefined && bytesOf(text) > Math.max(room, 1000) ? SEARCH_RESULT.no_room : p.state === 'done' && ctx.changes && p.query === undefined ? doneText(namesOf(ctx.conv.messages).get(p.id)) : text; // several at the same time
       room -= bytesOf(said[i]);
     }
     if (asked.size) {
@@ -506,16 +712,19 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
   }
 
   /** images, wantPictures: the catalog's `images`, and this person's own switch. onPicture(reply): one began, came or failed, or a search did. beforePicture(reply): keeps the conversation before a picture or a search is paid for. keepPicture(picture, bytes).
+   *  ways: two ways to draw (R-PQ), null while the catalog has one: { open: its images_open; standing(kind) → 'best' | 'private' | null, what holds for such a picture now;
+   *    typed(file) → the kind of words that the person types for the picture model, file: with a file or picture beside them; fresh() → reads again what another tab kept of it;
+   *    choose({ kind, goes, file, best: { micro, about }, private: { micro }, signal }) → the same, asked of the person, null: closed; balance() → micro-USD | null }. sources(pictures of namedPictures) → their data URLs, 'too_large', or null: one is gone.
    *  searchNow() → the catalog's `search` while this person has it switched on, else null (R-WS1): read again before each search.
    *  pagesNow() → the gateway reads web pages and this person has it switched on (R-WL1): the same.
    *  shown: the pictures of this message, as they are kept with it. sightOf(messages) → Map id → sight.js kept(), asked only when the model sees. beforeSight(reply): keeps them, before the message is sent.
    *  agreed: the price the person agreed to for this model (R-P7), or null. On the reply then: spare, the price of another provider, when only that was in the way; paidMore, when one answered.
-   *  trial: the account's view of its free trial, or null: then this message is paid by the trial or refused (R-FC2), in a task of nobody.
+   *  trial: the account's view of its free trial, or null: then this message is paid by the trial or refused (R-FC2), in a task of nobody. trialNow: reads it again.
    *  attached: the records of the files of this message (files.js add).
    *  instructions: the person's instructions for every answer, '' for none (instructions.js).
    *  asked: the last message of the conversation, the person's own, answered anew (2026-12-31): nothing is added to it, and text, shown and attached are its own.
    *  refusedOnce: it was refused before with some of them; if it is again, the pictures before it are taken for the cause (R-V7). */
-  async function send({ conv, instructions = '', asked = null, offering, trial = null, agreed = null, text, effort = null, images = null, wantPictures = true, searchNow = () => null, pagesNow = () => false, shown = [], attached = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
+  async function send({ conv, instructions = '', asked = null, offering, trial = null, trialNow = null, agreed = null, text, effort = null, images = null, ways = null, sources = null, wantPictures = true, searchNow = () => null, pagesNow = () => false, shown = [], attached = [], refusedOnce = false, sightOf = async () => new Map(), beforeSight = async () => {}, onDelta = () => {}, onThinking = () => {}, onPicture = () => {}, beforePicture = async () => {}, keepPicture = async () => {}, signal }) {
     if (busy.has(conv.id)) throw new Error('An answer is still coming in in this conversation. Wait for it, or stop it.');
     const cred = credential();
     if (!cred) throw Object.assign(new Error('Sign in first.'), { code: 'auth_failed' });
@@ -533,6 +742,8 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       // A trial never opens a paid task; what it does not cover is not sent.
       if (trial && (cred.kind !== 'session' || !trialModel(offering, trial) || !(trialMore(trial) || plainHistory(talk)))) return fail(reply, 'no_funds', true);
       const mode = trialHas(trial, 'pictures') ? pictureMode(images, offering, wantPictures) : null;
+      const changes = mode === 'tool' && Boolean(sources && (images.edits || ways?.open.some((x) => x.available && x.edits)));
+      const tells = { changes, asks: Boolean(ways) };
       const seeks = () => (trialHas(trial, 'searches') ? searchFor(searchNow(), offering) : null);
       const search = seeks();
       const opens = () => trialMore(trial) && readFor(pagesNow(), offering);
@@ -544,17 +755,17 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       let look = null;
       let goes = 0;
       if (files && talk.some((m) => m.files?.length)) {
-        try { ({ turns: messages, look, goes } = await files.answer((say, o) => turns(talk, mode, sight, { say, ...o, instructions, day, seeks: Boolean(search), opens: reads, makes }), talk, offering, { signal })); } catch { if (!signal?.aborted) return fail(reply, 'files_unread', true); }
+        try { ({ turns: messages, look, goes } = await files.answer((say, o) => turns(talk, mode, sight, { say, ...o, instructions, day, seeks: Boolean(search), opens: reads, makes, ...tells }), talk, offering, { signal })); } catch { if (!signal?.aborted) return fail(reply, 'files_unread', true); }
         if (signal?.aborted) { await beforeSight(reply); return Object.assign(fail(reply, 'stopped', true), { label: 'cut' }); } // the message stays, with its files
         if (goes) reply.goes = goes; // what the line above the box said of it
-      } else messages = turns(talk, mode, sight, { instructions, day, seeks: Boolean(search), opens: reads, makes });
+      } else messages = turns(talk, mode, sight, { instructions, day, seeks: Boolean(search), opens: reads, makes, ...tells });
       let pictures;
       try { pictures = checkSight(messages); } catch (e) { return Object.assign(fail(reply, 'picture_refused', true), { why: e?.why }); }
       if (pictures.length && !fits(messages)) return Object.assign(fail(reply, 'picture_refused', true), { why: 'room' }); // this message's own: older ones have made room
       if (shown.length || attached.length) await beforeSight(reply);
       if (pictures.length) conv.sight = offering.id;
       const params = {};
-      if (mode === 'tool' || search || reads || makes || look) params.tools = [...(mode === 'tool' ? [pictureTool(images)] : []), ...(search ? [searchTool(search, { free: Boolean(trial) })] : []), ...(reads ? [readTool()] : []), ...(makes ? [fileTool()] : []), ...(look ? look.definitions() : [])];
+      if (mode === 'tool' || search || reads || makes || look) params.tools = [...(mode === 'tool' ? [pictureTool(images, tells)] : []), ...(search ? [searchTool(search, { free: Boolean(trial) })] : []), ...(reads ? [readTool()] : []), ...(makes ? [fileTool()] : []), ...(look ? look.definitions() : [])];
       const payload = { offering: offering.id, messages, max_price: acceptedPrice(offering, agreed) };
       if (trial) payload.trial = true;
       else conv.price = { offering: offering.id, ...payload.max_price };
@@ -569,6 +780,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       const lastStep = search || reads || look ? Infinity : mode === 'tool' ? images.per_answer + 1 : 0;
       const pages = new Map(); // address → what came of it, once for this answer
       const once = new Set(); // the searches and the parts of pages that this answer has had
+      const sent = new WeakMap(); // a picture being made → the data URLs that go with it: never kept with the answer
       const sheets = look && createPages(messages, sight?.limits ?? (seesNow(offering) ? offering.sees : undefined));
       let circling = 0;
       let filing = 0; // steps with a file: they take nothing from the pictures
@@ -644,7 +856,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
           return reply;
         }
         const own = reply.content.slice(from);
-        const { said, seen, news } = await runCalls(calls, { conv, cred, reply, images, trial, draws: mode === 'tool', seeks: search && seeks, opens: reads && opens, makes, pages, once, messages, offering, look, sheets, signal, onPicture, beforePicture, keepPicture }, own);
+        const { said, seen, news } = await runCalls(calls, { conv, cred, reply, images, ways, changes, brought: Boolean(user.files?.length || user.shown?.length), sources, sent, trial, trialNow, draws: mode === 'tool', seeks: search && seeks, opens: reads && opens, makes, pages, once, messages, offering, look, sheets, signal, onPicture, beforePicture, keepPicture }, own);
         circling = news ? 0 : circling + 1;
         if (makes && calls.some((c) => c.name === FILE_TOOL)) filing++;
         const lost = [...reply.pictures ?? [], ...reply.searches ?? [], ...reply.reads ?? []].find((p) => p.error === 'auth_failed');
@@ -661,6 +873,7 @@ export function createChat({ gateway, credential, files = null, now = Date.now, 
       // Never send that declined question as context for the next free or paid request.
       if (trial && trialRefused(reply) && (!asked || wasRefused)) user.trialRefused = true;
       if (trial && reply.error === 'no_funds') reply.trial = true; // for its words: there is no balance that was too low
+      if (reply.trial && await over(trialNow)) reply.over = true;
       reply.pending = false;
       busy.delete(conv.id);
     }

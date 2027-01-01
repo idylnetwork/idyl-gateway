@@ -18,6 +18,41 @@ function read(v, signs) {
   return { n, unit: v.replace(/(\d)e[+-]?\d+$/i, '$1').replace(/[\d\s.,'’()+\-−]/g, '') };
 }
 
+/** Words for a total. The second list: written without a space before or after them. */
+const TOTAL = new RegExp(`(?:^|[^\\p{L}\\p{M}])(?:${[
+  'totals?', 'sum', 'overall', 'altogether', 'gesamt\\p{L}*', 'insgesamt', 'summe', 'zusammen', 'somme', 'suma', 'soma', 'totale', 'totali', 'somma', 'totaal', 'som', 'totalt', 'summa', 'i alt', 'yhteensä', 'összesen', 'sumă', 'toplam',
+  'razem', 'łącznie', 'ogółem', 'celkem', 'součet', 'spolu', 'súčet', 'ukupno', 'skupaj', 'итого', 'итог', 'всего', 'сумма', 'разом', 'усього', 'всього', 'сума', 'общо', 'σύνολο', 'jumlah', 'tổng',
+  'סך הכל', 'סה["״]?כ', '(?:ال)?مجموع', '(?:ال)?[إا]جمالي', 'جمع', 'कुल', 'योग'].join('|')})(?:$|[^\\p{L}\\p{M}])|${['合計', '合计', '總計', '总计', '総計', '共计', '共計', '总和', '總和', '합계', '총계', '총합', 'รวม', '^[計计Σ]$'].join('|')}`, 'iu');
+/** How many decimals a cell shows, which was read as n: "12.50" two, "1,200" none. */
+function decimals(v, n) {
+  const m = /[.,](\d+)\D*$/.exec(v)?.[1].length ?? 0;
+  const digits = Number(v.replace(/\D/g, ''));
+  return m && Math.abs(digits / 10 ** m - Math.abs(n)) <= 1e-9 * digits ? m : 0;
+}
+/** Is the last of these cells the sum of those before it? Whole numbers must be it exactly; decimals and percentages as near as their rounding lets them, and never more than a twentieth off. null: the last is empty and says nothing. */
+function isSum(values, said) {
+  const last = values.at(-1);
+  if (last === null) return null;
+  let [sum, off] = [0, 0];
+  values.forEach((n, i) => {
+    if (n === null) return;
+    if (i < values.length - 1) sum += n;
+    const shown = decimals(said[i], n);
+    if (shown || said[i].includes('%')) off += 0.5 / 10 ** shown;
+  });
+  return Math.abs(sum - last) <= Math.min(off, Math.abs(last) / 20) + 1e-9 * Math.abs(last);
+}
+const allSums = (list) => list.includes(true) && !list.includes(false);
+/** A last row that is the total of two or more rows above it, and a last column that is that of two or more before it, are not drawn: beside them the
+ *  others are tiny, and in a pie they are half of it. Both must hold, a word for a total and the sum. The table keeps them. → how many rows are drawn */
+function withoutTotals(series, names) {
+  let count = names.length;
+  if (count > 2 && TOTAL.test(names.at(-1)) && allSums(series.map((s) => isSum(s.values, s.said)))) count--;
+  for (const s of series) s.values.length = s.said.length = count;
+  if (series.length > 2 && TOTAL.test(series.at(-1).name) && allSums(Array.from({ length: count }, (_, i) => isSum(series.map((s) => s.values[i]), series.map((s) => s.said[i]))))) series.pop();
+  return count;
+}
+
 /**
  * What a table says as a chart. A column belongs to it if each of its cells is a number, all with one unit, that of the first such column: a
  * chart has one scale. "1.200" beside "850" can be two numbers: if nothing in its column says which, there is no chart. "1,200" is a thousand and more,
@@ -35,6 +70,7 @@ export function chartOf({ head, rows, chart }) {
   const { signs = {} } = all.told();
   const points = head.map((_, i) => (i ? decimalSignOf(numbers.map((r) => r[i])) : null));
   const commas = points.some((x) => x === ',' || x === 'both');
+  const dots = points.includes('.') && !commas; // the table writes its decimals with a point: "1.250" is one and a quarter in each of its columns
   const series = [];
   let [unit, comma] = [null, false];
   for (let i = 1; i < head.length; i++) {
@@ -43,17 +79,19 @@ export function chartOf({ head, rows, chart }) {
     const values = cells.map((r) => (NOTHING.test(r[i]) ? undefined : read(r[i], own)));
     const some = values.filter(Boolean);
     if (values.includes(null) || !some.length || some.some((x) => x.unit !== some[0].unit) || (unit !== null && some[0].unit !== unit)) continue;
-    if (numbers.some((r) => canBeEither(r[i]) && (r[i].includes(',') ? sign !== ',' && commas : sign !== '.' && sign !== ','))) return null;
+    if (numbers.some((r) => canBeEither(r[i]) && (r[i].includes(',') ? sign !== ',' && commas : sign !== '.' && sign !== ',' && !dots))) return null;
     unit ??= some[0].unit;
     comma ||= own.decimal;
     series.push({ name: text(head[i]), values: values.map((x) => x?.n ?? null), said: cells.map((r) => r[i]) });
   }
-  if (!series.length || series.length > MOST_SERIES || series.length * rows.length > MOST_POINTS) return null;
+  if (!series.length) return null;
+  const count = withoutTotals(series, cells.map((r) => r[0]));
+  if (series.length > MOST_SERIES || series.length * count > MOST_POINTS) return null;
   const { values, said } = series[0];
-  const pie = chart === 'pie' && series.length === 1 && rows.length <= MOST_SLICES && values.every((n) => n >= 0) && values.some((n) => n > 0);
-  const kind = pie ? 'pie' : chart === 'line' && rows.length > 1 ? 'line' : 'bar';
-  if (kind === 'bar' && series.length * rows.length > MOST_BARS) return null;
-  const names = cells.map((r) => r[0]);
+  const pie = chart === 'pie' && series.length === 1 && count <= MOST_SLICES && values.every((n) => n >= 0) && values.some((n) => n > 0);
+  const kind = pie ? 'pie' : chart === 'line' && count > 1 ? 'line' : 'bar';
+  if (kind === 'bar' && series.length * count > MOST_BARS) return null;
+  const names = cells.slice(0, count).map((r) => r[0]);
   return { kind, by: text(head[0]), names, series, unit, before: Boolean(unit) && said.some((v) => v.replace(/^[(+\-−\s]+/, '').startsWith(unit)), comma, ordered: names.every((v) => /\d/.test(v)) };
 }
 

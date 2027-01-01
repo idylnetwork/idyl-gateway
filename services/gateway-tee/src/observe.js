@@ -22,6 +22,10 @@ export const D_ALERTS = Object.freeze([
 ]);
 /** Pictures: anything provider-tee says about their route, a picture without a valid proof, or off since boot. They inform, never page. */
 export const PICTURE_ALERTS = Object.freeze(['picture_route', 'picture_proof', 'pictures_off']);
+/** The open way to draw (pictures-open.js): off since boot, or a way of it unused; the service has no money of ours or refuses the key; a picture cost more than was held (the ledger's). They inform, never page. */
+export const PICTURE_OPEN_ALERTS = Object.freeze(['pictures_open_off', 'pictures_open_out', 'pictures_open_low', 'pictures_open_lost', 'pictures_open_empty', 'piece_loss']);
+/** Why a picture of the open way did not come (picture-service.js). */
+export const PICTURE_OPEN_FAILURES = Object.freeze(['declined', 'empty', 'busy', 'out', 'refused', 'failed', 'lost']);
 /** Dictation: the same for its two routes; off since boot, or one of its routes unused. They inform, never page. */
 export const DICTATION_ALERTS = Object.freeze(['dictation_route', 'dictation_off']);
 /**
@@ -77,6 +81,9 @@ const COUNTERS = Object.freeze({
   picture_refused: REASONS, // pictures (pictures.js), apart from the models' `refused`
   picture_failure: new Set(CHAT_REFUSALS),
   pictures_made: null,
+  picture_open_refused: REASONS, // the open way (pictures-open.js), apart from both
+  picture_open_failure: new Set(PICTURE_OPEN_FAILURES),
+  pictures_open_made: null,
   dictation_refused: REASONS, // dictation (dictation.js), apart too; a failure is one of an attempt: the reserve may have answered
   dictation_failure: new Set([...CHAT_REFUSALS, 'late', 'length', 'long_text']),
   dictations_made: null,
@@ -127,6 +134,7 @@ const COUNTERS = Object.freeze({
     // provider-tee's usage_record_fetch_failed 3 times in a row (usage-streak.js); pages
     'usage_record_fetch_failing',
     ...PICTURE_ALERTS,
+    ...PICTURE_OPEN_ALERTS,
     ...DICTATION_ALERTS,
     ...SIGHT_ALERTS,
     ...CAPTCHA_ALERTS,

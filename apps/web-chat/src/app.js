@@ -24,6 +24,9 @@ import { chartEl } from './chart.js';
 import { inline, markdownEl, parse, streamInto } from './markdown.js';
 import { h, copyAnswer, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
 import { createStage, stageOf } from './picture-motion.js';
+import { askPictureChoice } from './picture-choice.js';
+import { answered, bestForMine, bestOf, laterOf, setTo, settingOf, typedKind, wayOf } from './picture-way.js';
+import { loadPerson, savePerson } from './picture-way-store.js';
 import { groupModels, isOpen, modelName, scoreOf, SECTIONS as PARTS, OPEN_WARNING, OPEN_WARNING_VERSION, OPEN_TAG } from './model-info.js';
 import { SIMPLE_HINT, simpleTierHint, simpleName, initialModel, loadView, saveView, loadPick, savePick } from './picker.js';
 import { modelList } from './model-list.js';
@@ -36,6 +39,7 @@ import { saveSession, loadSession, dropSession, bindToTab, stillKept, canKeep, k
 import { createDictation, dictationState } from './dictation.js';
 import { LIMITS, going, kept as keptPicture, onlyPicture, seesNow, shownIn } from './sight.js';
 import { attachButton, createDraft, isPictureFile, pastedFiles, shownEl } from './sight-view.js';
+import { prepareSight } from './sight-prepare.js';
 import { createFiles, filesIn } from './files.js';
 import { searchFor } from './search.js';
 import { readFor, siteOf } from './read.js';
@@ -136,6 +140,7 @@ export async function start({ config, root = document.body }) {
     actions: {
       signOut, signedOut: (text = T.refusalText('auth_failed'), everywhere = false) => leaveAccount(text, { everywhere }), signInKept: () => !state.session?.tab, openVerify, deleteAllConversations: deleteAll, setKeepHistory, keepHistory, wantPictures, setWantPictures, wantSearch, setWantSearch, instructions, setInstructions: (text) => saveInstructions(state.session.account_id, text),
       setAccount,
+      pictureWay: { now: () => settingOf(person()), set: setPictureWay, price: () => { const [x] = state.api.imagesOpen(); return bestPrice() ?? priceWords({ micro: x.price_image, about: x.price_most > x.price_image }); } },
       setTopup: (on) => { state.topup = on; }, // drawn with the account, which comes right after
       setOfferings: (list) => {
         state.catalogText = null; // no longer what this page read last
@@ -316,7 +321,9 @@ const goesOnAs = (id) => (GONE[id] && !state.offerings.some((o) => o.id === id) 
 const firstOf = (open) => state.offerings.find((o) => o.available && isOpen(o) === open)?.id ?? null;
 /** The picture model is in the list while the operator has pictures switched on; grey while they are not available. */
 const isPictureModel = (id) => id === state.api.images()?.offering;
-const picked = () => state.offerings.find((o) => o.id === state.pref.offering && isOpen(o) === state.pref.open) ?? (state.catalogRead && isPictureModel(state.pref.offering) ? pictureModel(state.api.images()) : undefined);
+const picked = () => state.offerings.find((o) => o.id === state.pref.offering && isOpen(o) === state.pref.open) ?? (state.catalogRead && isPictureModel(state.pref.offering) ? drawer() : undefined);
+/** The picture model as the list has it: with two ways to draw it has no model's name (R-PQ1a). */
+const drawer = () => (state.api.imagesOpen() ? pictureModel(imagesNow(), T.PICTURES_NAME) : pictureModel(state.api.images()));
 const direct = () => picked()?.kind === 'picture';
 
 /** The catalog; signed in, with the prices of the routes this account may use. */
@@ -332,7 +339,7 @@ async function refreshCatalog() {
   }
   const read = (state.refreshing = { session, done: null });
   read.done = readCatalog().then(({ offerings }) => {
-    const text = JSON.stringify([state.api.images(), state.api.dictation(), state.api.search(), state.api.pages(), ...offerings.map((o) => ({ ...o, routes: undefined }))]); // not the measured speeds
+    const text = JSON.stringify([state.api.images(), state.api.imagesOpen(), state.api.dictation(), state.api.search(), state.api.pages(), ...offerings.map((o) => ({ ...o, routes: undefined }))]); // not the measured speeds
     if (state.session !== session) return;
     const { asks } = state;
     state.asks = askedAgain(asks, offerings.find((o) => o.id === asks?.id));
@@ -1322,7 +1329,7 @@ async function readOthers(conv) {
 /** The conversation as this tab has it, with what another tab wrote. */
 function merged(kept, conv) {
   const spent = kept.taskId === conv.taskId ? { taskSpent: Math.max(kept.taskSpent || 0, conv.taskSpent || 0) } : {};
-  return { ...conv, ...spent, title: kept.title, pinnedAt: kept.pinnedAt, ...mergeWays(kept, conv, state) };
+  return { ...conv, ...spent, drawn: laterOf(kept.drawn, conv.drawn), title: kept.title, pinnedAt: kept.pinnedAt, ...mergeWays(kept, conv, state) };
 }
 
 /** Keeps the conversation. One that was kept before is only changed, never brought back after a delete in another tab. */
@@ -1339,6 +1346,7 @@ async function keep(conv) {
   if (await state.history.update(conv.id, (old) => { ({ turned } = state); return (next = merged(old, conv)); }) === null) return false;
   conv.title = next.title;
   conv.pinnedAt = next.pinnedAt;
+  conv.drawn = laterOf(next.drawn, conv.drawn);
   if (conv.taskId === next.taskId) conv.taskSpent = Math.max(conv.taskSpent || 0, next.taskSpent || 0);
   if (turned !== state.turned) return true; // another version was put in place meanwhile: the next keeping brings what the other tab wrote
   // What came from the other tab is shown and sent along from here on. Messages this tab added while it was being kept stay.
@@ -1506,8 +1514,8 @@ function watchThread() {
 const seconds = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
 /** What a pending answer is doing now, with the time it has taken. */
 const making = (m) => m.pictures?.find((p) => p.state === 'making');
-const pendingWord = (m) => (searching(m) ? T.SEARCHING(searching(m).query) : reading(m).length ? T.READING_PAGES(reading(m).map((r) => siteOf(r.url))) : m.looking ? m.looking : m.writing ? T.WRITING_FILE(m.writing.name) : m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
-const pendingTime = (m) => (searching(m) || reading(m).length || m.looking || m.writing ? ` ${seconds(Date.now() - ((searching(m) ?? reading(m)[0])?.startedAt ?? m.lookingFrom ?? m.writing.from))}` : m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
+const pendingWord = (m) => (m.choosing ? T.CHOOSING : searching(m) ? T.SEARCHING(searching(m).query) : reading(m).length ? T.READING_PAGES(reading(m).map((r) => siteOf(r.url))) : m.looking ? m.looking : m.writing ? T.WRITING_FILE(m.writing.name) : m.content.trim() ? 'Answering' : m.thinking ? 'Thinking' : 'Waiting for the model');
+const pendingTime = (m) => (m.choosing ? '' : searching(m) || reading(m).length || m.looking || m.writing ? ` ${seconds(Date.now() - ((searching(m) ?? reading(m)[0])?.startedAt ?? m.lookingFrom ?? m.writing.from))}` : m.content.trim() ? '' : ` ${seconds(Date.now() - (m.thinkingFrom ?? m.at))}`);
 const pendingEl = (m) => h('span', { class: 'wc-pending', 'aria-live': 'off' }, h('span', {}, h('span', { class: 'wc-doing', text: pendingWord(m) }), h('span', { class: 'wc-dots', text: '...' }), h('span', { class: 'wc-time tnum', text: pendingTime(m) })));
 const thoughtText = (m) => (m.pending && !m.content.trim() ? 'Thinking' : m.thinkingMs >= 1000 ? `Thought for ${seconds(m.thinkingMs)}` : 'Thinking');
 
@@ -1556,11 +1564,11 @@ function pictureEl(p, again = false) {
     const place = picturePlace(w, high);
     const row = h('figcaption', { class: 'wc-foot' });
     const el = h('figure', { class: 'wc-pic', dataset: { picture: p.id } }, place, row);
-    return createStage(p.id, { el, place, row, startedAt: p.startedAt, words: T.PICTURE_MAKING, price: p.trial ? '' : fmtMicro(p.price), from: again ? $('#send') : null }).el;
+    return createStage(p.id, { el, place, row, startedAt: p.startedAt, words: T.PICTURE_MAKING, price: p.trial ? '' : priceWords({ micro: p.price, about: p.about }), from: again ? $('#send') : null }).el;
   }
   if (stage && !stage.watched) { stage.drop(); stage = null; }
   if (p.state !== 'done') {
-    const why = h('p', { class: 'wc-pic-none muted', dataset: { picture: p.id } }, T.noPictureText(p), p.charge > 0 ? ` Charged ${fmtMicro(p.charge)}.` : null);
+    const why = h('p', { class: 'wc-pic-none muted', dataset: { picture: p.id } }, T.noPictureText(p), p.charge > 0 && p.error !== 'no_picture' ? ` Charged ${fmtMicro(p.charge)}.` : null);
     return stage ? stage.gone(why) : why;
   }
   const img = h('img', { alt: p.prompt, width: p.width, height: p.height });
@@ -1568,20 +1576,21 @@ function pictureEl(p, again = false) {
   const row = [save,
     again ? h('button', { type: 'button', class: 'wc-link', title: 'Makes a new picture from the same description', onclick: () => drawAgain(p), text: 'Again' }) : null,
     Number.isSafeInteger(p.charge) ? h('span', { class: 'wc-charge tnum', text: `Picture ${fmtMicro(p.charge)}` }) : p.unsure ? h('span', { class: 'wc-charge', title: T.PICTURE_CHARGE_LATE.title, text: T.PICTURE_CHARGE_LATE.text }) : null,
-    p.label ? h('span', { class: `wc-badge is-${p.label}`, title: [T.LABEL_TITLE[p.label], T.PROOF_TEXT[p.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[p.label] }) : null,
+    p.label && p.way === 'best' ? h('span', { class: 'wc-badge is-open', dataset: { tip: T.PICTURE_OPEN.tip }, text: T.PICTURE_OPEN.text }) : null, // also when the word on its charge did not come
+    p.label && p.label !== 'open' ? h('span', { class: `wc-badge is-${p.label}`, title: [T.LABEL_TITLE[p.label], T.PROOF_TEXT[p.proof]].filter(Boolean).join(' '), text: T.LABEL_TEXT[p.label] }) : null,
     h('details', { class: 'wc-evidence' }, h('summary', { text: 'Description' }), h('p', { class: 'wc-fine', text: p.prompt })),
     p.evidence ? evidenceEl(p) : null].filter(Boolean);
   const source = pictureBytes(p).then((has) => { save.disabled = !has; return has?.src ?? null; });
   const gone = () => h('p', { class: 'muted', text: T.PICTURE_GONE });
-  const notKept = p.notKept ? h('p', { class: 'wc-err', text: T.PICTURE_NOT_KEPT }) : null;
+  const notes = [T.privatelyText(p) && h('p', { class: 'wc-pic-why muted', text: T.privatelyText(p) }), p.notKept ? h('p', { class: 'wc-err', text: T.PICTURE_NOT_KEPT }) : null].filter(Boolean);
   if (stage) {
     const el = stage.done(source, { img, row, missing: () => stage.el.querySelector('.wc-pic-place')?.replaceWith(gone()) });
-    if (notKept && !el.querySelector(':scope > .wc-err')) el.append(notKept);
+    for (const x of notes) if (!el.querySelector(`:scope > .${x.classList[0]}`)) el.append(x);
     return el;
   }
   const place = picturePlace(p.width, p.height, img);
   source.then((src) => { if (src) img.src = src; else place.replaceWith(gone()); });
-  return h('figure', { class: 'wc-pic', dataset: { picture: p.id } }, place, h('figcaption', { class: 'wc-foot mo-row' }, row), notKept);
+  return h('figure', { class: 'wc-pic', dataset: { picture: p.id } }, place, h('figcaption', { class: 'wc-foot mo-row' }, row), notes);
 }
 
 /** The room of a picture, the same while it is made, while it is read and when it is there: nothing moves. */
@@ -1610,7 +1619,7 @@ function goOn(text) {
 function drawAgain(p) {
   if (state.abort) return notice(T.STILL_ANSWERING);
   if (!state.api.images()) return notice(T.PICTURES_AWAY);
-  setPick(pictureModel(state.api.images()).id, { forNew: false });
+  setPick(state.api.images().offering, { forNew: false });
   renderComposer();
   if (direct() && !picked().available) return; // the line beside the box says why
   send({ text: p.prompt, size: p.size });
@@ -1793,7 +1802,7 @@ function renderFiles(off) {
     if (filesSaid.key !== key) {
       const said = (filesSaid = { ...(filesSaid.at === at ? filesSaid : {}), key, at, model: off.id });
       const messages = [...(conv?.messages ?? []), { role: 'user', content: '', files: list }];
-      state.files.words((say, o) => turns(messages, pictureMode(state.api.images(), off, wantPictures()), null, { say, read: o.read, instructions: mine, day: newDay(conv?.messages ?? [], Date.now()), seeks: maySearch(off), opens: mayRead(off) }), messages, off, { typed }).catch(() => null).then((word) => {
+      state.files.words((say, o) => turns(messages, pictureMode(imagesNow(), off, wantPictures()), null, { say, read: o.read, instructions: mine, day: newDay(conv?.messages ?? [], Date.now()), seeks: maySearch(off), opens: mayRead(off) }), messages, off, { typed }).catch(() => null).then((word) => {
         if (filesSaid !== said) return;
         said.details = word?.details ?? null;
         said.partly = new Map([...[...(word?.partly ?? [])].map(([id, has]) => [id, T.FILE_PARTLY(has)]), ...[...(word?.unseen ?? [])].map(([id, pages]) => [id, T.FILE_UNSEEN(pages)])]);
@@ -1934,7 +1943,7 @@ function renderModels(off) {
   const groups = groupModels(simple ? state.offerings.filter(simpleName) : state.offerings);
   const inParts = groups.some((g) => g.section === 'open'); // two kinds: each under its own heading (R-O2)
   const option = (o, props, ...inside) => h('button', { type: 'button', role: 'option', tabindex: '-1', value: o.id, 'aria-selected': String(o.id === state.pref.offering), disabled: !o.available || needsBalance(o, state.account), title: !o.available ? T.unavailableText(o) : needsBalance(o, state.account) ? T.NEEDS_BALANCE : null, ...props }, ...inside);
-  const group = (section, title, note, rows) => h('div', { role: 'group', class: `is-${section}`, 'aria-label': inParts ? `${PARTS[section].title}: ${title}` : title },
+  const group = (section, title, note, rows) => h('div', { role: 'group', class: `is-${section}`, 'aria-label': inParts && PARTS[section] ? `${PARTS[section].title}: ${title}` : title },
     h('div', { class: 'wc-model-head', role: 'presentation' }, title, note ? h('small', { text: note }) : null), rows);
   // Only Pro shows the index and the prices (R-FC1).
   const row = (o, g) => {
@@ -1948,12 +1957,17 @@ function renderModels(off) {
   };
   const listOf = (section) => groups.filter((g) => g.section === section).map((g) => group(section, g.title, simple ? simpleTierHint(g.key) : g.note, g.items.map((o) => row(o, g))));
   const privates = listOf('private');
-  if (images && !simple && trialHas(state.account?.trial, 'pictures')) { // made in a Trusted Execution Environment; grey while they are not available
-    const o = pictureModel(images);
-    privates.push(group('private', T.PICTURE_GROUP.title, T.PICTURE_GROUP.note, option(o, {}, h('span', { class: 'wc-opt' }, h('span', { text: o.model }), h('small', { text: o.available ? `${fmtMicro(images.price_image)} per picture` : 'Not available now' })))));
+  const both = Boolean(state.api.imagesOpen()); // two ways to draw: it is no model of the private part alone, and stands under a heading of its own
+  const drawn = [];
+  if (images && !simple && trialHas(state.account?.trial, 'pictures')) { // made in a Trusted Execution Environment, or as the person chose; grey while they are not available
+    const o = drawer();
+    const price = both ? T.PICTURE_PRICES(bestPrice(), fmtMicro(images.price_image)) : `${fmtMicro(images.price_image)} per picture`;
+    if (both) drawn.push(h('div', { class: 'wc-part is-ways' }, h('div', { class: 'wc-part-title' }, h('strong', { text: T.PICTURE_PART.title }), h('span', { class: 'wc-part-tag', text: T.PICTURE_PART.tag })), h('p', { text: T.PICTURE_PART.note })));
+    const alone = (rows) => h('div', { role: 'group', class: 'is-ways', 'aria-label': T.PICTURE_PART.title }, rows); // the heading above says it
+    (both ? drawn : privates).push((both ? alone : (rows) => group('private', T.PICTURE_GROUP.title, T.PICTURE_GROUP.note, rows))(option(o, {}, h('span', { class: 'wc-opt' }, h('span', { text: o.model }), h('small', { text: o.available ? price : 'Not available now' })))));
   }
   const parted = (section, rows) => (rows.length && (inParts || simple) ? [partHead(section, {}, simple), ...rows] : rows);
-  const rows = state.offerings.length ? [...parted('private', privates), ...parted('open', listOf('open'))] : [];
+  const rows = state.offerings.length ? [...parted('private', privates), ...parted('open', listOf('open')), ...drawn] : [];
   const named = simple && simpleName(off); // else the model itself is named, also in Simple
   const text = !off ? (!state.offerings.length ? (state.catalogRead ? 'No models available' : 'Getting the models…') : state.offerings.some((o) => o.available) ? 'Pick a model' : 'No model available')
     : named ? `${named} · ${groups.find((g) => g.items.includes(off))?.title}` : off.kind === 'picture' ? off.model : modelName(off);
@@ -2101,6 +2115,72 @@ function openWarning(session) {
 const warningDialog = () => h('dialog', { id: 'open-warning', class: 'wc-verify wc-ask', 'aria-labelledby': 'open-warning-title' },
   h('h2', { id: 'open-warning-title', text: OPEN_WARNING.title }), OPEN_WARNING.body.map((t) => h('p', { text: t })), h('p', { class: 'wc-err', role: 'alert', hidden: true }),
   h('div', { class: 'wc-ask-row' }, h('button', { type: 'button', class: 'btn-ghost', text: OPEN_WARNING.cancel }), h('button', { type: 'button', class: 'btn-gold', text: OPEN_WARNING.ok })));
+// ---- two ways to draw (R-PQ; picture-way.js, picture-choice.js) ----------------------------------------------------
+const person = () => (state.session ? loadPerson(state.session.account_id) : {});
+/** The private one may be away while the other is there: then it still draws, for everybody who has not chosen "Private". */
+function imagesNow() {
+  const images = state.api.images();
+  const open = state.api.imagesOpen();
+  return !images || images.available || !open?.some((x) => x.available && (!state.account?.trial || x.trial)) || settingOf(person()) === 'private' ? images : { ...images, available: true };
+}
+/** "about $0.05": what one costs is known when it is there; a fixed price is said as it is. */
+const priceWords = ({ micro, about }) => `${about ? 'about ' : ''}${fmtMicro(micro)}`;
+/** What one of best quality costs somebody with this balance; null: none is there for them. */
+function bestPrice() {
+  const { off } = bestOf(state.api.imagesOpen(), { free: state.account?.balance_usd_micro ?? Infinity, trial: Boolean(state.account?.trial) });
+  return off ? priceWords({ micro: off.price_image, about: off.price_most > off.price_image }) : null;
+}
+/** What chat.js needs of them for one conversation; null: there is one way. */
+function waysFor(conv, session) {
+  const open = state.api.imagesOpen();
+  if (!open) return null;
+  const id = session.account_id;
+  /** What the person said of this conversation in another tab since: the later word counts. */
+  async function fresh() {
+    if (!state.kept.has(conv.id)) return;
+    const kept = await state.history.get(conv.id).catch(() => null);
+    if (kept) conv.drawn = laterOf(kept.drawn, conv.drawn);
+  }
+  return {
+    open,
+    balance: () => state.account?.balance_usd_micro ?? null,
+    standing: (kind) => wayOf(kind, conv.drawn, loadPerson(id)),
+    typed: (file) => typedKind(conv.drawn, loadPerson(id), file),
+    fresh,
+    async choose({ kind, goes, file, best, private: privately, signal }) {
+      const way = await askPictureChoice({ why: goes ? 'own' : file ? 'file' : 'first', prices: { best: priceWords(best), private: priceWords(privately) }, mine: bestForMine(kind, conv.drawn, loadPerson(id)), signal });
+      if (!way || signal.aborted || state.session !== session) return null;
+      await fresh();
+      if (signal.aborted || state.session !== session) return null;
+      const next = answered(kind, way, conv.drawn, loadPerson(id), Date.now());
+      conv.drawn = next.chat;
+      savePerson(id, next.person);
+      return way;
+    },
+  };
+}
+/** The same in Settings, where what it means stands beside it. */
+function setPictureWay(setting) {
+  savePerson(state.session.account_id, setTo(setting, Date.now()));
+  renderComposer();
+}
+/** The pictures of the conversation that a new one is made from, as they are sent: one that is too heavy, or that no gateway would take as it lies here, is saved again. */
+async function pictureSources(list) {
+  const out = [];
+  for (const p of list) {
+    const r = await state.pictures.get(p.id).catch(() => null);
+    if (!r) return null;
+    let has = r.bytes.length <= HEAVY ? keptPicture(r.type, r.bytes) : null;
+    if (!has) {
+      const again = await prepareSight(new Blob([r.bytes], { type: r.type }));
+      has = keptPicture(again.type, again.bytes);
+    }
+    out.push(has);
+  }
+  return out.reduce((n, x) => n + x.size, 0) > LIMITS.max_bytes ? 'too_large' : out.map((x) => x.src);
+}
+const HEAVY = 1.5 * 1024 * 1024;
+
 /** The list of models, open for a choice; on the Models page the person has it already. */
 function openModelList() {
   if (!$('#view-chat').hidden) models.open();
@@ -2254,7 +2334,7 @@ async function sendNow(again, wrote) {
     await giveFiles();
   };
   const pending = state.chat[drawing ? 'sendPicture' : 'send']({
-    conv, instructions: instructions(), asked: edit ? null : old, offering: off, trial: trial ?? null, agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: state.api.images(), wantPictures: wantPictures(), searchNow: () => (wantSearch() ? state.api.search() : null), pagesNow: () => wantSearch() && state.api.pages(),
+    conv, instructions: instructions(), asked: edit ? null : old, offering: off, trial: trial ?? null, trialNow: async () => { await refreshAccount({ sending: true }); return state.session === session ? state.account?.trial ?? null : null; }, agreed: yes, text, effort: state.pref.effort, size: again?.size ?? state.pref.size, signal: state.abort.signal, images: imagesNow(), ways: waysFor(conv, session), sources: pictureSources, wantPictures: wantPictures(), searchNow: () => (wantSearch() ? state.api.search() : null), pagesNow: () => wantSearch() && state.api.pages(),
     shown: old ? own.shown : waiting.map(({ id, type, w, h: high, name }) => ({ id, type, w, h: high, name })),
     attached: old ? own.files : attached,
     refusedOnce: old ? old.refused === true : waiting.some((x) => x.refusedIn === conv.id),
@@ -2344,6 +2424,7 @@ async function sendNow(again, wrote) {
     if (price) state.asks = askedAgain({ id: off.id, price, sent: acceptedPrice(off, yes), at: Date.now(), ...(old ? { again, box: boxNow() } : {}) }, state.offerings.find((o) => o.id === off.id));
     else if (trial && state.account?.trial?.state === 'busy') notice(null);
     else if (trial && reply.error === 'no_funds') notice(state.account?.trial ? null : 'The trial ended. Review your balance before sending again.');
+    else if (reply.error === 'not_chosen') notice(null); // they closed the question: the text is in the box again, and that says it
     else notice(back ? T.replyRefusal(reply) : T.whyNoAnswer(reply));
   };
   // Asked for anew and nothing came: what stood there stands there again, and a changed message is in its editor.

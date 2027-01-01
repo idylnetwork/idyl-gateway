@@ -76,6 +76,15 @@ function captchaHealth({ captcha: c, ...rest }, off) {
   return { ...rest, captcha: { on: c.on === true, available: c.available === true, host: enumOr(c.host), key_set: c.key_set === true, in_flight: at(c.in_flight) ?? 0, solved: at(c.solved) ?? 0, failed: at(c.failed) ?? 0, twice: (c.twice ?? []).map((k) => enumOr(k)), out_since: at(c.out_since) } };
 }
 
+/** The open way to draw (pictures-open.js): { on, free, without, key_set, in_flight, out_since, ways: [{ offering, available, made, declined, failed, lost, uncounted, odd }], beyond }, or { off: why }. Same rules. */
+function picturesOpenHealth(p, off) {
+  if (off) return { pictures_open: { off: enumOr(off) } };
+  if (!p) return {};
+  const at = (v) => (Number.isSafeInteger(v) ? v : null);
+  const counts = (w) => Object.fromEntries(['made', 'declined', 'empty', 'failed', 'lost', 'uncounted', 'odd'].map((k) => [k, at(w[k]) ?? 0]));
+  return { pictures_open: { on: p.on === true, free: p.free === true, without: p.without.map((x) => enumOr(x)), key_set: p.key_set === true, key_refused: p.key_refused === true, balance_low: p.balance_low === true, in_flight: at(p.in_flight) ?? 0, out_since: at(p.out_since), ways: p.ways.map((w) => ({ offering: enumOr(w.offering), available: w.available === true, ...counts(w) })), beyond: { times: at(p.beyond.times) ?? 0, usd_micro: at(p.beyond.usd_micro) ?? 0 } } };
+}
+
 function dictationHealth({ dictation: d, ...rest }, off) {
   if (off) return { ...rest, dictation: { off: enumOr(off) } };
   if (!d) return rest;
@@ -87,7 +96,7 @@ function dictationHealth({ dictation: d, ...rest }, off) {
   return { ...rest, dictation: { on: d.on === true, available: d.available === true, out_since: at(d.out_since), reserve_since: at(d.reserve_since), in_flight: at(d.in_flight) ?? 0, switched: at(d.switched) ?? 0, routes } };
 }
 
-export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, dictationOff = null, alsoByRule = [], nearRule = null, captchaOff = null, reader = null, startedAt = null, now = Date.now }) {
+export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, dictationOff = null, alsoByRule = [], nearRule = null, captchaOff = null, picturesOpenOff = null, reader = null, startedAt = null, now = Date.now }) {
   const d = providers?.describe?.() ?? null;
   const admitted = [...(d?.admitted_by_rule ?? []), ...alsoByRule.flatMap((x) => x?.describe?.()?.admitted_by_rule ?? [])]; // alsoByRule: the provider-tee of pictures and of dictation
   let tls = null;
@@ -125,7 +134,7 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     tls,
     // E5 routes down for slowness (provider-tee's describe().slow_routes), R-G6 last answer from a machine in TCB
     // grace, R-C1 offerings with a route left out by the boot price check, or with a route of unknown cost
-    ...dictationHealth(picturesHealth(gateway.healthState?.() ?? {}, picturesOff), dictationOff), ...captchaHealth(gateway.healthState?.() ?? {}, captchaOff),
+    ...dictationHealth(picturesHealth(gateway.healthState?.() ?? {}, picturesOff), dictationOff), ...captchaHealth(gateway.healthState?.() ?? {}, captchaOff), ...picturesOpenHealth(gateway.healthState?.()?.pictures_open, picturesOpenOff),
     ...(topup ? { topup } : {}), // crypto top-ups: { state, since, last_ok_at, full_since, credited_hour, credited_day, largest_day, taken_back_day, day_limit (null: none), take_back_limit, holds, queued, rechecks, paused } (topup.js health)
     ...(ledger.load ? { ledger_load: ledger.load() } : {}), // { accounts, state_kb, checkpoints, checkpoint_ms, checkpoint_max_ms } (ledger.js load)
     // MB: heap of the gateway; resident of it, and of the processes beside it that read pages (R-WL4), with the most those held since the start
@@ -158,6 +167,7 @@ export const WARN_ALERTS = new Set([
   'topup_small_credits_full', 'topup_early_full', 'topup_address_half', 'topup_addresses_low', 'topup_sum_unanswered',
   'measurement_admitted_by_rule', // R-P3: a provider release nobody at IDYL signed for is in use; said in full below
   'picture_route', 'picture_proof', 'pictures_off', // pictures inform, they never page; the models go on
+  'pictures_open_off', 'pictures_open_out', 'pictures_open_low', 'pictures_open_lost', 'pictures_open_empty', 'piece_loss', // the open way to draw: off since boot, or one way of it unused; no money of ours there or a bad key; little money left there; pictures billed that never came; many billed answers in words only; a picture cost more than was held
   'dictation_route', 'dictation_off', // the same for dictation
   'captcha_off', 'captcha_out', // captcha: off since boot (bad config, no key, or no kind above its cost); the service has no balance or a bad key
   'sight_loss', 'sight_off', 'sight_paused', 'sight_left_uncounted', 'sight_marks_out', // pictures as input: text goes on
@@ -166,7 +176,7 @@ export const WARN_ALERTS = new Set([
   'update_stopped', 'reports_missing', 'report_refused', // a hand-over to the next machine that did not take place (this one goes on), or an answer whose end never came over
 ]);
 /** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
-export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'dictation_off', 'captcha_off', 'captcha_out', 'sight_off', 'sight_left_uncounted', 'sight_marks_out', 'body_busy', 'body_slow', 'body_small', 'connections_full', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
+export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'pictures_open_off', 'pictures_open_out', 'pictures_open_low', 'pictures_open_lost', 'pictures_open_empty', 'piece_loss', 'dictation_off', 'captcha_off', 'captcha_out', 'sight_off', 'sight_left_uncounted', 'sight_marks_out', 'body_busy', 'body_slow', 'body_small', 'connections_full', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
 /** Told to a person at every rise, once each: something to look at now, which may well be fine (alert-causes.mjs: CHECK NOW). */
 export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_token_day_high']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */

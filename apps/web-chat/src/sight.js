@@ -65,12 +65,19 @@ export function going(messages, have, { max_side, max_pictures, max_bytes } = LI
   return new Set(on);
 }
 
-/** A message's content for the model: its pictures, each in its place, then the text. Without a picture that goes: plain text. */
-export function contentOf(m, have, on) {
+/** In place of a picture that the model does not get, where it can still be named to be changed (R-PQ12). */
+const unseen = (name) => `[${name}, sent by the user. You cannot see it.]`;
+/** A message's content for the model: its pictures, each in its place, then the text. Without a picture that goes: plain text. names: picture id → its name, for a model that can have pictures changed. */
+export function contentOf(m, have, on, names = null) {
   if (!m.shown?.length) return m.content;
   const parts = [];
   const say = (text) => { if (parts.at(-1)?.type === 'text') parts.at(-1).text += `\n${text}`; else parts.push({ type: 'text', text }); };
-  for (const p of m.shown) if (on.has(p.id)) parts.push({ type: 'image_url', image_url: { url: have.get(p.id).src } }); else say(GONE_LINE);
+  for (const p of m.shown) {
+    const name = names?.get(p.id);
+    if (!on.has(p.id)) { say(name ? unseen(name) : GONE_LINE); continue; }
+    if (name) say(`[${name}]`);
+    parts.push({ type: 'image_url', image_url: { url: have.get(p.id).src } });
+  }
   say(m.content);
   return parts.length === 1 ? parts[0].text : parts;
 }

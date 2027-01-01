@@ -17,5 +17,5 @@ export function viewOf(m) {
 const stepOf = ({ search, read, made }) => (search ? { id: search.id, name: SEARCH_TOOL, args: { query: search.query }, said: earlierResult(search), last: 'This is what I found.' }
   : read ? { id: read.id, name: READ_TOOL, args: { url: read.url }, said: earlierRead(read), last: 'I have read it.' }
   : made ? { id: made.id, name: FILE_TOOL, args: { name: made.name, content: made.content }, said: earlierFile(made), last: 'Here is the file.' } : null);
-/** pictures.js earlierAnswer() with what came of the other tools. draws, seeks, opens, makes: which of them the model has. */
-export const earlierAnswer = (m, { draws = true, seeks = false, opens = false, makes = false } = {}) => withPictures({ ...m, made: makes ? madeFiles(m) : [], searches: seeks ? foundIn(m) : [], reads: opens ? readIn(m) : [] }, { draws, stepOf });
+/** pictures.js earlierAnswer() with what came of the other tools. draws, seeks, opens, makes: which of them the model has. names, asks: as there. */
+export const earlierAnswer = (m, { draws = true, seeks = false, opens = false, makes = false, names = null, asks = false } = {}) => withPictures({ ...m, made: makes ? madeFiles(m) : [], searches: seeks ? foundIn(m) : [], reads: opens ? readIn(m) : [] }, { draws, stepOf, names, asks });

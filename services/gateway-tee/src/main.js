@@ -12,7 +12,7 @@
 
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { validateEnv, providerPricesOf, adminTokenSha256, BootRefused, probePoolsOf, probeKeyMissing, billingKeyOf, tinfoilBilling, checkTeeMode, checkTeeProxy, checkDataWritable, adminListenOf, CAPTCHA_SECRET_NAME, SEARCH_SECRET_NAME, OWN_PORT, ownPortOpen } from './env.js';
+import { validateEnv, providerPricesOf, adminTokenSha256, BootRefused, probePoolsOf, probeKeyMissing, billingKeyOf, tinfoilBilling, checkTeeMode, checkTeeProxy, checkDataWritable, adminListenOf, CAPTCHA_SECRET_NAME, SEARCH_SECRET_NAME, PICTURES_SECRET_NAME, OWN_PORT, ownPortOpen } from './env.js';
 import { providerStateStore } from './provider-state.js';
 import { acceptedArchive } from './accepted-archive.js';
 import { recoveryOps, readVmBootId, SNAPSHOT_SINK_DIR } from './recovery.js';
@@ -35,6 +35,8 @@ import { loadCatalog, bootPriceCheck, routePreferenceOf } from './routing.js';
 import { routeSpeedsOf } from './fast.js';
 import { createGateway } from './gateway.js';
 import { bootPictures, createPictures } from './pictures.js';
+import { createPicturesOpen, picturesOpenOf } from './pictures-open.js';
+import { createPictureService } from './picture-service.js';
 import { bootDictation, createDictation } from './dictation.js';
 import { createSearch } from './search.js';
 import { createReader, ownNames } from './reader.js';
@@ -357,6 +359,9 @@ async function boot() {
   if (search && (catalog.has('web-search') || [pics, speech].some((s) => s?.spec?.offering.id === 'web-search') || config.captcha?.offering === 'web-search')) throw new Error('duplicate search offering');
   const reader = config.read_pages === true ? createReader({ own: ownNames(config, domain), closed: config.read_pages_closed ?? [] }) : null; // R-WL1: off unless the measured config says so
   const puzzleSpec = captchaOf(config, routePrices);
+  // The open way to draw (pictures-open.js): a service called with the key of its secret, no provider and no check. Its names are told apart from all others there.
+  const openSpec = picturesOpenOf(config, routePrices);
+  const openWays = (openSpec?.ways ?? []).map((spec) => ({ spec }));
   // The ledger refuses to serve (`no_service`): transient reasons are retried (maintenance.js), the others (empty or
   // lost state dir, a disk the anchor does not know, a rollback not approved yet) start maintenance mode: the admin
   // endpoint only, with the recovery ops (runbook 8); nothing else is served.
@@ -367,7 +372,7 @@ async function boot() {
       anchor,
       snapshots: { sink, key: snapshotKey },
       vmBootId,
-      catalog: { get: (id) => [pics, speech, search, { spec: puzzleSpec }].find((x) => x?.spec?.offering.id === id)?.spec.offering ?? catalog.get(id) },
+      catalog: { get: (id) => [pics, speech, search, { spec: puzzleSpec }, ...openWays].find((x) => x?.spec?.offering.id === id)?.spec.offering ?? catalog.get(id) },
       providers: fetchStreak.wrap(providers), // The ledger's R-B4 (b) usageRecord calls end a fetch-failure streak
       bootId: keys.bootId,
       // Measured config: true only in the first release, so the ledger creates the writer on a fresh anchor (n = 0,
@@ -435,6 +440,12 @@ async function boot() {
     },
   });
   const pictures = pics?.spec ? createPictures({ ...pics, ledger, checked: found }) : null;
+  if (openSpec?.off || openSpec?.unused.length) {
+    counters.inc('alert', 'pictures_open_off');
+    log('alert', { alert: 'pictures_open_off' }); // as pictures_off: said once at boot, never pages
+  }
+  const drawKey = process.env[PICTURES_SECRET_NAME] || null;
+  const picturesOpen = openWays.length ? createPicturesOpen({ spec: openSpec, service: drawKey && createPictureService({ host: openSpec.host, files: openSpec.files, key: drawKey }), ledger }) : null;
   const dictation = speech?.spec ? createDictation({ ...speech, ledger, checked: found }) : null;
   if (puzzleSpec?.off) {
     counters.inc('alert', 'captcha_off');
@@ -442,7 +453,7 @@ async function boot() {
   }
   const captcha = puzzleSpec && !puzzleSpec.off ? createCaptcha({ spec: puzzleSpec, ledger, key: process.env[CAPTCHA_SECRET_NAME] || null }) : null;
   // Without a mailer login.email.start answers `internal` and creates no code; wallet login works.
-  const gateway = createGateway({ knownRoutes, trialCosts: config.first_chat === true ? routePrices : null, trialsPerDay: firstChatsPerDay(config), topup, pictures, dictation, captcha, search, reader, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
+  const gateway = createGateway({ knownRoutes, trialCosts: config.first_chat === true ? routePrices : null, trialsPerDay: firstChatsPerDay(config), topup, pictures, picturesOpen, dictation, captcha, search, reader, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
   // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
   const probeTimer = setInterval(() => {
     try {
@@ -476,6 +487,10 @@ async function boot() {
         if (!pictures) throw Object.assign(new Error('no pictures'), { code: 'no_pictures' });
         return pictures.admin(p);
       },
+      picturesOpen: (p) => {
+        if (!picturesOpen) throw Object.assign(new Error('no open pictures'), { code: 'no_pictures_open' });
+        return picturesOpen.admin(p);
+      },
       dictation: (p) => {
         if (!dictation) throw Object.assign(new Error('no dictation'), { code: 'no_dictation' });
         return dictation.admin(p);
@@ -491,7 +506,7 @@ async function boot() {
       ...recovery(null, () => ({ n: ledger.n, hash: ledger.committedHash })), // export default: the anchored head; recoveryInfo, snapshotList, snapshotExport (the rest refuse: not_in_maintenance)
       door: (p) => gateway.door(p.closed),
       handover: (p) => giver.admin(p), // R-U8
-      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: [pics?.providers, speech?.providers], nearRule, captchaOff: puzzleSpec?.off ?? null, reader }),
+      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: [pics?.providers, speech?.providers], nearRule, captchaOff: puzzleSpec?.off ?? null, picturesOpenOff: openSpec?.off ?? null, reader }),
       publishAcceptedList: (doc) => {
         // a failed write answers internal and the next boot loads the previous stored list (a lower version than
         // the one in memory now): republish after a write error

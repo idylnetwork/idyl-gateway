@@ -14,7 +14,7 @@ import { ERR, P, openEnvelope, plainError, signEvidence, settlementFields } from
 import { RequestFsm, S } from './state.js';
 import { pickRoute, publicCatalog, publicStatusOf, usesNativeTools, shownPrice, largestSide, priceOf, dearer, rateLimitedOnly, publicRouteId } from './routing.js';
 import { audioLength } from './audio-length.js';
-import { createCounters, createLogger, chatRefusal, OWN_REFUSALS } from './observe.js';
+import { createCounters, createLogger, chatRefusal, OWN_REFUSALS, PICTURE_OPEN_FAILURES } from './observe.js';
 import {
   REPLAY_WINDOW_MS,
   FIRST_TOKEN_TIMEOUT_MS,
@@ -176,13 +176,14 @@ function bounded(promiseFn, ms, signal) {
  * @param {object} [o.ownStore]  a second replay-store.js (own dir and budget): the gateway's own refusals, so a
  *                               refusal flood never evicts chat records
  * @param {object} [o.pictures]  pictures.js: protocol v0.21 op image; none → unknown_op
+ * @param {object} [o.picturesOpen]  pictures-open.js: the same op for an offering of the open way (v0.37); none → there is no such offering
  * @param {object} [o.dictation]  dictation.js: protocol v0.22 op transcribe; none → unknown_op
  * @param {object} [o.reader]   reader.js: protocol v0.36 op page.read; none → unknown_op
  * @param {string|null} [o.openConsentVersion] R-O4: the warning in force (open.js); null → no open offering can be used
  * @param {string|null} [o.openConsentOldest] a yes to a warning before this one counts no more; null → every yes counts
  * @param {object} [o.topup]     topup/topup.js: crypto top-ups (protocol v0.12); none → topup.networks says enabled false
  */
-export function createGateway({ keys, release, catalog, trialCosts = null, trialsPerDay = Infinity, knownRoutes = null, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, dictation = null, captcha = null, search = null, reader = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
+export function createGateway({ keys, release, catalog, trialCosts = null, trialsPerDay = Infinity, knownRoutes = null, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, picturesOpen = null, dictation = null, captcha = null, search = null, reader = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
     total: TOTAL_TIMEOUT_MS, // pictures only
@@ -585,9 +586,10 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     if (request.op === 'catalog') {
       const who = await catalogAccount(request.cred);
       const images = pictures ? await bounded(() => pictures.catalog(who.account), t.providerCall).catch(() => undefined) : undefined; // whatever is wrong with pictures: the models stay
+      const openWays = images && picturesOpen ? picturesOpen.catalog() : undefined; // the tool, its tiers and counts are those of `images`
       const speech = dictation ? await bounded(() => dictation.catalog(who.account), t.providerCall).catch(() => undefined) : undefined;
       const puzzles = captcha ? captcha.catalog(who.account) : undefined;
-      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}), ...(speech ? { dictation: speech } : {}), ...(puzzles ? { captcha: puzzles } : {}), ...(search ? { search: search.catalog } : {}), ...(reader ? { pages: true } : {}) });
+      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}), ...(openWays ? { images_open: openWays } : {}), ...(speech ? { dictation: speech } : {}), ...(puzzles ? { captcha: puzzles } : {}), ...(search ? { search: search.catalog } : {}), ...(reader ? { pages: true } : {}) });
     }
     if (request.op.startsWith('login.')) return loginOnce(ctx);
 
@@ -606,7 +608,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     if (request.op === 'page.read') return opRead(ctx, account);
 
     // a picture or a recording: { of: its module, run }, only in our own apps, never with an API key
-    const piece = { image: { of: pictures, run: runPicture }, transcribe: { of: dictation, run: runDictation }, captcha: { of: captcha, run: runCaptcha }, search: { of: search, run: runSearch } }[request.op] ?? null;
+    const piece = { image: picturesOpen?.wayOf(request.payload ?? {}) ? { of: picturesOpen, run: runOpenPicture } : { of: pictures, run: runPicture }, transcribe: { of: dictation, run: runDictation }, captcha: { of: captcha, run: runCaptcha }, search: { of: search, run: runSearch } }[request.op] ?? null;
     if (piece && account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
     if (piece && !piece.of) return refuseEarly(ctx, ERR.UNKNOWN_OP);
     if (!piece && request.op !== 'chat') return opOnce(ctx, account);
@@ -637,8 +639,9 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     }
     if (offering.min_grade === 'open') {
       if (P.requestProto(request) < P.OPEN_SINCE) return refuseEarly(ctx, ERR.BAD_REQUEST); // R-O12: to this client there is no such model
-      if (!saidYes(auth.open_consent)) return refuseEarly(ctx, ERR.CONSENT_REQUIRED);
-    }
+      // R-O4: the account's yes is one to models. A picture brings its own with every request, and neither counts for the other (R-PQ7b).
+      if (piece ? request.payload.open_yes !== true : !saidYes(auth.open_consent)) return refuseEarly(ctx, ERR.CONSENT_REQUIRED);
+    } else if (request.payload.open_yes !== undefined) return refuseEarly(ctx, ERR.BAD_REQUEST); // only a picture of the open way has it
 
     // R-G8: the same id while in flight → in progress (no await since the lookup and ownRefusal checks above)
     // (another account's id: bad_request, never revealed, as everywhere else)
@@ -1395,16 +1398,27 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     const turn = ownBlocked(account, request.issued_at) ? null : pictures.turn(account.id, { alone: payload.trial === true });
     try {
       if (!turn) return await refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
+      let own = null; // R-PQ12: a picture of the person, to be changed
+      if (payload.pictures) {
+        if (!pictures.spec.edits) return refuseEarly(ctx, ERR.NO_SIGHT);
+        try {
+          const [{ type, data }] = P.checkPictures(payload.pictures, { max: 1 });
+          own = { type, bytes: Buffer.from(data, 'base64') };
+        } catch {
+          return refuseEarly(ctx, ERR.PICTURE_REFUSED);
+        }
+      }
       if (!(await waitFor(ctx, () => turn.ready, until - performance.now()))) return await waitedInVain(ctx, account);
       let route;
       try {
-        route = await bounded(() => pictures.route(account), t.providerCall, ac.signal);
+        route = await bounded(() => pictures.route(account, { edit: own !== null }), t.providerCall, ac.signal);
       } catch {
         return refuseEarly(ctx, ERR.INTERNAL);
       }
       if (!route) return await refuseUnreserved(ctx, account, ERR.NO_ROUTE); // switched off, or not available now
       if (!(await provided(route))) return await waitedInVain(ctx, account, pictures.providers.retryAfterMs?.(route, account.id)); // R-N18
-      const { price_image, offering } = pictures.spec;
+      const { offering } = pictures.spec;
+      const { price_image } = own ? pictures.spec.edits : pictures.spec;
       if (payload.max_price !== undefined && price_image > payload.max_price) return refuseEarly(ctx, ERR.PRICE_CHANGED);
       try {
         const again = ledger.authenticate(request.cred); // G1 again, in the tick of the reservation (as a chat)
@@ -1416,7 +1430,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         counters.inc('draining_refused');
         return refuseEarly(ctx, ERR.ANCHOR);
       }
-      const sponsor = sponsorOf(ctx, [route.id]);
+      const sponsor = sponsorOf(ctx, [own ? pictures.spec.edits.cost_id : route.id]);
       if (!sponsor) return await refuseUnreserved(ctx, account, ERR.NO_FUNDS);
       const res = await reserve(ctx, account, { offering_id: offering.id, input_tokens: 0, max_tokens: P.PICTURE.UNITS, prices: { price_in: 0, price_out: price_image }, ...sponsor });
       if (!res) return;
@@ -1431,7 +1445,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       if (!enclave) return await refuseReserved(ctx, ERR.PROVIDER_CHECK);
 
       const from = pictures.providers;
-      Object.assign(ctx, { route, enclave, accountId: account.id, providerKeyId: from.keyIdFor(route, account.id) });
+      Object.assign(ctx, { route: own ? { ...route, grade: 'relay' } : route, enclave, accountId: account.id, providerKeyId: from.keyIdFor(route, account.id) });
       ctx.billed = NOTHING_BILLED; // until a picture is here: what internalEnd charges
       ledger.markForwarded(requestId, { route_id: route.id, provider: route.provider, provider_key_id: ctx.providerKeyId });
       ctx.forwarded = true;
@@ -1445,7 +1459,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         unbilled = false;
         code = null;
         firstTimer = setTimeout(() => abort(ERR.FIRST_TOKEN_TIMEOUT), t.firstToken);
-        const it = from.chat(route, { kind: 'image', prompt: payload.prompt, size: payload.size }, ac.signal, enclave, { account_id: account.id, key_id: ctx.providerKeyId ?? undefined, input_tokens: 0 })[Symbol.asyncIterator]();
+        const it = from.chat(route, { kind: 'image', prompt: payload.prompt, size: payload.size, ...(own ? { picture: own } : {}) }, ac.signal, enclave, { account_id: account.id, key_id: ctx.providerKeyId ?? undefined, input_tokens: 0 })[Symbol.asyncIterator]();
         try {
           for (;;) {
             let step;
@@ -1500,10 +1514,11 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       }
       // The picture is out, whole: it is paid. Its proof is the provider's signature, or missing when that never came.
       ctx.billed = { input_tokens: 0, output_tokens: P.PICTURE.UNITS };
+      // For a changed one that proof is the pinned channel, as for every relay answer of this kind.
       const proof = PROOFS.has(final?.proof) ? final.proof : 'missing';
-      const end = proof === 'valid' ? S.Settled : S.Unverified;
+      const end = proof === (own ? 'channel_only' : 'valid') ? S.Settled : S.Unverified;
       fsm.to(end);
-      if (!cut) pictureProof(route, proof);
+      if (!cut && !(own && end === S.Settled)) pictureProof(route, proof);
       const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, trialCost: sponsor.trial_cost, proof, outcome: end === S.Unverified ? 'unverified' : 'settled', provider_request_id: typeof final?.provider_request_id === 'string' ? final.provider_request_id : null });
       ctx.ledgerEnded = true;
       counters.inc('pictures_made');
@@ -1704,6 +1719,134 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       return answered(ctx, s, proof, buildEvidence(ctx, proof), null);
     } finally {
       leave?.(ended);
+      clearTimeout(totalTimer);
+      cutters.delete(abort);
+      sink.offClose?.(onClose);
+    }
+  }
+
+  /**
+   * One picture of the open way (protocol v0.37, R-PQ1, R-O5 to R-O10): a picture's admission, places and settlement, with these differences.
+   *   - No enclave, and the evidence says so (grade open, proof none). The person's yes is in the request (`open_yes`, looked at before this is called) and is
+   *     kept nowhere (R-PQ7b); for pictures of their own the request says it too (`own`, R-PQ3).
+   *   - What it costs is known when it is there: held is what is free up to the most it can cost (pictures-open.js), charged is what it cost. Words in place
+   *     of a picture are charged the same way (R-PQ10b), and the answer is the refusal `no_picture`; anything else without a picture is lost, and free.
+   *   - It never goes to the private way, nor one of those here: another way is another request of the client (R-PQ11).
+   *   - Signs of life while it waits. The order is made once (picture-service.js); only one the service did not take, and does not bill, is made anew.
+   */
+  async function runOpenPicture(ctx, account) {
+    const { fsm, out, sink, request, requestId } = ctx;
+    const { payload } = request;
+    ctx.refusals = 'picture_open_refused';
+    const way = picturesOpen.wayOf(payload);
+    const ac = new AbortController();
+    let cut = null;
+    let resting = false; // as in runPicture: refused unbilled, and it waits
+    const abort = (why) => {
+      if (why === 'client_disconnected' && ctx.forwarded && !resting) return;
+      cut ??= why;
+      ac.abort();
+    };
+    const until = performance.now() + t.pictureWait;
+    const onClose = () => abort('client_disconnected');
+    const totalTimer = setTimeout(() => abort(ERR.TOTAL_TIMEOUT), t.total);
+    let aliveTimer = null;
+    let broken = false;
+    cutters.set(abort, () => false); // as a picture: a cut could leave a paid one on our bill
+    sink.onClose(onClose);
+    out.onBroken = (why) => (why === 'internal' ? (broken = true) : abort('client_disconnected'));
+    const turn = ownBlocked(account, request.issued_at) ? null : picturesOpen.turn(account.id, { alone: payload.trial === true });
+    try {
+      if (!turn) {
+        ctx.retryAfterMs = picturesOpen.waitMs(account.id, way);
+        return await refuseUnreserved(ctx, account, ERR.RATE_LIMITED);
+      }
+      let own = [];
+      if (payload.pictures) {
+        if (!way.edits) return refuseEarly(ctx, ERR.NO_SIGHT);
+        if (payload.own !== true) return refuseEarly(ctx, ERR.CONSENT_REQUIRED);
+        try {
+          own = P.checkPictures(payload.pictures, { max: way.edits });
+        } catch {
+          return refuseEarly(ctx, ERR.PICTURE_REFUSED);
+        }
+      }
+      if (!(await waitFor(ctx, () => turn.ready, until - performance.now()))) return await waitedInVain(ctx, account);
+      const not = turn.takes(way);
+      if (not === 'waits') ctx.retryAfterMs = picturesOpen.waitMs(account.id, way);
+      if (not) return await refuseUnreserved(ctx, account, not === 'waits' ? ERR.RATE_LIMITED : ERR.NO_ROUTE);
+      if (payload.max_price !== undefined && way.price_most > payload.max_price) return refuseEarly(ctx, ERR.PRICE_CHANGED);
+      try {
+        await ledger.authenticate(request.cred); // G1 again, as a chat
+      } catch (e) {
+        return refuseEarly(ctx, PRE_LEDGER[e?.code] ?? ERR.AUTH);
+      }
+      if (shut()) {
+        counters.inc('draining_refused');
+        return refuseEarly(ctx, ERR.ANCHOR);
+      }
+      const sponsored = payload.trial === true;
+      if (sponsored && !(trialCosts && picturesOpen.free(way))) return await refuseUnreserved(ctx, account, ERR.NO_FUNDS); // R-PQ2b
+      const { piece_fit, ...hold } = picturesOpen.hold(way, turn.among());
+      turn.held();
+      const res = await reserve(ctx, account, { offering_id: way.offering.id, input_tokens: 0, ...hold, ...(sponsored ? { trial: true, trial_cost: way.most } : { piece_fit }) });
+      if (!res) return;
+      fsm.to(S.RouteCheck);
+      if (cut) return await refuseReserved(ctx, OWN_CUTS.has(cut) ? cut : ERR.INTERNAL);
+      const held = sponsored ? way.most : res.max_cost;
+      const id = way.offering.id;
+      Object.assign(ctx, { route: { id, provider: 'pictures', grade: 'open' }, routeAlias: id, accountId: account.id });
+      ctx.billed = NOTHING_BILLED; // until a picture is here: what internalEnd charges
+      ledger.markForwarded(requestId, { route_id: id, provider: 'pictures' });
+      ctx.forwarded = true;
+      fsm.to(S.Forwarding);
+      aliveTimer = setInterval(out.waiting, t.alive);
+      const order = { prompt: payload.prompt, size: payload.size, pictures: own };
+      let made = null;
+      let failed = null;
+      for (;;) {
+        failed = null;
+        try {
+          made = await picturesOpen.draw(way, order, ac.signal);
+          break;
+        } catch (e) {
+          const code = PICTURE_OPEN_FAILURES.includes(e?.code) ? e.code : 'failed';
+          failed = { code: code === 'empty' && !picturesOpen.isWords(way, e) ? 'lost' : code, unbilled: e?.unbilled === true, cost: e?.cost ?? way.most }; // R-PQ10b: words are paid only where they are billed as words
+          const why = picturesOpen.failed(way, failed.code, account.id);
+          if (why) alert(why);
+          counters.inc('picture_open_failure', failed.code);
+          const wait = Math.max(e?.retryAfterMs ?? 0, t.pictureAgain);
+          if (failed.code !== 'busy' || !failed.unbilled || cut || performance.now() + wait > until) break;
+          resting = true;
+          if (sink.closed) abort('client_disconnected');
+          const from = performance.now() + wait;
+          if (cut || !(await waitFor(ctx, () => performance.now() >= from, wait + 1_000)) || cut) break;
+          resting = false;
+        }
+      }
+      clearInterval(aliveTimer);
+      if (!made) {
+        const words = failed.code === 'empty'; // like a picture that came: whatever was cut in that moment
+        const why = words ? ERR.NO_PICTURE : OWN_CUTS.has(cut) ? cut : cut ? ERR.INTERNAL : { declined: ERR.CONTENT_REFUSED, busy: ERR.RATE_LIMITED, out: ERR.NO_ROUTE }[failed.code] ?? ERR.PROVIDER_REFUSED;
+        fsm.to(S.Refused);
+        const { units, piece_loss } = words && !sponsored ? picturesOpen.words(way, failed.cost, held) : { units: 0, piece_loss: 0 };
+        const s = await ledger.refuse({ request_id: requestId, reason: why, usage: { input_tokens: 0, output_tokens: Math.min(units, res.max_tokens) }, trialCost: failed.unbilled ? 0 : Math.min(failed.cost, way.most), piece_loss });
+        ctx.ledgerEnded = true;
+        return refusedAfterAdmission(ctx, why, s);
+      }
+      out.onFirstData = () => fsm.to(S.Streaming);
+      const { units, piece_loss } = picturesOpen.settle(way, made.cost, held, account.id);
+      for (const d of P.splitPicture(made.bytes)) out.data(d);
+      if (broken) throw new Error('picture frame'); // not delivered: internalEnd, no charge
+      ctx.billed = { input_tokens: 0, output_tokens: sponsored ? P.PICTURE.UNITS : Math.min(units, res.max_tokens) };
+      fsm.to(S.Settled);
+      const s = await ledger.settle({ request_id: requestId, usage: ctx.billed, trialCost: Math.min(made.cost ?? way.most, way.most), piece_loss, proof: 'none', outcome: 'settled', provider_request_id: null });
+      ctx.ledgerEnded = true;
+      counters.inc('pictures_open_made');
+      return answered(ctx, s, 'none', buildEvidence(ctx, 'none'), null);
+    } finally {
+      turn?.leave();
+      clearInterval(aliveTimer);
       clearTimeout(totalTimer);
       cutters.delete(abort);
       sink.offClose?.(onClose);
@@ -2838,7 +2981,8 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     stopProbes: () => gwProbe.stop(),
     /** Pictures: the check ahead of the first request (main.js timer; tests await it). */
     pictureTick: async () => {
-      if (!draining && !fenced) await pictures?.tick();
+      if (draining || fenced) return;
+      await Promise.all([pictures?.tick(), picturesOpen?.tick().then((alerts) => alerts.forEach(alert))]);
     },
     /** Dictation: the same for its two routes, and the try of a paused one. */
     dictationTick: async () => {
@@ -2855,6 +2999,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         cached_below_cost: catalog.cachedBelowCost?.length ?? 0,
         offerings_cost_unknown: catalog.costUnknown?.length ?? 0,
         ...(pictures ? { pictures: pictures.health() } : {}),
+        ...(picturesOpen ? { pictures_open: picturesOpen.health() } : {}),
         ...(dictation ? { dictation: dictation.health() } : {}),
         ...(captcha ? { captcha: captcha.health() } : {}),
         answer_ends: Object.fromEntries([...answerEnds].map(([id, n]) => [id, { ...n }])),

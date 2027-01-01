@@ -15,10 +15,11 @@ const ANSWER_MAX_BYTES = 256 * 1024;
 const tooMuch = () => Object.assign(new ProviderError('rejected', { input_tokens: 0, output_tokens: DICTATION.UNITS }), { recording: true });
 const FILE = Object.freeze({ 'audio/webm': 'audio.webm', 'audio/mp4': 'audio.mp4', 'audio/ogg': 'audio.ogg' });
 
-function form(model, { bytes, type }) {
+/** A multipart form: plain fields, then one file. A field's text cannot end its part: the boundary is random and new each time. */
+export function multipart(fields, { name, filename, type, bytes }) {
   const boundary = `idyl-${crypto.randomBytes(24).toString('hex')}`;
-  const field = (name, value) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
-  const head = `${field('model', model)}${field('response_format', 'json')}--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${FILE[type]}"\r\nContent-Type: ${type}\r\n\r\n`;
+  const field = ([k, value]) => `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${value}\r\n`;
+  const head = `${Object.entries(fields).map(field).join('')}--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${filename}"\r\nContent-Type: ${type}\r\n\r\n`;
   return { type: `multipart/form-data; boundary=${boundary}`, body: Buffer.concat([Buffer.from(head), bytes, Buffer.from(`\r\n--${boundary}--\r\n`)]) };
 }
 
@@ -28,7 +29,7 @@ function form(model, { bytes, type }) {
  */
 export async function* speechAt({ request, url, upstream, spki }, req, signal, { key, onResponse }) {
   if (!Buffer.isBuffer(req.audio?.bytes) || !Object.hasOwn(FILE, req.audio.type)) throw new ProviderError('rejected', NOTHING, 'field');
-  const { type, body } = form(upstream, req.audio);
+  const { type, body } = multipart({ model: upstream, response_format: 'json' }, { name: 'file', filename: FILE[req.audio.type], ...req.audio });
   const cut = { type: 'final', proof: PROOF.NONE_PARTIAL, provider_request_id: null };
   let res;
   try {

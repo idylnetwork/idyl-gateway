@@ -8,8 +8,7 @@
 //   { state: 'error',   code, message }        no answer (gateway not verified, unreachable, restarting): offer "Try again"
 // Loading = the promise is still pending. `message` is plain English, ready to show.
 // Money is integer USD micro-units (1_000_000 = $1), times are ms since 1970, both as the gateway gives them.
-import { PICTURE_NAME } from './pictures.js';
-import { refusalText } from './text.js';
+import { PICTURE_ROW, refusalText } from './text.js';
 import { modelName } from './model-info.js';
 
 export const USAGE_PAGE = 25;
@@ -82,13 +81,15 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     const m = mem;
     await ready();
     const cred = credential(); // the prices of the routes this account may use
-    const { offerings, images, dictation, search, pages } = await gateway.op('catalog', {}, cred ? { credential: cred } : {});
+    const { offerings, images, images_open: imagesOpen, dictation, search, pages } = await gateway.op('catalog', {}, cred ? { credential: cred } : {});
     m.models = new Map(offerings.map((o) => [o.id, modelName(o)]));
     m.images = images ?? null;
+    m.imagesOpen = (images && imagesOpen) ?? null;
     m.dictation = dictation ?? null;
     m.search = search ?? null;
     m.pages = pages === true;
-    if (images) m.models.set(images.offering, PICTURE_NAME);
+    if (images) m.models.set(images.offering, PICTURE_ROW.private);
+    for (const x of imagesOpen ?? []) m.models.set(x.offering, PICTURE_ROW.best);
     return offerings;
   });
 
@@ -168,11 +169,13 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
       if (!next || rows.length >= limit) break;
     }
     await known;
+    const pictureRow = (e) => (e.no_picture ? { model: PICTURE_ROW.none, no_picture: true, images: 0 } : e.images ? { model: m.models?.get(e.offering) ?? PICTURE_ROW.other, images: e.images }
+      : [m.images, ...(m.imagesOpen ?? [])].some((x) => x?.offering === e.offering) ? { images: 0 } : {}); // asked for, and none came
     if (rows.some((e) => e.api_key_id && !m.names.has(e.api_key_id))) await keys().catch(() => {}); // only the names are missing then
     return {
       requests: rows.map((e) => ({
         id: e.request_id, at: e.finished_at, model: m.models?.get(e.offering) ?? e.offering ?? 'Unknown model', tokens_in: e.tokens_in, tokens_cached: e.tokens_cached ?? 0, tokens_out: e.tokens_out,
-        ...(e.images ? { model: PICTURE_NAME, images: e.images } : {}), ...(e.offering === 'web-search' ? { model: 'Web search', searches: e.searches ?? 0 } : {}), ...(e.dictations ? { model: 'Dictation', dictations: e.dictations } : {}), charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending, api_key_id: e.api_key_id ?? null, ...(e.api_key_id ? { key_name: m.names.get(e.api_key_id) ?? e.api_key_id.slice(0, 8) } : {}),
+        ...pictureRow(e), ...(e.offering === 'web-search' ? { model: 'Web search', searches: e.searches ?? 0 } : {}), ...(e.dictations ? { model: 'Dictation', dictations: e.dictations } : {}), charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending, api_key_id: e.api_key_id ?? null, ...(e.api_key_id ? { key_name: m.names.get(e.api_key_id) ?? e.api_key_id.slice(0, 8) } : {}),
       })),
       cursor: next,
     };
@@ -187,6 +190,8 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
     catalog,
     /** The catalog's `images` as last read, or null: pictures are switched off. */
     images: () => mem.images ?? null,
+    /** The catalog's `images_open`, best first (R-PQ1), or null: there is one way to draw. */
+    imagesOpen: () => mem.imagesOpen ?? null,
     /** The catalog's `dictation` as last read, or null: switched off, or a gateway without it. */
     dictation: () => mem.dictation ?? null,
     /** The catalog's `search` as last read (R-WS1), or null: the same. */

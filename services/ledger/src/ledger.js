@@ -22,7 +22,7 @@ import { NO_CHARGES, addTotals, chargedOf, countCharge, heldOf, proveTotals, rec
 import { canonicalWithParts, changedAccounts, sealNote } from './snapshots.js';
 import { LedgerError, SimulatedCrash } from './errors.js';
 import { elsewhere, openReport, signReport } from './handover.js';
-import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, plausibleUsage, isCount, isAmount, inputBound, answerLength } from './money.js';
+import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, outputHeldBy, plausibleUsage, isCount, isAmount, inputBound, answerLength } from './money.js';
 import { isSightCount, setSightIn, sightAsAllIn, sightCharge, sightOffIn, switchOffAfterLoss } from './sight.js';
 import { trialOf, trialView, trialPrice, fitTrial, fitPiece, holdTrial, finishTrial, ratesOf, takeRates } from './trial.js';
 import * as B from './bonus.js';
@@ -123,7 +123,7 @@ export function emptyState() {
     refusals: {}, // request_id → refused-at-reserve record (R-B7), kept for the replay window only
     usage_totals: { n: 0, done: true, accounts: Object.create(null) }, // totals of the charged requests (usage-totals.js)
     // handed: { [writer_pub]: { at, until } }, only once a machine has handed the ledger over (handover.js); a reservation it held then has `with: writer_pub`
-    losses: [], // { request_id, offering_id, amount, out_of_range?, amount_exact? (decimal string), at }   (I4); of a request with pictures also { sight: true, route_id, account_id, seen? }
+    losses: [], // { request_id, offering_id, amount, out_of_range?, amount_exact? (decimal string), at }   (I4); of a request with pictures also { sight: true, route_id, account_id, seen? }; of a piece that cost us more than was held { piece: true }
   };
 }
 
@@ -867,8 +867,10 @@ export class Ledger {
   /**
    * `sight`: the request has pictures as input (R-V6): one yes, and nothing about them. `fit`: the answer may be shorter where the money ends (R-B3).
    * `trial` (R-FC2): paid by the allowance, at `supplier_prices`, or for a piece at `trial_cost`, the most it can cost.
+   * `piece_fit` (R-PQ10): { least, among }: a piece whose cost is known only afterwards. Held is what is free, of the account, its task and its key, up to
+   * `max_tokens` and never less than `least` (both in units); `among`: so many pieces of the account share what is free, this one with them.
    */
-  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null, sight = false, fit = null, trial = false, supplier_prices = null, trial_cost = null } = {}) {
+  async reserve({ request_id, account_id, api_key_id = null, offering_id, input_tokens, max_tokens, task_id = null, prices: admitted = null, sight = false, fit = null, piece_fit = null, trial = false, supplier_prices = null, trial_cost = null } = {}) {
     if (typeof request_id !== 'string' || !REQUEST_ID.test(request_id)) throw new LedgerError('bad_request', 'request_id');
     id32(account_id, 'account_id');
     if (api_key_id !== null) id32(api_key_id, 'api_key_id');
@@ -895,6 +897,7 @@ export class Ledger {
     const prices = offering ? { price_in: from.price_in, price_out: from.price_out, ...cachedPriceField(from) } : null;
     // R-B3: { least, usual, shared, places } (money.js answerLength; places: how many requests of an account can run at once): the answer may be shorter than max_tokens, down to `least`, if the money there is asks for it
     if (fit !== null && !isFit(fit)) throw new LedgerError('bad_request', 'fit');
+    if (piece_fit !== null && (!piece || trial || !isAmount(piece_fit.least) || piece_fit.least > maxTokens || !isAmount(piece_fit.among) || piece_fit.among > 1000)) throw new LedgerError('bad_request', 'piece_fit');
     let cost = 0;
     if (offering) {
       try {
@@ -928,6 +931,10 @@ export class Ledger {
         const room = roomFor(acct, task, keyLeft);
         maxTokens = answerLength(maxTokens, { room, prices, input_tokens, margin_permille: margin }, { ...fit, others: Math.max(0, fit.places - 1 - runningOf(s, account_id)) });
         cost = maxCost(prices, input_tokens, maxTokens, margin); // R-B1: held for exactly what goes upstream
+      }
+      if (piece_fit) {
+        maxTokens = Math.min(maxTokens, Math.max(piece_fit.least, outputHeldBy(Math.floor(roomFor(acct, task, keyLeft) / piece_fit.among), prices, input_tokens, margin)));
+        cost = maxCost(prices, input_tokens, maxTokens, margin);
       }
       let code = null;
       if ((trial && !sponsor) || acct.balance_usd_micro < cost) code = 'no_funds'; // G2 (quota is always 0: no subscription)
@@ -968,7 +975,7 @@ export class Ledger {
         price_out: prices.price_out,
         ...cachedPriceField(prices),
         margin_permille: margin,
-        ...(Object.hasOwn(PIECES, offering.kind ?? '') ? { [PIECES[offering.kind]]: 1 } : {}), // one picture or recording: 1M output units at price_out; all of it or nothing is charged
+        ...(Object.hasOwn(PIECES, offering.kind ?? '') ? { [PIECES[offering.kind]]: 1 } : {}), // one picture or recording: 1M output units at price_out; all of it or nothing is charged, but for one with a `piece_fit`: the units its cost comes to
         ...(sight ? { sight: true } : {}),
         started_at: this.now(),
         state: 'held',
@@ -1171,7 +1178,7 @@ export class Ledger {
     return { usage: used, usage_source, charge, loss, loss_exact: p.out_of_range ? (BigInt(p.exact) - BigInt(charge)).toString() : null };
   }
 
-  #closeReservation(request_id, { outcome, reason = null, forwarded, usage = null, trialLowerBound, trialUnbilled = false, trialWhole = false, trialCost, trialRan, estimate = null, proof = null, provider_request_id = null, sent = undefined }) {
+  #closeReservation(request_id, { outcome, reason = null, forwarded, usage = null, trialLowerBound, trialUnbilled = false, trialWhole = false, trialCost, trialRan, estimate = null, proof = null, provider_request_id = null, piece_loss = 0, sent = undefined }) {
     const j = sent === undefined ? this.journalFile.get(request_id) : sent; // `sent`: what another machine sent (takeReport)
     const { result, seq } = this.#mutate((s) => {
       const res = s.reservations[request_id];
@@ -1187,6 +1194,8 @@ export class Ledger {
       keyCharge(apiKeyOf(s, res.account_id, res.api_key_id), c.charge, this.now());
       if (c.loss > 0) this.#recordLoss(s, { request_id, offering_id: res.offering_id, loss: c.loss, loss_exact: c.loss_exact, margin_permille: res.margin_permille, price_in: res.price_in, input_tokens: res.input_tokens, sight: res.sight, route_id: j?.route_id ?? null, account_id: res.account_id });
       const sponsored = res.trial_hold ? finishTrial(acct, res, forwarded, usage, (e) => this.#emit(e), { outcome, proof, trialLowerBound, unbilled: trialUnbilled, whole: trialWhole, estimate, journalOut: j?.out_tokens, unseen: this.#unseen(j?.route_id, trialRan), piece: pieceOf(res) !== null, cost: trialCost }) : 0;
+      const beyond = pieceOf(res) && forwarded && isAmount(piece_loss) ? piece_loss : 0;
+      if (beyond) s.losses.push({ request_id, offering_id: res.offering_id, amount: beyond, piece: true, at: this.now() });
       const prid = provider_request_id ?? j?.provider_request_id ?? null;
       const rec = {
         request_id,
@@ -1198,10 +1207,10 @@ export class Ledger {
         provider: j?.provider ?? null,
         provider_key_id: j?.provider_key_id ?? null,
         provider_request_id: prid,
-        // a picture or a recording is no tokens: how many were made, and only when one was
+        // a picture or a recording is no tokens: how many were made, and only when one was. A refusal made none, also one that is paid (R-PQ10b)
         tokens_in: pieceOf(res) ? 0 : c.usage?.input_tokens ?? 0,
         tokens_out: pieceOf(res) ? 0 : c.usage?.output_tokens ?? 0,
-        ...(pieceOf(res) && c.usage?.output_tokens > 0 ? { [pieceOf(res)]: res[pieceOf(res)] } : {}),
+        ...(pieceOf(res) && outcome !== 'refused' && c.usage?.output_tokens > 0 ? { [pieceOf(res)]: res[pieceOf(res)] } : {}),
         ...(c.usage_source === 'provider' ? cachedField(c.usage) : {}),
         usage_source: c.usage_source,
         amount: c.charge,
@@ -1221,6 +1230,7 @@ export class Ledger {
       s.records[request_id] = rec;
       this.#count(s, rec, 0);
       if (prid && rec.provider) this.byProviderRequest.set(`${rec.provider}\n${prid}`, request_id);
+      if (beyond) this.#emit({ type: 'piece_loss', offering_id: res.offering_id, amount: beyond });
       return { rec, loss: c.loss };
     });
     return { ...result, seq };
@@ -1254,15 +1264,15 @@ export class Ledger {
     return settlementOf(this.committed.records[request_id]);
   }
 
-  /** trialCost: what of a sponsored piece was really ordered; trialWhole: a sponsored answer was read to its end though the person had left (R-FC4). R-B2 / R-B3 / R-K1: usage = provider usage or null; estimate = our own count. → R-B7 settlement content. */
-  settle({ request_id, usage = null, trialLowerBound, trialWhole, trialCost, estimate = null, proof, outcome = 'settled', provider_request_id = null } = {}) {
+  /** piece_loss: what a piece cost us beyond all that was held for it (R-PQ10), written down with it. trialCost: what of a sponsored piece was really ordered; trialWhole: a sponsored answer was read to its end though the person had left (R-FC4). R-B2 / R-B3 / R-K1: usage = provider usage or null; estimate = our own count. → R-B7 settlement content. */
+  settle({ request_id, usage = null, trialLowerBound, trialWhole, trialCost, estimate = null, proof, outcome = 'settled', provider_request_id = null, piece_loss = 0 } = {}) {
     if (!PROOFS.has(proof)) return Promise.reject(new LedgerError('bad_request', 'proof'));
-    return this.#end(request_id, { outcome: outcome === 'unverified' ? 'unverified' : 'settled', usage, trialLowerBound, trialWhole, trialCost, estimate, proof, provider_request_id });
+    return this.#end(request_id, { outcome: outcome === 'unverified' ? 'unverified' : 'settled', usage, trialLowerBound, trialWhole, trialCost, estimate, proof, provider_request_id, ...(piece_loss ? { piece_loss } : {}) });
   }
 
-  /** Refused: charge 0 unless forwarded; after forwarding, what the provider billed (R-B0). */
-  refuse({ request_id, reason = 'refused', usage = null, trialLowerBound, trialUnbilled = false, trialWhole, trialCost, estimate = null } = {}) {
-    return this.#end(request_id, { outcome: 'refused', reason: String(reason).slice(0, 64), usage, trialLowerBound, trialUnbilled, trialWhole, trialCost, estimate, proof: null });
+  /** Refused: charge 0 unless forwarded; after forwarding, what the provider billed (R-B0). piece_loss: as settle. */
+  refuse({ request_id, reason = 'refused', usage = null, trialLowerBound, trialUnbilled = false, trialWhole, trialCost, estimate = null, piece_loss = 0 } = {}) {
+    return this.#end(request_id, { outcome: 'refused', reason: String(reason).slice(0, 64), usage, trialLowerBound, trialUnbilled, trialWhole, trialCost, estimate, proof: null, ...(piece_loss ? { piece_loss } : {}) });
   }
 
   // ---------------------------------------------------------------- hand-over to the next machine (R-U8 to R-U11)
@@ -2190,6 +2200,23 @@ export class Ledger {
     return this.pictures();
   }
 
+  /** The operator's setting for the open way to draw (gateway, pictures-open.js, which checks every value), or null while never set (then it is off). */
+  picturesOpen() {
+    return structuredClone(this.committed.pictures_open ?? null);
+  }
+  async setPicturesOpen(setting) {
+    if (typeof setting?.on !== 'boolean') throw new LedgerError('bad_request', 'pictures_open');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const { seq } = this.#mutate((s) => { s.pictures_open = structuredClone(setting); });
+    await this.#anchored(seq);
+    return this.picturesOpen();
+  }
+  /** What pieces of these offerings cost us beyond their holds, since ever: { times, usd_micro }. */
+  pieceLosses(offerings) {
+    const of = this.committed.losses.filter((x) => x.piece && offerings.includes(x.offering_id));
+    return { times: of.length, usd_micro: of.reduce((n, x) => n + x.amount, 0) };
+  }
+
   /**
    * R-V6a, R-V15: null while this account (none: everybody) may send pictures on this route, else { at, why } (why: 'closed', never
    * opened; 'operator'; 'losses'). Read from both views: a loss or an `off` counts at once, an `on` only when it is anchored.
@@ -2803,7 +2830,7 @@ export class Ledger {
     return {
       entries: page.map((r) => ({
         request_id: r.request_id, offering_id: r.offering_id ?? null, started_at: r.started_at, finished_at: r.finished_at,
-        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, ...(r.images > 0 ? { images: r.images } : {}), ...(r.dictations > 0 ? { dictations: r.dictations } : {}), ...(r.captchas > 0 ? { captchas: r.captchas } : {}), ...(r.searches > 0 ? { searches: r.searches } : {}), amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
+        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, ...(r.images > 0 ? { images: r.images } : {}), ...(r.dictations > 0 ? { dictations: r.dictations } : {}), ...(r.captchas > 0 ? { captchas: r.captchas } : {}), ...(r.searches > 0 ? { searches: r.searches } : {}), ...(r.reason === 'no_picture' ? { no_picture: true } : {}), amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
         refund_pending: r.refund_rule === 'pending',
       })),
       next,

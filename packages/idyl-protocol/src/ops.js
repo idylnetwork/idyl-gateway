@@ -5,6 +5,7 @@ import { T, check } from './schema.js';
 import { ProtocolError } from './errors.js';
 import { LIMITS, PROTOCOL_MINOR } from './constants.js';
 import { PICTURE, PictureSize } from './pictures.js';
+import { SIGHT } from './sight.js';
 import { AUDIO_TYPES, DICTATION } from './dictation.js';
 import { CAPTCHA, CaptchaPayload } from './captcha.js';
 import { ERROR_REPORT } from './error-report.js';
@@ -13,6 +14,13 @@ import { ERROR_REPORT } from './error-report.js';
 const Recording = (v, p) => {
   if (typeof v === 'string' && v.length > Math.ceil(DICTATION.MAX_BYTES / 3) * 4) throw new ProtocolError('bad_request', `${p}: too long`);
   return T.b64()(v, p);
+};
+
+/** v0.37: the pictures an `image` request changes, as data URLs, bounded before anything reads them; what they are is checkPictures' to say. */
+const ToChange = (v, p) => {
+  T.arr(T.nonEmpty(Math.ceil(SIGHT.MAX_BYTES / 3) * 4 + 128), SIGHT.MAX_PICTURES)(v, p);
+  if (v.length === 0) throw new ProtocolError('bad_request', `${p}: none`);
+  return v;
 };
 
 const Message = T.obj({
@@ -91,7 +99,12 @@ export const OPS = Object.freeze({
   // v0.21: one picture from a prompt, for a signed-in person in IDYL's own apps (session only). Answered like a chat: the
   // picture as data frames (pictures.js), settlement, evidence. offering, size: the catalog's `images`. max_price: the
   // highest price for one picture the client accepts; dearer now: price_changed before admission, at no charge.
-  image: { payload: T.obj({ offering: T.nonEmpty(128), prompt: T.nonEmpty(PICTURE.PROMPT_MAX), size: PictureSize, task_id: T.opt(T.hex(16)), max_price: T.opt(T.int(0)), trial: Trial }) },
+  // v0.37: the offering is also the way: that of `images` (private) or one of `images_open` (R-PQ1); nothing sent for one ever goes the other. pictures: what
+  // is to be changed, only where the catalog says `edits`. own: the person said yes to their own picture going the open way (R-PQ3); without it a request
+  // with pictures is consent_required there. open_yes: the person's yes to the open way, with every picture that goes there (R-PQ7b), else consent_required; the
+  // account's yes to models (open.consent) counts for none of them, and neither does this one for a model. Only for `images_open`: elsewhere bad_request.
+  // max_price against `price_most` for `images_open`, against `edits.price_image` for a changed picture of `images`.
+  image: { payload: T.obj({ offering: T.nonEmpty(128), prompt: T.nonEmpty(PICTURE.PROMPT_MAX), size: PictureSize, pictures: T.opt(ToChange), own: T.opt(T.lit(true)), open_yes: T.opt(T.lit(true)), task_id: T.opt(T.hex(16)), max_price: T.opt(T.int(0)), trial: Trial }) },
   // v0.22: the text of one recording, for a signed-in person in IDYL's own apps (session only). Answered like a chat: one data
   // frame { text } (dictation.js), settlement, evidence. offering, limits: the catalog's `dictation`. max_price as for `image`.
   transcribe: { payload: T.obj({ offering: T.nonEmpty(128), audio: T.obj({ type: T.oneOf(...AUDIO_TYPES), data: Recording }), max_price: T.opt(T.int(0)), trial: Trial }) },
@@ -302,15 +315,38 @@ const OwnToken = T.obj({
 // v0.21: pictures, only while the operator has them switched on. price_image: USD micro for one picture. tiers: the models that get
 // the picture tool. per_answer, per_task: how many pictures one answer and one agent task may ask for; the app keeps to it.
 // available false: not now (unavailable_reason as for an offering). no_tool: offerings of those tiers that do not get the tool all the same.
+// v0.37 edits: this way changes pictures too: at most `max` of them, `max_bytes` together, no side longer than max_side; price_image: USD micro for one changed picture.
+const Edits = (more) => T.obj({ max: T.int(1, SIGHT.MAX_PICTURES), max_bytes: T.int(1, SIGHT.MAX_BYTES), max_side: T.int(1, SIGHT.MAX_SIDE), ...more });
 const ImagesShape = T.obj({
   offering: T.nonEmpty(128), price_image: T.int(1), sizes: T.arr(PictureSize, 16), tiers: T.arr(T.oneOf('standard', 'fast', 'unrestricted'), 3),
   per_answer: T.int(1, 16), per_task: T.int(1, 64), available: T.bool(), unavailable_reason: T.opt(T.oneOf(...UNAVAILABLE_REASONS)),
-  no_tool: T.opt(T.arr(T.nonEmpty(128), 64)),
+  no_tool: T.opt(T.arr(T.nonEmpty(128), 64)), edits: T.opt(Edits({ price_image: T.int(1) })),
 });
 const Images = (v, p) => {
   ImagesShape(v, p);
   if (v.sizes.length === 0) throw new ProtocolError('bad_request', `${p}.sizes: none`);
   if (v.unavailable_reason !== undefined && v.available) throw new ProtocolError('bad_request', `${p}.unavailable_reason: pictures are available`);
+  return v;
+};
+
+// v0.37 (R-PQ1): pictures drawn by a service that sees what is asked for (grade open), best first; missing while switched off. The tool, its tiers and counts are
+// those of `images`. price_image: what one usually costs; price_most: the most it can cost, and what is held where so much is free; the charge is in the
+// settlement. needs: this much must be free, of the balance and of a task's cap, else no_funds or agent_cap: the best way for somebody is the first entry that
+// is available and needs no more than there is. name: what a person reads, no name of a model.
+// sizes: the shape asked for, the pixels are read from the picture. trial: the free allowance may be used for it (payload trial: true).
+const ImagesOpenShape = T.arr(T.obj({
+  offering: T.nonEmpty(128), name: T.nonEmpty(64), price_image: T.int(1), price_most: T.int(1), needs: T.int(1), sizes: T.arr(PictureSize, 16),
+  edits: T.opt(Edits({})), trial: T.opt(T.lit(true)), available: T.bool(), unavailable_reason: T.opt(T.oneOf(...UNAVAILABLE_REASONS)),
+}), 8);
+const ImagesOpen = (v, p) => {
+  ImagesOpenShape(v, p);
+  if (v.length === 0 || new Set(v.map((x) => x.offering)).size !== v.length) throw new ProtocolError('bad_request', `${p}: none, or one twice`);
+  for (const [i, x] of v.entries()) {
+    if (x.sizes.length === 0) throw new ProtocolError('bad_request', `${p}[${i}].sizes: none`);
+    if (x.price_most < x.price_image) throw new ProtocolError('bad_request', `${p}[${i}].price_most: below price_image`);
+    if (x.needs > x.price_most) throw new ProtocolError('bad_request', `${p}[${i}].needs: above price_most`);
+    if (x.unavailable_reason !== undefined && x.available) throw new ProtocolError('bad_request', `${p}[${i}].unavailable_reason: it is available`);
+  }
   return v;
 };
 
@@ -355,7 +391,7 @@ const OpenConsent = (v, p) => {
 
 /** Result shapes ('result' frame d). */
 export const RESULTS = Object.freeze({
-  catalog: T.obj({ offerings: T.arr(Offering, 1024), images: T.opt(Images), dictation: T.opt(Dictation), captcha: T.opt(Captcha), search: T.opt(T.obj({ offering: T.nonEmpty(128), price: T.int(1) })),
+  catalog: T.obj({ offerings: T.arr(Offering, 1024), images: T.opt(Images), images_open: T.opt(ImagesOpen), dictation: T.opt(Dictation), captcha: T.opt(Captcha), search: T.opt(T.obj({ offering: T.nonEmpty(128), price: T.int(1) })),
     pages: T.opt(T.lit(true)) }), // v0.36: this gateway reads web pages (op page.read)
   // owed_usd_micro (v0.12): how far below zero the balance is, only when it is (a top-up was taken back); the balance then reads 0.
   account: T.obj({ account_id: T.nonEmpty(128), balance_usd_micro: T.int(0), owed_usd_micro: T.opt(T.int(1)), quota_tokens_left: T.int(0), login_methods: T.arr(T.oneOf(...LOGIN_METHODS), 4), blocked_providers: T.arr(T.str(64), 16), terms: T.opt(T.obj({ version: TermsVersion, sign_in: T.bool(), top_up: T.bool() })), usage: T.opt(AccountUsage),
@@ -396,6 +432,7 @@ export const RESULTS = Object.freeze({
       api_key_id: T.opt(T.nullable(T.hex(16))), // v0.14: null = a signed-in app or web page
       tokens_cached: T.opt(T.int(0)), // v0.13: the part of tokens_in charged at the cached price (price_cached)
       images: T.opt(T.int(1)), // v0.21: pictures made; tokens are then 0
+      no_picture: T.opt(T.lit(true)), // v0.37 (R-PQ10b): asked for a picture, answered in words: outcome `refused`, no `images`, tokens 0, and `charge` is what the words cost
       dictations: T.opt(T.int(1)), // v0.22: recordings turned into text; tokens are then 0
       searches: T.opt(T.int(1)), // v0.32: web searches with results
       captchas: T.opt(T.int(1)), // v0.27: captchas solved; tokens are then 0
@@ -498,8 +535,8 @@ export const RESULT_FIELDS_SINCE = Object.freeze({
   account: [{ path: ['owed_usd_micro'], since: 12 }, { path: ['terms'], since: 15 }, { path: ['usage'], since: 18 }, { path: ['open_consent'], since: 23 }, { path: ['trial', 'covers', 'searches'], since: 35 }, { path: ['trial', 'covers'], since: 31 }, { path: ['trial'], since: 29 }],
   'login.methods': [{ path: ['terms_version'], since: 15 }],
   'credits.list': [{ path: ['credits', '*', 'taken_back'], since: 12 }, { path: ['credits', '*', 'bonus'], since: 20 }],
-  catalog: [{ path: ['pages'], since: 36 }, { path: ['captcha', 'capped'], since: 34 }, { path: ['search'], since: 32 }, { path: ['offerings', '*', 'sees'], since: 25 }, ...CAPTCHA.KINDS_28.map((k) => ({ path: ['captcha', 'price', k], since: 28 })), { path: ['captcha'], since: 27 }, { path: ['dictation'], since: 22 }, { path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
-  'usage.list': [{ path: ['entries', '*', 'searches'], since: 32 }, { path: ['entries', '*', 'captchas'], since: 27 }, { path: ['entries', '*', 'dictations'], since: 22 }, { path: ['entries', '*', 'images'], since: 21 }, { path: ['entries', '*', 'tokens_cached'], since: 13 }, { path: ['entries', '*', 'api_key_id'], since: 14 }],
+  catalog: [{ path: ['images', 'edits'], since: 37 }, { path: ['images_open'], since: 37 }, { path: ['pages'], since: 36 }, { path: ['captcha', 'capped'], since: 34 }, { path: ['search'], since: 32 }, { path: ['offerings', '*', 'sees'], since: 25 }, ...CAPTCHA.KINDS_28.map((k) => ({ path: ['captcha', 'price', k], since: 28 })), { path: ['captcha'], since: 27 }, { path: ['dictation'], since: 22 }, { path: ['images'], since: 21 }, { path: ['offerings', '*', 'unavailable_reason'], since: 16 }, { path: ['offerings', '*', 'tools_mode'], since: 4 }, { path: ['offerings', '*', 'routes'], since: 4 }, { path: ['offerings', '*', 'reasoning_effort'], since: 5 }, { path: ['offerings', '*', 'context_window'], since: 6 }, { path: ['offerings', '*', 'reasoning_efforts'], since: 8 }, { path: ['offerings', '*', 'price_cached'], since: 13 }, { path: ['offerings', '*', 'route_params'], since: 14 }],
+  'usage.list': [{ path: ['entries', '*', 'no_picture'], since: 37 }, { path: ['entries', '*', 'searches'], since: 32 }, { path: ['entries', '*', 'captchas'], since: 27 }, { path: ['entries', '*', 'dictations'], since: 22 }, { path: ['entries', '*', 'images'], since: 21 }, { path: ['entries', '*', 'tokens_cached'], since: 13 }, { path: ['entries', '*', 'api_key_id'], since: 14 }],
   'topup.networks': [{ path: ['before_final_usd_micro'], since: 17 }, { path: ['account_day_usd_micro'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'price'], since: 17 }, { path: ['networks', '*', 'assets', '*', 'own'], since: 20 }],
   'topup.address': [{ path: ['day'], since: 17 }],
   'topup.deposits': [{ path: ['deposits', '*', 'final'], since: 17 }, { path: ['deposits', '*', 'waits_final'], since: 17 }, { path: ['deposits', '*', 'bonus_usd_micro'], since: 20 }],

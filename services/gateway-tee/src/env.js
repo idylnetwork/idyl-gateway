@@ -39,7 +39,8 @@ export const ALERT_SECRET_NAME = 'IDYL_ALERT_WEBHOOK';
  * encrypted CVM secret (and IDYL's private release tooling), never in code or the measured config. JSON, one line: a
  * map of route id to { in_usd_micro_per_m, out_usd_micro_per_m, cached_in_usd_micro_per_m? } (micro-USD per 1M tokens, the catalog's unit).
  * What is sold by the piece stands there too, out_usd_micro_per_m for one: the route ids of pictures and dictation, `captcha:<kind>`, `search`
- * (one that found something). Without it a piece is not in the free allowance (first-chat.js).
+ * (one that found something). Without it a piece is not in the free allowance (first-chat.js). An offering of the open way to draw
+ * (pictures-open.js) stands there with both: out_usd_micro_per_m for one as a rule, in_usd_micro_per_m for the most one can cost.
  * Required: missing → boot_refused provider_prices_missing, malformed → provider_prices_bad (providerPricesOf). The
  * values are commercial: never logged, never in health or an error message.
  */
@@ -55,7 +56,10 @@ export const TOPUP_SECRET_NAME = 'IDYL_TOPUP_KEY';
 export const SEARCH_SECRET_NAME = 'IDYL_SEARCH_KEY';
 export const CAPTCHA_SECRET_NAME = 'IDYL_CAPTCHA_KEY';
 
-export const SECRET_NAMES = Object.freeze([...PROVIDER_SECRET_NAMES, ADMIN_SECRET_NAME, ...PROBE_SECRET_NAMES, ...BILLING_SECRET_NAMES, ALERT_SECRET_NAME, PRICES_SECRET_NAME, MAIL_SECRET_NAME, TOPUP_SECRET_NAME, CAPTCHA_SECRET_NAME, SEARCH_SECRET_NAME]);
+/** The key of the service that draws for the open way (picture-service.js). Unset or '' → there is no open way, whatever the config says. */
+export const PICTURES_SECRET_NAME = 'IDYL_PICTURES_KEY';
+
+export const SECRET_NAMES = Object.freeze([...PROVIDER_SECRET_NAMES, ADMIN_SECRET_NAME, ...PROBE_SECRET_NAMES, ...BILLING_SECRET_NAMES, ALERT_SECRET_NAME, PRICES_SECRET_NAME, MAIL_SECRET_NAME, TOPUP_SECRET_NAME, CAPTCHA_SECRET_NAME, SEARCH_SECRET_NAME, PICTURES_SECRET_NAME]);
 
 /**
  * The one non-secret env value, set LITERALLY in the measured compose (`- IDYL_ENV=production`, never `${IDYL_ENV}`: a
@@ -195,7 +199,7 @@ export function validateEnv(env) {
     const keys = String(env[name]).split(',');
     if (!keys.every((k) => KEY_RE.test(k)) || new Set(keys).size !== keys.length || keys.some((k) => poolKeys.has(k))) bad.push(name); // never a pool key (provider-tee)
   }
-  for (const name of [...BILLING_SECRET_NAMES, MAIL_SECRET_NAME, TOPUP_SECRET_NAME, CAPTCHA_SECRET_NAME, SEARCH_SECRET_NAME]) if (name in env && env[name] !== '' && !KEY_RE.test(String(env[name]))) bad.push(name);
+  for (const name of [...BILLING_SECRET_NAMES, MAIL_SECRET_NAME, TOPUP_SECRET_NAME, CAPTCHA_SECRET_NAME, SEARCH_SECRET_NAME, PICTURES_SECRET_NAME]) if (name in env && env[name] !== '' && !KEY_RE.test(String(env[name]))) bad.push(name);
   if (!alertWebhookOk(env[ALERT_SECRET_NAME])) bad.push(ALERT_SECRET_NAME);
   if (bad.length) throw new BootRefused('bad secret', bad);
   return pools;

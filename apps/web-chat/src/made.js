@@ -2,7 +2,7 @@
 // name and plain content; this page makes the file from them at each download (make-word.js, make-sheet.js, make-pdf.js). Nothing of it goes to the
 // gateway beside the model's own answer, and what is kept is what the model wrote, in the answer itself: { id, name, content, at, startedAt, cut }.
 import { cleanName, TEXT_EXTENSIONS, TEXT_NAMES } from '../../../packages/idyl-files/src/kinds.js';
-import { csvFile, sheetFile } from './make-sheet.js';
+import { csvFile, sheetFile, textInSums } from './make-sheet.js';
 import { wordFile } from './make-word.js';
 
 export const FILE_TOOL = 'make_file';
@@ -79,8 +79,12 @@ export const FILE_RESULT = Object.freeze({
   again: 'You have made this file already: the user has it.',
   bad_call: 'Not made: the call needs "name" and "content", both text, and the content cannot be empty.',
   kind: 'Not made: a file with this ending cannot be made here. Possible are .docx, .pdf, .xlsx, .csv and every text format.',
+  /** Once in an answer: then the file is made as it is written. */
+  numbers: (cells) => `Not made yet: a formula counts with cells that stay text and would be left out, because ${cells.map((c) => `"${c}"`).join(', ')} can be read in two ways. Call it again with the whole file and every number plain, such as 1234.5: no thousands separator and no currency sign in the cell; put the currency into the column's head.`,
   json: (why) => `Not made: the content is not valid JSON (${why}). Call it again with valid JSON.`,
 });
+/** Cells that a formula of it would leave out, at most three (make-sheet.js). */
+export const leftOut = (file) => (kindOf(file.name) === 'sheet' ? textInSums(contentOf(file)) : []);
 /** What stops this file, in words for the model; null: nothing. */
 export function whyNot(file) {
   if (!kindOf(file.name)) return FILE_RESULT.kind;

@@ -70,7 +70,7 @@ export const ERROR_CODES = Object.freeze({
   terms_required: { where: 'gateway', retry: 'ask', rule: 'terms.accept with where top_up, then ask again' },
   // v0.23 (R-O4): the model's provider reads the text, and this account has not said yes to that;
   // before admission, nothing sent. consent_not_current: the yes named another version of the text than the one in force.
-  consent_required: { where: 'gateway', retry: 'ask', rule: 'R-O4 (show the warning, then open.consent)' },
+  consent_required: { where: 'gateway', retry: 'ask', rule: 'R-O4 (show the warning, then open.consent); a picture of `images_open`: R-PQ7b (ask, then send open_yes)' },
   consent_not_current: { where: 'gateway', retry: 'ask', rule: 'R-O4 (read `account` again for the version in force)' },
   // v0.25 (pictures as input), both before admission, nothing held or sent. The frame has only the code: a client that wants to
   // say which picture and why runs checkSight itself before it sends.
@@ -86,6 +86,11 @@ export const ERROR_CODES = Object.freeze({
   // v0.27, captcha only, charge 0: the captcha service could not solve it (2captcha's ERROR_CAPTCHA_UNSOLVABLE, refunded
   // to us). The person may try again; nothing was charged.
   captcha_unsolvable: { where: 'gateway', retry: 'ask', rule: 'R-CP7 (a failed captcha is free)' },
+  // v0.37, pictures of an `images_open` offering only, charge 0: the service declined what was asked for. The client may ask the private way.
+  content_refused: { where: 'gateway', retry: 'ask', rule: 'R-PQ11 (after admission; never sent on to another way by the gateway)' },
+  // The same, but paid: the model there answered in words and drew nothing. The settlement has what that cost, far less than a picture, or 0 in the free
+  // allowance. Asked the same way again it does the same.
+  no_picture: { where: 'gateway', retry: 'ask', rule: 'R-PQ10b (after admission; charged what the words cost)' },
   // v0.24: what ended an answer that had begun (none_partial). gateway_update can also come before its first token.
   provider_silent: { where: 'gateway', retry: 'new_id', rule: 'R-B3 (nothing came from the provider for 5 minutes; answer cut)' },
   gateway_update: { where: 'gateway', retry: 'new_id', rule: 'section 4 Draining (the gateway is replaced; an answer still running at the end of the time for it is cut)' },
@@ -119,6 +124,8 @@ export const ERROR_CODES_SINCE = Object.freeze({
   audio_unreadable: { since: 22, fallback: 'provider_refused' }, // only op transcribe answers these two, which v0.22 brought
   nothing_heard: { since: 22, fallback: 'provider_refused' },
   captcha_unsolvable: { since: 27, fallback: 'provider_refused' }, // only op captcha answers it (v0.27)
+  content_refused: { since: 37, fallback: 'provider_refused' }, // an older client cannot name such an offering at all
+  no_picture: { since: 37, fallback: 'provider_refused' },
   consent_required: { since: 23, fallback: 'bad_request' }, // an older client cannot name such an offering at all
   consent_not_current: { since: 23, fallback: 'bad_request' },
   provider_silent: { since: 24, fallback: 'provider_error' }, // what older clients were sent for it

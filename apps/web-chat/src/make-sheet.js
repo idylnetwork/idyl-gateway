@@ -268,7 +268,7 @@ export function cellOf(v, signs = {}, plain = false) {
   const digits = t.replace(/\D/g, '');
   const sure = plain && /^-?\d+(?:\.\d+)?$/.test(t);
   if (digits.length > 15 || /^[+-]?0\d/.test(t) || /^\+\d{7,}$/.test(t) || /[a-z(]/i.test(t.replace(/\s?[ap]\.?m\.?$/i, '').replace(/(\d)T(\d)/, '$1$2'))) return text; // more digits than a number holds, "007", a telephone number, 1e5, (3)
-  if (!sure && canBeEither(v, signs) && [...signs.unsure ?? [], ...signs.unsureDates ?? []].length) return text;
+  if (!sure && canBeEither(v, signs) && [...signs.unsure ?? [], ...signs.unsureDates ?? []].length) return { text: v, either: true };
   const n = numberOf(t, signs);
   if (n !== null) {
     const apart = /^\D*\d{1,3}(?:[.,\s'\u2019]\d{3})+(?:[.,]\d*)?\D*$/.test(t) && Math.abs(n) >= 1000;
@@ -286,6 +286,38 @@ export function cellOf(v, signs = {}, plain = false) {
   const day = new Date(d.x).getUTCDate();
   const order = first.length === 4 ? ['yyyy', 'mm', 'dd'] : Number(first) === day && (Number(m[3]) !== day || signs.dayFirst || sign === '.') ? ['dd', 'mm', 'yyyy'] : ['mm', 'dd', 'yyyy'];
   return { n: (d.x - Date.UTC(1899, 11, 30)) / DAY, format: `${order.join(sign === '/' ? '\\/' : sign)}${d.to - d.x === DAY ? '' : ` hh:mm${withSeconds ? ':ss' : ''}`}` };
+}
+
+/** Formulas that reckon with their cells: one that only counts or looks something up is as well with text. */
+const RECKONS = /\b(?:SUM|AVERAGE|MIN|MAX|MEDIAN|PRODUCT|STDEV|VAR|LARGE|SMALL|ROUND)[\w.]*\s*\(|[-+*/^]/i;
+/** The cells of a formula: B2, $B$2:$C$9, B:B, Plan!B2:B9, 'Plan 2026'!B2 */
+const CELLS = /(?:(?:'((?:[^']|'')+)'|(?<![\p{L}\p{N}_.])([\p{L}_][\p{L}\p{N}_.]*))!)?(?<![\w.$:])\$?([A-Z]{1,3})\$?(\d+)?(?::\$?([A-Z]{1,3})\$?(\d+)?)?(?![\w.(!])/giu;
+/** Cells that a formula reckons with although they stay text, as "$1,234" where nothing tells a thousand from one and a bit: Excel's SUM passes over them (R-MF5). At most three, as they are written. */
+export function textInSums(content) {
+  const sheets = sheetsOf(content);
+  const names = sheetNames(sheets);
+  const open = sheets.map(({ rows }) => { // of each sheet: column → [row, text] of such cells
+    const signs = signsOf();
+    rows.slice(1).forEach((r) => signs.row(r));
+    const { signs: known = {} } = signs.told();
+    const by = new Map();
+    rows.forEach((r, y) => y && r.forEach((v, x) => { if (cellOf(v, known[x], true).either && numberOf(v, known[x]) !== null) by.set(x + 1, [...by.get(x + 1) ?? [], [y + 1, v]].slice(0, 100)); }));
+    return by;
+  });
+  if (!open.some((by) => by.size)) return [];
+  for (const [i, { rows }] of sheets.entries()) {
+    for (const v of rows.flat()) {
+      if (!v.startsWith('=') || !RECKONS.test(v) || !readFormula(v, names)) continue;
+      for (const [, quoted, bare, a, from, b = a, to] of v.replace(/"(?:[^"]|"")*"/g, '""').matchAll(CELLS)) {
+        const sheet = quoted ?? bare;
+        const by = open[sheet === undefined ? i : names.findIndex((n) => n.toLowerCase() === sheet.replaceAll("''", "'").toLowerCase())];
+        const [first, last] = [from ? Number(from) : 1, to ? Number(to) : from && b === a ? Number(from) : ROWS];
+        const found = [...by ?? []].filter(([x]) => x >= columnOf(a) && x <= columnOf(b)).flatMap(([, all]) => all.filter(([y]) => y >= first && y <= last).map(([, text]) => text.trim()));
+        if (found.length) return found.slice(0, 3);
+      }
+    }
+  }
+  return [];
 }
 
 // ---- .xlsx ------------------------------------------------------------------------------------------------------

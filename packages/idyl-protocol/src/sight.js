@@ -218,6 +218,22 @@ export function checkSight(messages) {
   return out;
 }
 
+/**
+ * v0.37: the pictures of an `image` request (data URLs) in their order: [{ type, width, height, data }], data: the base64 of the file. By the
+ * rules of a picture in a chat (readPart). Throws picture_refused with `param` and `why`; `max`: how many this way takes.
+ */
+export function checkPictures(urls, { max = SIGHT.MAX_PICTURES } = {}) {
+  let left = SIGHT.MAX_BYTES;
+  return urls.map((url, i) => {
+    const refuse = (why) => { throw new ProtocolError('picture_refused', WHY[why], { param: `pictures[${i}]`, why }); };
+    if (i >= max) refuse('count');
+    const found = readPart({ type: 'image_url', image_url: { url } }, left);
+    if (typeof found === 'string') refuse(found);
+    left -= found.size;
+    return { type: found.type, width: found.width, height: found.height, data: url.slice(url.indexOf(',') + 1) };
+  });
+}
+
 /** The part as it is sent on: with the type of its bytes, and nothing beside the picture. `found`: its row of checkSight. */
 export function sightPart(messages, found) {
   const { url } = messages[found.message].content[found.part].image_url;

@@ -10,9 +10,10 @@ export const PICTURE = Object.freeze({
   UNITS: 1_000_000,
   /** Longest prompt, UTF-16 units. */
   PROMPT_MAX: 4000,
-  /** Largest picture, and its longest side. */
+  /** Largest picture, and its longest side. MADE_SIDE: of one that is received; the open way may make a larger one than was asked for (v0.37). */
   MAX_BYTES: 6 * 1024 * 1024,
   MAX_SIDE: 2048,
+  MADE_SIDE: 4096,
   /** Raw bytes of one part: a multiple of 3 (no padding inside), its base64 fits one frame. */
   PART_BYTES: 144 * 1024,
 });
@@ -56,18 +57,18 @@ export function createPictureAssembler() {
     end() {
       if (of === null || parts.length !== of) bad('parts missing');
       const bytes = Buffer.concat(parts);
-      const info = pictureInfo(bytes);
+      const info = pictureInfo(bytes, PICTURE.MADE_SIDE);
       if (!info) bad('not a picture');
       return { bytes, ...info };
     },
   };
 }
 
-/** { type: 'image/jpeg' | 'image/png' | 'image/webp', width, height } read from the bytes, or null for anything else. */
-export function pictureInfo(bytes) {
+/** { type: 'image/jpeg' | 'image/png' | 'image/webp', width, height } read from the bytes, or null for anything else and for a side longer than `most`. */
+export function pictureInfo(bytes, most = PICTURE.MAX_SIDE) {
   const b = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const found = b.length < 32 ? null : png(b) ?? jpeg(b) ?? webp(b);
-  return found && found.width >= 1 && found.height >= 1 && found.width <= PICTURE.MAX_SIDE && found.height <= PICTURE.MAX_SIDE ? found : null;
+  return found && found.width >= 1 && found.height >= 1 && found.width <= most && found.height <= most ? found : null;
 }
 const ascii = (b, at, s) => [...s].every((c, i) => b[at + i] === c.charCodeAt(0));
 function png(b) {

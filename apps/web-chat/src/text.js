@@ -1,5 +1,6 @@
 // Words the web chat shows. Gateway-check and refusal texts follow Desktop's (apps/desktop/src/main/pilot/text.js) so
 // both say the same thing for the same code. Public text: names no provider, host or person (R13, R16).
+import { fmtMicro } from './dom.js';
 import { isOpen, SECTIONS, OPEN_WARNING, OPEN_LABEL, OPEN_STOPPED, OPEN_ASK_FIRST } from './model-info.js';
 
 // R-K2: the browser checks the gateway's signed evidence for each answer but does not re-check the provider's
@@ -66,6 +67,7 @@ export const REFUSAL_TEXT = Object.freeze({
   request_not_sent: 'IDYL can’t pass this conversation on to this model, so nothing was sent. You were not charged. Pick another model to go on, or start a new conversation.',
   too_long: 'This conversation is too long for this model, so it was not answered. You were not charged. Pick a model with a larger context window, or start a new conversation.',
   consent_required: OPEN_ASK_FIRST,
+  not_chosen: 'You closed the question how it should be drawn, so there is no picture.',
   consent_not_current: 'The question about models that are not private has changed. Reload the page to see it.',
   rate_limited: 'Too many requests right now, so this message was not answered. You were not charged. Send it again in a moment.',
   first_token_timeout: 'The model did not start answering in time.',
@@ -133,6 +135,34 @@ export const DICTATION_PRICE = (line) => `Dictation: ${line}`;
 
 /** Pictures in an answer (pictures.js). */
 export const PICTURES_NOTE = (price, n) => `Every chat model can create a picture when you ask for one: ${price} each, at most ${n} in one answer. Pictures are kept with their conversation, in this browser only.`;
+/** The same where there are two ways to draw (R-PQ1); best: "about $0.05". */
+export const PICTURES_NOTE_WAYS = (best, price, n) => `Every chat model can create a picture when you ask for one: ${best} in best quality, ${price} private, at most ${n} in one answer. Pictures are kept with their conversation, in this browser only.`;
+/** What IDYL itself keeps of what the open way is sent: in the window, in Settings and at the picture (2027-01-01). The only place for it. */
+export const NOT_RECORDED = Object.freeze({ request: 'IDYL does not record it.', picture: 'IDYL does not store it.', both: 'IDYL records neither.' });
+/** The two ways to draw in Settings (R-PQ5): one line, its choices (picture-way.js SETTINGS), and what stands under it. */
+export const PICTURE_WAYS = Object.freeze({
+  title: 'Pictures',
+  of: Object.freeze({ ask: 'Ask', best: 'Best quality', mixed: 'Best quality, my own pictures private', private: 'Private' }),
+  note: `Best quality costs more and is not private: the picture service sees what is asked for and keeps a record of it. If one of your own pictures is used there, it keeps that for up to 30 days. ${NOT_RECORDED.both} “Ask” asks you until your answers settle it.`,
+});
+/** The picture model where there are two ways: its name in the list, its prices there, and the heading it stands under. */
+export const PICTURES_NAME = 'Pictures';
+export const PICTURE_PRICES = (best, price) => [best && `${best} in best quality`, `${price} private`].filter(Boolean).join(' · ');
+export const PICTURE_PART = Object.freeze({ title: 'Image generation', tag: 'You choose', note: 'In best quality, which is not private, or privately. Your message is the prompt, the answer is one picture.' });
+/** A picture among the charges, by the way that drew it; other: an offering that this page does not know now; none: words came back instead, and are paid (R-PQ10b). No model is named (R-PQ1a). */
+export const PICTURE_ROW = Object.freeze({ private: 'Private picture', best: 'Best quality picture', other: 'Picture', none: 'Best quality, no picture' });
+/** At a picture that a service drew which is not private (R-PQ9). */
+export const PICTURE_OPEN = Object.freeze({ text: 'Not private', tip: `Drawn by a service that is not private: it saw this request and keeps a record of it. ${NOT_RECORDED.request}` });
+/** R-PQ11: why a picture was drawn privately although best quality was chosen. */
+export const DRAWN_PRIVATELY = Object.freeze({
+  declined: 'Best quality declined this request, so it was drawn privately.',
+  funds: 'Best quality needs a higher balance, so it was drawn privately.',
+  trial: 'Your free trial does not cover best quality here, so it was drawn privately.',
+  down: 'Best quality was not available, so it was drawn privately.',
+});
+export const privatelyText = (p) => (p.instead ? DRAWN_PRIVATELY[p.instead === 'funds' && p.trial ? 'trial' : p.instead] ?? DRAWN_PRIVATELY.down : null);
+/** The answer waits while the question about the way is open. */
+export const CHOOSING = 'Waiting for your choice';
 export const PICTURES_AWAY = 'Pictures are not available right now.';
 /** The picture model, picked in the model list. */
 export const PICTURE_GROUP = Object.freeze({ title: 'Image generation', note: 'Your message is the prompt, the answer is one picture.' });
@@ -140,12 +170,20 @@ export const PICTURE_EMPTY = 'Describe a picture. Each message makes one new pic
 export const PROMPT_TOO_LONG = (max) => `A picture’s description can have ${max.toLocaleString('en-US')} characters at most.`;
 /** Below a picture while it is made; late: after ten seconds. No guess when it comes. */
 export const PICTURE_MAKING = Object.freeze({ doing: 'Creating a picture', late: 'This one takes a while. Still connected.', stopping: 'Stopping' });
+/** Not even a text is covered any more (R-FC5, 2026-12-31): the account was read again when it was refused. */
+const TRIAL_OVER = 'Your free trial has ended. Top up to continue.';
 /** Why there is no picture. p: a picture of a reply that is not done. */
 export const noPictureText = (p) => {
   if (p.trial) { // nothing of it is ever charged
     if (p.state === 'stopped') return 'Picture stopped.';
     if (p.unsure) return 'The connection broke before the picture arrived.';
+    if (p.error === 'no_funds' && p.over) return `No picture. ${TRIAL_OVER}`;
     if (p.error === 'no_funds') return 'No picture. The rest of your trial does not cover one. You can still chat, or top up.';
+  }
+  if (p.error === 'no_picture' && !p.unsure) { // R-PQ10b: the answer in words is paid; in the free trial by the trial
+    const cost = p.charge > 0 ? fmtMicro(p.charge) : null;
+    if (p.anew && cost) return `One try came back without a picture: ${cost}.`;
+    return ['No picture came back.', cost && `The answer in words cost ${cost}.`, 'Say what the picture should show.'].filter(Boolean).join(' ');
   }
   if (p.charge > 0) return p.stoppedBy === 'user' ? 'Picture stopped. It was already being made, so it is charged.' : 'The picture did not arrive complete.';
   if (p.state === 'stopped') return p.unsure ? 'Picture stopped. If it was already being made, it is still charged.' : 'Picture stopped. Not charged.';
@@ -159,6 +197,9 @@ const PICTURE_REFUSAL = {
   price_changed: 'Its price has just changed.',
   no_route: 'Pictures are not available right now.',
   provider_check_failed: 'Pictures are not available right now.',
+  content_refused: 'The picture service declined this request.',
+  not_chosen: 'You closed the question how it should be drawn.',
+  one_only: 'Only one picture at a time can be changed privately.',
   draining: 'Pictures are not available right now.',
 };
 /** The picture came, the word on its charge did not. */
@@ -279,7 +320,7 @@ export const NEEDS_BALANCE = 'Top up to use this model.';
 /** R-FC5: what is there of the answer stays. */
 const NO_TRIAL_LEFT = 'The rest of your trial does not cover this. A shorter chat or a cheaper model may still work.';
 /** The same for an answer: an outside provider has no enclave that could fail its check. */
-export const replyRefusal = (m) => (m.why ? `${SIGHT_WHY[m.why] ?? UNREADABLE} Nothing was sent, and nothing was charged.` : m.trial && m.error === 'no_funds' ? NO_TRIAL_LEFT : m.open && m.error === 'provider_check_failed' ? 'This model’s provider could not be reached safely, so nothing was forwarded. You were not charged.' : refusalText(m.error));
+export const replyRefusal = (m) => (m.why ? `${SIGHT_WHY[m.why] ?? UNREADABLE} Nothing was sent, and nothing was charged.` : m.trial && m.error === 'no_funds' ? (m.over ? TRIAL_OVER : NO_TRIAL_LEFT) : m.open && m.error === 'provider_check_failed' ? 'This model’s provider could not be reached safely, so nothing was forwarded. You were not charged.' : refusalText(m.error));
 /** After Stop; a model that is billed to its end says so (R-O9). */
 export const stoppedText = (m) => OPEN_STOPPED[m.chargedWhole] ?? 'Stopped.';
 

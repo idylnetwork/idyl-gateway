@@ -18,6 +18,6 @@ export { DICTATION, AUDIO_TYPES, audioType, isSpokenText, createDictationReader 
 export { PICTURE, PICTURE_PARTS_MAX, splitPicture, createPictureAssembler, pictureInfo } from './pictures.js';
 export { CAPTCHA, CaptchaPayload, createCaptchaReader } from './captcha.js';
 export { ERROR_REPORT, appVersionOf, appSystemOf, errorKindOf } from './error-report.js';
-export { SIGHT, readPicture, checkSight, sightPart, sightTokens } from './sight.js';
+export { SIGHT, readPicture, checkSight, checkPictures, sightPart, sightTokens } from './sight.js';
 export { T, check } from './schema.js';
 export { makeFakeQuote, parseFakeQuote } from './fake-quote.js';

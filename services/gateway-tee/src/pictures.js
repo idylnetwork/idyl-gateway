@@ -19,10 +19,11 @@ export function picturesConfigProblem(config) {
   const c = config?.pictures;
   if (c === undefined) return null;
   const bad = (why) => `pictures_bad: ${why}`;
-  if (!only(c, ['offering', 'route', 'price_image', 'sizes', 'tiers', 'no_tool'])) return bad('{ offering, route, price_image, sizes, tiers, no_tool? }, nothing else');
+  if (!only(c, ['offering', 'route', 'price_image', 'sizes', 'tiers', 'no_tool', 'edits'])) return bad('{ offering, route, price_image, sizes, tiers, no_tool?, edits? }, nothing else');
   if (typeof c.offering !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(c.offering)) return bad('offering');
   if ((Array.isArray(config.catalog) ? config.catalog : []).some((o) => o?.id === c.offering)) return bad('offering has the name of a text model');
   if (!Number.isSafeInteger(c.price_image) || c.price_image < 1) return bad('price_image: micro-USD for one picture');
+  if (c.edits !== undefined && !(only(c.edits, ['price_image']) && Number.isSafeInteger(c.edits.price_image) && c.edits.price_image >= 1)) return bad('edits: { price_image }, micro-USD for one changed picture');
   try {
     if (!only(c.route, ['id', 'provider', 'upstream_model', 'kind', 'project']) || [...loadRoutes([c.route]).values()][0].kind !== 'image') return bad("route: one of kind 'image'");
     const entry = { offering: c.offering, price_image: c.price_image, sizes: c.sizes, tiers: c.tiers, per_answer: 1, per_task: 1, available: true };
@@ -38,7 +39,8 @@ export function picturesConfigProblem(config) {
 
 /**
  * The measured block checked against the cost prices (R-C1; routeCosts: IDYL_PROVIDER_PRICES, one picture = 1M output units).
- * → null (no block) | { off: why } | { offering (for the ledger), route, price_image, sizes, tiers, no_tool }
+ * edits (R-PQ12): a picture of the person is changed for its own price, once its cost is known (IDYL_PROVIDER_PRICES `<route id>:edit`); else not at all.
+ * → null (no block) | { off: why } | { offering (for the ledger), route, price_image, sizes, tiers, no_tool, edits?: { price_image, cost_id } , edits_off?: why }
  */
 export function picturesOf(config, routeCosts) {
   if (config?.pictures === undefined) return null;
@@ -48,8 +50,20 @@ export function picturesOf(config, routeCosts) {
   if (!cost) return { off: 'no_cost_price' };
   if (price_image < cost.price_out) return { off: 'below_cost' };
   const offering = Object.freeze({ id, kind: 'image', price_in: 0, price_out: price_image, default_max_tokens: P.PICTURE.UNITS, routes: Object.freeze([route.id]) });
-  return Object.freeze({ offering, route, price_image, sizes: Object.freeze([...sizes]), tiers: Object.freeze([...tiers]), no_tool: Object.freeze([...no_tool]) });
+  return Object.freeze({ offering, route, price_image, sizes: Object.freeze([...sizes]), tiers: Object.freeze([...tiers]), no_tool: Object.freeze([...no_tool]), ...editsOf(config.pictures, routeCosts) });
 }
+
+/** One picture, and it is not sealed to the model as the words for a new one are: the provider's checked gateway opens it (relay grade, as dictation). */
+const EDITS = 1;
+function editsOf({ edits, route }, routeCosts) {
+  if (!edits) return {};
+  const cost_id = `${route.id}:edit`;
+  const cost = routeCosts?.get(cost_id);
+  if (!cost) return { edits_off: 'no_cost_price' };
+  if (edits.price_image < cost.price_out) return { edits_off: 'below_cost' };
+  return { edits: Object.freeze({ price_image: edits.price_image, cost_id }) };
+}
+const relayOff = (account) => account.prefs?.allow_relay === false;
 
 /** The admin op's payload: {} shows; else what changes. */
 export function picturesPayloadOk(p) {
@@ -112,9 +126,10 @@ export function createPictures({ spec, providers, ledger, checked = {}, now = Da
     verify,
     /** One of this gateway's pictures: the offering and one of its sizes. */
     takes: (p) => p.offering === spec.offering.id && spec.sizes.includes(p.size),
-    /** The route when a picture may be asked for now by this account, else null. */
-    async route(account) {
+    /** The route when a picture may be asked for now by this account, else null. edit: one of theirs is changed, and that is relay. */
+    async route(account, { edit = false } = {}) {
       const { route, available } = await look();
+      if (edit && relayOff(account)) return null;
       return available && setting().on && !(account.blocked_providers ?? []).includes(route.provider) ? route : null;
     },
     turn: turns.turn,
@@ -125,7 +140,7 @@ export function createPictures({ spec, providers, ledger, checked = {}, now = Da
       const { available, reason } = await look();
       const { on: _on, ...limits } = s;
       const blocked = (account.blocked_providers ?? []).includes(spec.route.provider);
-      return { offering: spec.offering.id, price_image: spec.price_image, sizes: [...spec.sizes], ...limits, ...(spec.no_tool.length ? { no_tool: [...spec.no_tool] } : {}), available: available && !blocked, ...(available ? {} : { unavailable_reason: reason }) };
+      return { offering: spec.offering.id, price_image: spec.price_image, sizes: [...spec.sizes], ...limits, ...(spec.no_tool.length ? { no_tool: [...spec.no_tool] } : {}), ...(spec.edits && !relayOff(account) ? { edits: { max: EDITS, max_bytes: P.SIGHT.MAX_BYTES, max_side: P.SIGHT.MAX_SIDE, price_image: spec.edits.price_image } } : {}), available: available && !blocked, ...(available ? {} : { unavailable_reason: reason }) };
     },
     /** main.js timer: while switched on, the route is checked ahead of the first request and again when a check runs out. */
     async tick() {

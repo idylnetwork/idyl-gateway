@@ -52,6 +52,11 @@
 .ac-overview .ac-facts > div { align-items: center; }
 .ac-overview dd { font-size: clamp(19px, 2.5cqw, 26px); letter-spacing: -.03em; }
 [data-section=settings] .wc-keep { font-size: 14px; margin: 0; }
+/* The two ways to draw (R-PQ5): one line. */
+.ac-way { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 14px; }
+.ac-way .wc-sel { margin: 0; max-width: 100%; }
+.ac-way .wc-sel select { height: 38px; padding: 0 28px 0 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--ink-850); color: var(--bone); font-size: 14px; }
+#picture-way-error:empty { display: none; }
 [data-section=settings] .wc-link { color: #ffac96; }
 [data-section=settings] .ac-card:first-child .muted { border-left: 2px solid var(--gold); padding-left: 12px; color: var(--gold-2); }
 .ac-instructions { width: 100%; box-sizing: border-box; min-height: 104px; max-height: 50vh; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--ink-850); color: var(--bone); font: inherit; line-height: 1.5; resize: vertical; field-sizing: content; }

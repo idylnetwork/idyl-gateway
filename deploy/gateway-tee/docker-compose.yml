@@ -35,6 +35,7 @@ services:
       - IDYL_TOPUP_KEY=${IDYL_TOPUP_KEY}
       - IDYL_CAPTCHA_KEY=${IDYL_CAPTCHA_KEY}
       - IDYL_SEARCH_KEY=${IDYL_SEARCH_KEY}
+      - IDYL_PICTURES_KEY=${IDYL_PICTURES_KEY}
     ulimits:
       core: 0
     mem_limit: 3g

@@ -244,7 +244,7 @@ function blocks(lines, depth) {
       const r = list(lines, i, depth);
       out.push(r.block);
       i = r.next;
-      if (i < n - 1) whole(out);
+      if (i < n - 1 || (i < n && blank(lines[i - 1]))) whole(out); // an empty line ends a table too
       continue;
     }
     if (line.includes('|') && isTableSep(lines[i + 1])) {
@@ -302,6 +302,7 @@ function list(lines, i, depth) {
     const l = lines[i];
     const m = ITEM.exec(l);
     if (m && m[1].length === indent && /\d/.test(m[2]) === ordered) {
+      if (cur && blank(lines[i - 1])) cur.ended = true; // an empty line behind it: a table in it is whole
       cur = { lines: [m[3] || ''], pad: m[1].length + m[2].length + 1 };
       items.push(cur);
       i++;
@@ -333,7 +334,11 @@ function list(lines, i, depth) {
     type: 'list',
     ordered,
     start,
-    items: items.map((it) => (depth < MAX_DEPTH ? blocks(it.lines, depth + 1) : [{ type: 'para', text: it.lines.join('\n') }])),
+    items: items.map((it) => {
+      const inner = depth < MAX_DEPTH ? blocks(it.lines, depth + 1) : [{ type: 'para', text: it.lines.join('\n') }];
+      if (it.ended) whole(inner);
+      return inner;
+    }),
   };
   return { block, next: i };
 }
@@ -749,7 +754,8 @@ const same = (a, b) =>
 /** The table for a chart that the answer is still writing: at the end of it, or before one last line, which may become a row. */
 function growing(blocks) {
   for (const b of blocks.slice(-2).reverse()) {
-    const table = b.last ? b : growing(b.children ?? b.items?.at(-1) ?? []);
+    const items = b.items?.slice(-2) ?? []; // a "-" alone may become a rule or a row: until then the item before it is the last one
+    const table = b.last ? b : growing(b.children ?? (items.at(-1)?.length ? items.at(-1) : items.flat()));
     if (table) return table;
   }
   return null;

@@ -26,10 +26,11 @@
 // decrypted, a picture or nothing, then the same signature over the exact bytes.
 // recheck(evidenceBody, opts): the client's offline re-verification of one machine at the evidence's checked_at (R-K2).
 import { speechAt } from '../speech.js';
+import { editAt, pictureOf, IMAGE_ANSWER_MAX_BYTES } from '../picture-edit.js';
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import { prepareE2eeChatRequest, prepareE2eeV4Request, verifyModelResponse } from '@nearai/inference-sdk';
-import { PICTURE, pictureInfo } from '../../../../packages/idyl-protocol/src/pictures.js';
+import { PICTURE } from '../../../../packages/idyl-protocol/src/pictures.js';
 import { pqGet, pqRequest, pqFetch, readBody, BEFORE_WRITE_CODES } from '../pq-transport.js';
 import { CheckFailed, ProviderError } from '../errors.js';
 import { attestGpus, fetchJwks } from '../nras.js';
@@ -54,8 +55,6 @@ export const BASE = 'https://cloud-api.near.ai/v1';
 /** Machines (model CVMs) kept per check (R-P2: one entry per machine seen). */
 export const MAX_MACHINES = 8;
 /** The whole encrypted answer: the picture in base64, then in hex. */
-export const IMAGE_ANSWER_MAX_BYTES = 3 * PICTURE.MAX_BYTES;
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const NOTHING = Object.freeze({ input_tokens: 0, output_tokens: 0 });
 const hex = (b) => Buffer.from(b).toString('hex');
 const sha256hex = (b) => crypto.createHash('sha256').update(b).digest('hex');
@@ -427,8 +426,9 @@ export function createModule({
     })();
   }
 
-  /** One picture. Yields { type: 'delta', image: { bytes, type, width, height }, tokens } once, then `final` as chat does. */
+  /** One picture; with `req.picture` that one changed (picture-edit.js: relay, not sealed to the model). Yields { type: 'delta', image: { bytes, type, width, height }, tokens } once, then `final` as chat does. */
   async function* image(handle, req, signal, { key, onResponse }) {
+    if (req.picture !== undefined) return yield* editAt({ request, url: `${handle.base}/images/edits`, upstream: handle.upstream, spki: handle.spki }, req, signal, { key, onResponse });
     const url = `${handle.base}/images/generations`;
     let prepared;
     let requestBody;
@@ -473,11 +473,9 @@ export function createModule({
       else yield cut;
       return;
     }
-    const b64 = Array.isArray(answer?.data) && answer.data.length === 1 ? answer.data[0]?.b64_json : null;
-    const bytes = typeof b64 === 'string' && b64.length <= Math.ceil(PICTURE.MAX_BYTES / 3) * 4 && BASE64.test(b64) ? Buffer.from(b64, 'base64') : null;
-    const info = bytes && pictureInfo(bytes);
-    if (!info) throw new ProviderError('error', NOTHING); // no picture, nothing to charge
-    yield { type: 'delta', image: { bytes, ...info }, tokens: PICTURE.UNITS };
+    const picture = pictureOf(answer);
+    if (!picture) throw new ProviderError('error', NOTHING); // no picture, nothing to charge
+    yield { type: 'delta', image: picture, tokens: PICTURE.UNITS };
     const id = typeof answer.id === 'string' ? answer.id : null;
     const p = await proofFor(handle, id, key, requestBody, responseBody, signal);
     yield { type: 'final', usage: { input_tokens: 0, output_tokens: PICTURE.UNITS }, provider_request_id: id, proof: p.proof, ...(p.signer ? { signer: p.signer } : {}), hashes };

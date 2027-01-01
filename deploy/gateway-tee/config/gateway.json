@@ -841,7 +841,7 @@
     "host": "api.refuseless.com",
     "consent_version": "2026-12-26"
   },
-  "_comment_pictures": "Pictures in our own apps (services/gateway-tee/src/pictures.js), apart from the routes and the catalog. Off until the operator switches them on. price_image: micro-USD for one picture. tiers: the chat models that get the tool, every one since 2026-12-31; the operator can say fewer, never more. no_tool (none now): chat models of those tiers left out of the tool.",
+  "_comment_pictures": "Pictures in our own apps (services/gateway-tee/src/pictures.js), apart from the routes and the catalog. Off until the operator switches them on. price_image: micro-USD for one picture. tiers: the chat models that get the tool, every one since 2026-12-31; the operator can say fewer, never more. no_tool (none now): chat models of those tiers left out of the tool. edits: one picture of the person changed by words, for its own price; the provider's checked gateway opens it (relay, as dictation), and it is offered only once its cost stands in IDYL_PROVIDER_PRICES as <route id>:edit.",
   "pictures": {
     "offering": "pictures",
     "route": {
@@ -860,6 +860,48 @@
       "standard",
       "fast",
       "unrestricted"
+    ],
+    "edits": {
+      "price_image": 14400
+    }
+  },
+  "_comment_pictures_open": "The open way to draw, best quality and not private (services/gateway-tee/src/pictures-open.js, R-PQ1): a service that sees the words and the pictures of a request, and nothing of the account. Off until ops.mjs pictures-open --on, and without the IDYL_PICTURES_KEY secret. host: the only name a request goes to. files_host: the only name a finished picture may be fetched from, after one redirect of the host's. ways: best first; which one a request takes is said by its offering, and none takes over for another. name: what people see, never a model's name. price_image: micro-USD for one picture as a rule; charged is what this one cost, in the same proportion, never more than price_most. hold_least: so much must be free; held is what is free up to price_most. While both are the same, a picture that came costs IDYL nothing. edits: how many pictures of the person one request may bring. trial: also in the free allowance (ops.mjs pictures-open --free off ends it). words_per_token and read_per_token: for the way that is billed by the token. A whole answer without a picture is paid as words when it cost under half of a picture, or no more than so many micro-USD for each token written and for each token read (the words of the request and the pictures sent along); else the picture is lost, and free. Both are bounds, rounded up, and no prices. Measured at the service on 2027-01-01 with short and long answers in words, with and without pictures sent along, and with pictures drawn: words stay under them at any length, a picture lies well over them. A picture that was billed and lost would look like words only after about 8,950 tokens of thinking, with eight pictures sent along after about 7,150. Cost prices: IDYL_PROVIDER_PRICES under the offering's name, for one as a rule and for the most one can cost.",
+  "pictures_open": {
+    "host": "videorouter.sh",
+    "files_host": "d2d501fcb72ea1638649b5b855c1b71b.r2.cloudflarestorage.com",
+    "ways": [
+      {
+        "offering": "pictures-best",
+        "name": "Best quality",
+        "model": "gemini-nano-banana-3",
+        "at": "google",
+        "price_image": 50000,
+        "price_most": 565000,
+        "hold_least": 565000,
+        "words_per_token": 10,
+        "read_per_token": 2,
+        "sizes": [
+          "1024x1024",
+          "1216x832",
+          "832x1216"
+        ],
+        "edits": 8
+      },
+      {
+        "offering": "pictures-best-fixed",
+        "name": "Best quality, fixed price",
+        "model": "atlascloud/seedream-5.5",
+        "at": "atlascloud",
+        "price_image": 19700,
+        "price_most": 19700,
+        "hold_least": 19700,
+        "sizes": [
+          "1024x1024",
+          "1216x832",
+          "832x1216"
+        ],
+        "trial": true
+      }
     ]
   },
   "_comment_dictation": "Dictation in our own apps: one recording of up to 2 minutes to text. price: micro-USD for one recording, the same on both routes. routes: the main one, then the reserve; both need a cost price in IDYL_PROVIDER_PRICES. Off until ops.mjs dictation --on.",
@@ -1203,7 +1245,7 @@
       }
     ]
   },
-  "terms_version": "2026-12-27",
+  "terms_version": "2027-01-01",
   "plain_api": {
     "name": "api.idylnetwork.com",
     "tls_groups": [

@@ -180,6 +180,30 @@ export const PICTURES_WAITING = 32;
 export const PICTURE_WAIT_MS = 120_000;
 /** The least time before a picture is asked for again that the provider did not take: also when it does not say how long. */
 export const PICTURE_AGAIN_MS = 5_000;
+/**
+ * The open way to draw (pictures-open.js): its own places, so that a slow service there keeps nobody from the private way; the rest as for pictures. Memory:
+ * what a request brings is counted by body-budget.js until it ends, what comes back is one picture as base64 (8 MB at most) and its bytes.
+ */
+export const PICTURES_OPEN_AT_ONCE = 16;
+/** After failures of so many people in a row a way is shown as not available for so long. */
+export const PICTURES_OPEN_FAILURES = 3;
+export const PICTURES_OPEN_PAUSE_MS = 60_000;
+/** While no picture comes after such a pause, the next is twice as long, up to this; meanwhile one picture at a time is tried, and so many people's lost ones are enough. */
+export const PICTURES_OPEN_PAUSE_MAX_MS = 60 * 60_000;
+export const PICTURES_OPEN_LOST_TRIES = 2;
+/** Lost: billed to us, or it may be, and no picture came. After so many in a row an account waits, as with dictation: the first wait, twice as long each time, up to the most; forgotten after a picture or this time. */
+export const PICTURES_LOST_IN_ROW = 3;
+export const PICTURES_LOST_WAIT_MS = 60_000;
+export const PICTURES_LOST_WAIT_MAX_MS = 8 * 60_000;
+export const PICTURES_LOST_FORGET_MS = 30 * 60_000;
+/** So many lost within an hour, of everybody, are said to the operator. */
+export const PICTURES_LOST_ALERT = 3;
+/** The same for answers in words, which people pay for (R-PQ10b): more than a few clumsy requests, and the sign that the model there has stopped drawing. */
+export const PICTURES_EMPTY_ALERT = 10;
+/** The service is asked about our balance this often; after it refused our key or balance first after that pause, then at twice the time each time, up to this. */
+export const PICTURES_OPEN_ASK_MS = 15 * 60_000;
+/** A balance for fewer usual pictures of the dearest way than this is said to the operator, once a day. */
+export const PICTURES_OPEN_LOW = 50;
 /** Dictation (dictation.js), the same way. */
 export const DICTATIONS_PER_MINUTE = 10;
 export const DICTATIONS_CONCURRENT = 1;
