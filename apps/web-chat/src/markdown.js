@@ -130,6 +130,9 @@ const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*))?$/;
 const QUOTE = /^ {0,3}> ?(.*)$/;
 const ITEM = /^( *)([-*+]|\d{1,9}[.)])(?:[ \t]+(.*))?$/;
 /** A table's delimiter row (`| :-- | --: |`): a loop over its cells, not a pattern that can backtrack. */
+/** The line above a table that asks for a chart of it (chart.js). */
+const CHART = /^ {0,3}[*`]{0,2}\[chart: ?(bar|line|pie)\][*`]{0,2}\s*$/i;
+
 function isTableSep(l) {
   if (l === undefined || !l.includes('-')) return false;
   let t = l.trim();
@@ -169,14 +172,26 @@ function blocks(lines, depth) {
   let i = 0;
   const n = lines.length;
   const mathAt = mathBlocks(lines);
-  const startsBlock = (l, next, k) => fence(l) || HEADING.test(l) || isHr(l) || QUOTE.test(l) || ITEM.test(l) || (l.includes('|') && isTableSep(next)) || mathAt(k);
+  let chart = null; // of the table that comes next
+  const startsBlock = (l, next, k) => CHART.test(l) || fence(l) || HEADING.test(l) || isHr(l) || QUOTE.test(l) || ITEM.test(l) || (l.includes('|') && isTableSep(next)) || mathAt(k);
   while (i < n) {
     const line = lines[i];
     if (blank(line)) {
       i++;
       continue;
     }
-    let m = fence(line);
+    let m = CHART.exec(line);
+    if (m) {
+      let k = i + 1;
+      while (k < n && blank(lines[k])) k++;
+      // The table is there, or is still being written: the line itself is not shown.
+      if (k >= n || (lines[k].includes('|') && (k + 2 >= n || isTableSep(lines[k + 1])))) {
+        chart = m[1].toLowerCase();
+        i = k;
+        continue;
+      }
+    }
+    m = fence(line);
     if (m) {
       const mark = m[1];
       const body = [];
@@ -222,12 +237,14 @@ function blocks(lines, depth) {
         i++;
       }
       out.push(depth < MAX_DEPTH ? { type: 'quote', children: blocks(inner, depth + 1) } : { type: 'para', text: inner.join('\n') });
+      if (i < n - 1) whole(out);
       continue;
     }
     if (ITEM.test(line)) {
       const r = list(lines, i, depth);
       out.push(r.block);
       i = r.next;
+      if (i < n - 1) whole(out);
       continue;
     }
     if (line.includes('|') && isTableSep(lines[i + 1])) {
@@ -240,7 +257,8 @@ function blocks(lines, depth) {
         rows.push(cells(lines[i]).slice(0, cols));
         i++;
       }
-      out.push({ type: 'table', head: head.slice(0, cols), align: align.slice(0, cols), rows });
+      out.push({ type: 'table', head: head.slice(0, cols), align: align.slice(0, cols), rows, ...(chart ? { chart, ...(i >= n - 1 ? { last: true } : {}) } : {}) });
+      chart = null;
       continue;
     }
     const para = [line];
@@ -526,6 +544,7 @@ const defaultOpts = () => {
     openUrl: (url) => api?.pilotOpenUrl?.(url),
     copy: (text) => api?.copy?.(text),
     tableCorner: (b) => api?.tableCorner?.(b), // what stands at the corner of a table, if anything does
+    chart: (doc, b) => api?.chart?.(doc, b), // a drawing of a table that has `chart`; null: it makes none
   };
 };
 
@@ -683,11 +702,21 @@ function blockDom(doc, b, opts) {
       table.append(thead, tbody);
       wrap.append(table);
       const corner = opts.tableCorner?.(b);
-      if (!corner) return wrap;
-      const box = doc.createElement('div');
-      box.className = 'md-table-box';
-      box.append(wrap, corner);
-      return box;
+      let whole = wrap;
+      if (corner) {
+        whole = doc.createElement('div');
+        whole.className = 'md-table-box';
+        whole.append(wrap, corner);
+      }
+      const drawn = b.chart ? opts.chart?.(doc, b) : null;
+      if (!drawn) return whole;
+      const fold = doc.createElement('details'); // the numbers themselves, one press away
+      fold.className = 'md-chart-table';
+      const title = doc.createElement('summary');
+      title.textContent = 'Table';
+      fold.append(title, whole);
+      drawn.append(fold);
+      return drawn;
     }
     default: {
       const p = doc.createElement('p');
@@ -696,12 +725,12 @@ function blockDom(doc, b, opts) {
   }
 }
 
-/** Fills `el` with the rendered text (its old children go). */
+/** Fills `el` with the rendered text (its old children go). opts.writing: more of it is still to come. */
 export function renderInto(el, text, opts = {}) {
   const doc = el.ownerDocument;
   const o = { ...defaultOpts(), ...opts };
   const frag = doc.createDocumentFragment();
-  for (const b of parse(text)) frag.append(blockDom(doc, b, o));
+  for (const b of o.writing ? written(text) : parse(text)) frag.append(blockDom(doc, b, o));
   el.replaceChildren(frag);
   return el;
 }
@@ -717,6 +746,29 @@ export function markdownEl(doc, text, opts) {
 const same = (a, b) =>
   a === b || (!!a && !!b && typeof a === 'object' && typeof b === 'object' && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every((k) => same(a[k], b[k])));
 
+/** The table for a chart that the answer is still writing: at the end of it, or before one last line, which may become a row. */
+function growing(blocks) {
+  for (const b of blocks.slice(-2).reverse()) {
+    const table = b.last ? b : growing(b.children ?? b.items?.at(-1) ?? []);
+    if (table) return table;
+  }
+  return null;
+}
+/** More lines stand behind the last of these blocks: a table in it gets no more rows. */
+function whole(blocks) {
+  const table = growing(blocks.slice(-1));
+  if (table) delete table.last;
+}
+/**
+ * The blocks of an answer that is being written. A chart is drawn once its table is whole, until then the table stands there: a row more can change
+ * what a chart says or whether there is one, and the two would take turns.
+ */
+function written(text) {
+  const blocks = parse(text);
+  const table = growing(blocks);
+  if (table) delete table.chart;
+  return blocks;
+}
 const timers = new WeakMap();
 /**
  * While an answer streams: renders now if the last render was a while ago, else once at the end of the interval with
@@ -731,7 +783,7 @@ export function streamInto(el, text, { everyMs = 60, now = () => Date.now(), lat
   if (st.timer) return;
   const draw = () => {
     const from = now();
-    const blocks = parse(st.text);
+    const blocks = written(st.text);
     let keep = 0;
     // Each block is one child. Somebody else drew here since: all of it.
     if (st.end && el.lastChild === st.end && el.childNodes.length === st.blocks.length) while (keep < blocks.length && same(blocks[keep], st.blocks[keep])) keep++;

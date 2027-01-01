@@ -106,6 +106,21 @@ function says(v) {
   if (comma >= 0) return BY_COMMA.test(s) ? (twice(s, ',') ? POINT_DECIMAL : COMMA_EITHER) : twice(s, ',') ? null : COMMA_DECIMAL;
   return BY_POINT.test(s) ? (twice(s, '.') ? COMMA_DECIMAL : POINT_EITHER) : twice(s, '.') ? null : POINT_DECIMAL;
 }
+/**
+ * The decimal sign that the cells of a column show, each that can be read in one way only: '.' or ','; 'both': they contradict each other; null:
+ * none of them says it ("1.200" beside "850").
+ */
+export function decimalSignOf(cells) {
+  let sign = null;
+  for (const v of cells) {
+    if (typeof v !== 'string' || v.length > 60 || !/[.,]/.test(v) || MONTHLY.test(v.trim())) continue;
+    const x = says(v);
+    const own = x === POINT_DECIMAL ? '.' : x === COMMA_DECIMAL ? ',' : null;
+    if (own && sign && own !== sign) return 'both';
+    sign ??= own;
+  }
+  return sign;
+}
 const APART = /^\s*(\d{1,2})([-/.])(\d{1,2})\2(\d+)/;
 /** The same of a date: which of its numbers is the day. With points it is the first one, unless the column says otherwise. short: its year has two digits, so any of the three can be the year. */
 function saysOfDate(v) {

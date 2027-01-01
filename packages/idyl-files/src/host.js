@@ -70,12 +70,12 @@ export function createReading({ start, readers = READERS, readSilentMs = READ_SI
   return {
     /**
      * Reads a file. A large one's text comes in pieces through onBlock, packed; onRestart: those given so far do not count;
-     * onBytes(at, length): bytes of the file, where the reader may not open it itself.
+     * onBytes(at, length): bytes of the file, where the reader may not open it itself; draws: it can draw a page of it later.
      * @returns {Promise<{ about: object, text?: string }>} rejects with { code } of say.js, or 'cancelled'
      */
-    read: ({ name, source, most }, { onBlock, onRestart, onBytes = null, onShare = () => {}, signal = null }) => reads(signal, async () => {
+    read: ({ name, source, most, draws }, { onBlock, onRestart, onBytes = null, onShare = () => {}, signal = null }) => reads(signal, async () => {
       let i = 0;
-      const { about, text } = await job({ op: 'read', name, source, most }, async (msg) => {
+      const { about, text } = await job({ op: 'read', name, source, most, draws }, async (msg) => {
         if (msg.t === 'alive') { if (typeof msg.share === 'number') onShare(Math.min(1, Math.max(0, msg.share))); return {}; }
         if (msg.t === 'bytes' && onBytes) return { data: await onBytes(msg.at, msg.length) };
         if (msg.t === 'restart') { i = 0; await onRestart(); return {}; }
@@ -86,6 +86,21 @@ export function createReading({ start, readers = READERS, readSilentMs = READ_SI
       if (!about || typeof about !== 'object' || (text === undefined && about.blocks?.length !== i)) throw stop('failed', 'pieces are missing');
       return { about, ...(typeof text === 'string' ? { text } : {}) };
     }),
+    /**
+     * Draws pages of a PDF (R-SP3). → those that could be drawn: [{ n, width, height, data: JPEG } | { n, blank: true }]. Rejects only with 'cancelled'.
+     */
+    async draw({ source, pages }, { signal = null } = {}) {
+      const out = [];
+      try {
+        await looks(signal, () => job({ op: 'draw', source, pages }, async (msg) => {
+          if (msg.t === 'alive') return {};
+          if (msg.t !== 'page' || !pages.includes(msg.n) || !(msg.blank || msg.data instanceof Uint8Array)) throw stop('failed', 'unknown word');
+          out.push(msg.blank ? { n: msg.n, blank: true } : { n: msg.n, width: msg.width, height: msg.height, data: msg.data });
+          return {};
+        }, { silentMs: readSilentMs, signal }));
+      } catch (e) { if (e.code === 'cancelled') throw e; }
+      return out;
+    },
     /**
      * Looks into kept files. calls: [{ look, args, most?, files: [{ id, about, text? }] }], most: characters; block(id, i) → a packed piece, or null.
      * @returns {Promise<object[][]>} for each call, for each of its files, what look.js gives or { error } with words for the model

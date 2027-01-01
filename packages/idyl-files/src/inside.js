@@ -1,8 +1,9 @@
 // What runs in the process (Desktop) or worker (web chat) that reads a person's file: one job, then it ends. It gets a way to read the
 // file and gives back text; it has no network, no window and none of the app's own data. The other side: host.js.
-//   → { op: 'read', name, source, most? }     ← { t: 'block', data, chars } → {} … { t: 'done', about, text? }
+//   → { op: 'read', name, source, most?, draws? } ← { t: 'block', data, chars } → {} … { t: 'done', about, text? }
 //   → { op: 'look', calls: [{ look, args, most?, files: [{ about, text? }] }] }
 //                                             ← { t: 'need', file, i } → { data } … { t: 'done', results }
+//   → { op: 'draw', source, pages: [number] }  ← { t: 'page', n, width, height, data } or { t: 'page', n, blank } → {} … { t: 'done' }: a PDF's (web chat)
 //   ← { t: 'bytes', at, length } → { data }: of the file, where the reader may not open it itself (Desktop)
 //   ← { t: 'restart' } → {}; { t: 'alive', share? } at most twice a second; { t: 'error', code, more }
 // What is asked carries a number `id`; the answer to it carries the same.
@@ -10,6 +11,7 @@ import { openText, stop } from './blocks.js';
 import { pack, unpack } from './pack.js';
 import { read, search } from './look.js';
 import { readFile } from './read.js';
+import { pieces } from './source.js';
 import { table } from './table.js';
 
 const LOOKS = { read, search, table };
@@ -57,13 +59,20 @@ export async function run(job, { post, hear, open = null, tooMuch = () => false 
       return;
     }
     const source = (open ?? remote)(job.source);
+    if (job.op === 'draw') {
+      const { drawPages } = await import('./draw-pdf.js');
+      await drawPages(source, job.pages, { alive, give: (page) => ask({ t: 'page', ...page }) });
+      post({ t: 'done' });
+      return;
+    }
     const seal = hasher();
     const { text, ...about } = await readFile(source, {
-      name: job.name, most: job.most, alive, progress: alive,
+      name: job.name, most: job.most, draws: job.draws, alive, progress: alive,
       emit: async (s) => { alive(); await seal.add(s); await ask({ t: 'block', data: await pack(s), chars: s.length }); },
       restart: async () => { seal.clear(); await ask({ t: 'restart' }); },
     });
     if (text !== undefined) await seal.add(text);
+    if (about.drawn) for await (const { bytes } of pieces(source)) { alive(); await seal.bytes(bytes); } // its text says little of it: two scans of as many pages are two files
     post({ t: 'done', about: { ...about, hash: seal.hex() }, ...(text === undefined ? {} : { text }) });
   } catch (e) {
     post({ t: 'error', code: typeof e?.code === 'string' ? e.code : e instanceof RangeError ? 'too_much_memory' : 'failed', more: typeof e?.more === 'string' ? e.more.slice(0, 300) : undefined });
@@ -89,12 +98,14 @@ async function lookInto(look, args, { about, text }, { ask, alive, most }) {
   }
 }
 
-/** One number for a text, however large: of the numbers of its pieces. */
+/** One number for a text, or for bytes, however large: of the numbers of its pieces. */
 function hasher() {
   let h = new Uint8Array(32);
   const digest = async (b) => new Uint8Array(await crypto.subtle.digest('SHA-256', b));
+  const bytes = async (b) => { const both = new Uint8Array(64); both.set(h); both.set(await digest(b), 32); h = await digest(both); };
   return {
-    async add(text) { const both = new Uint8Array(64); both.set(h); both.set(await digest(new TextEncoder().encode(text)), 32); h = await digest(both); },
+    bytes,
+    add: (text) => bytes(new TextEncoder().encode(text)),
     clear() { h = new Uint8Array(32); },
     hex: () => [...h].map((b) => b.toString(16).padStart(2, '0')).join(''),
   };

@@ -1,10 +1,12 @@
 // The texts of attached files: in this browser only, beside the conversations and in a database of their own (as picture-store.js). A
-// small one lies whole in its record, a large one in pieces beside it, packed. A file belongs to its conversation and goes with it; one
-// that is attached and not sent yet belongs to none (DRAFT), and goes when it is taken out or, if the page was closed, a day later. Its
-// record is written before its pieces, so that no piece is ever without one.
+// small one lies whole in its record, a large one in pieces beside it, packed; of a PDF with pages that are pictures the file itself too
+// (ITSELF). A file belongs to its conversation and goes with it; one that is attached and not sent yet belongs to none (DRAFT), and goes when
+// it is taken out or, if the page was closed, a day later. Its record is written before its pieces, so that no piece is ever without one.
 
 const DB = 'idyl-web-chat-files';
 export const DRAFT = 'draft';
+/** The place of the PDF itself among the pieces of its text (R-SP2): behind all others, so that every page of ours deletes it with them. */
+export const ITSELF = Number.MAX_SAFE_INTEGER;
 const DRAFT_MS = 24 * 3600 * 1000; // another tab may still be about to send it
 
 function req(r) {
@@ -70,6 +72,7 @@ async function move(from, to, id) {
   await to.put(f);
   try {
     for (let i = 0; i < (f.about?.blocks?.length ?? 0); i++) await to.putPiece(id, i, await from.piece(id, i));
+    if (f.about?.drawn) await to.putPiece(id, ITSELF, await from.piece(id, ITSELF));
   } catch (e) { await to.remove([id]).catch(() => {}); throw e; }
 }
 

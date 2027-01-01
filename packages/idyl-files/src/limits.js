@@ -47,6 +47,15 @@ export const PLACES_MAX = 50;
 export const ROWS_MAX = 200;
 export const GROUPS_MAX = 100_000;
 
+/** Pages of a PDF that are pictures (R-SP). The longest side one is drawn with, in pixels, and the most its file takes: as a picture of the
+ * agent's tools. So many come with one look: half of the pictures that a request may hold. A page with fewer letters than PAGE_THIN has hardly any text. */
+export const PAGE_SIDE = 1568;
+export const PAGE_BYTES = 300 * 1024;
+export const PAGES_MOST = 8;
+export const PAGE_THIN = 200;
+/** A picture in a PDF with more points is left out: a browser draws none so large, and to unpack one can end the page. A0 at 400 dpi has 248 million. */
+export const PICTURE_POINTS = 2 ** 28;
+
 /** What reading may cost in one answer (R-F9). Micro-USD, or this many times what the request itself costs. */
 export const READING_MOST = 250_000;
 export const READING_TIMES = 4;

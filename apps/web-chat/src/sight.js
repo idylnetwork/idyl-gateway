@@ -21,6 +21,8 @@ const BESIDE_ALL = 256 * 1024;
 const bytesIn = (v) => new TextEncoder().encode(JSON.stringify(v)).length;
 /** Whether these messages, as they are sent, go into one request. */
 export const fits = (messages) => bytesIn(messages) <= MAX_REQUEST_BYTES - BESIDE;
+/** Bytes left for pictures beside so many of text. */
+export const roomBeside = (text) => MAX_REQUEST_BYTES - BESIDE_ALL - text;
 const texts = new WeakMap(); // a message → [its text, how long that is in a request]: asked for at every change of the page
 function textBytes(m) {
   if (!m.content) return 0;
@@ -49,7 +51,7 @@ export function kept(type, bytes) {
  */
 export function going(messages, have, { max_side, max_pictures, max_bytes } = LIMITS) {
   let on = [];
-  let room = MAX_REQUEST_BYTES - BESIDE_ALL;
+  let room = roomBeside(0);
   const files = { used: 0, seen: new Set() };
   if (!shownIn(messages).length) return new Set();
   for (const m of messages) {

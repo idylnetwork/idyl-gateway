@@ -1,17 +1,20 @@
 // Attached files in the web chat: read in a worker of this browser, kept in this browser, and given to the model whole, as a description,
 // or part by part (packages/idyl-files, the same code as Desktop's). chat.js knows a file only by its record, which its message keeps:
-//   { id, name, kind, size, bytes, hash, goes, large?, note? }   note: what is missing of it, for the chip; goes: what it takes in a request
+//   { id, name, kind, size, bytes, hash, goes, large?, scan?, note? }   note: what is missing of it, for the chip; goes: what it takes in a request
+import { numbers } from '../../../packages/idyl-files/src/carry.js';
 import { cleanName } from '../../../packages/idyl-files/src/kinds.js';
 import { isCode, notAttached } from '../../../packages/idyl-files/src/say.js';
 import { conversation } from '../../../packages/idyl-files/src/conversation.js';
 import { CONTEXT_UNKNOWN, recordOf, talking } from '../../../packages/idyl-files/src/talk.js';
 import { webReading } from '../../../packages/idyl-files/src/web-host.js';
-import { DRAFT } from './file-store.js';
+import { sightTokens } from '../../../packages/idyl-protocol/src/sight.js';
+import { DRAFT, ITSELF } from './file-store.js';
+import { seesNow } from './sight.js';
 
 const not = (code, name, more) => Object.assign(new Error(notAttached(code, name, more)), { code: isCode(code) ? code : 'failed' });
 const cancelled = () => Object.assign(new Error('cancelled'), { code: 'cancelled' });
-/** How files go to this model: it gets the tools only where the route has them natively, as for pictures. */
-export const modelOf = (off) => ({ contextTokens: off?.context_window ?? CONTEXT_UNKNOWN, tools: (off?.tools_mode ?? (off?.tools ? 'native' : 'none')) === 'native' });
+/** How files go to this model: it gets the tools only where the route has them natively, as for pictures. sees: what a picture of a page counts on it (R-SP5). */
+export const modelOf = (off) => ({ contextTokens: off?.context_window ?? CONTEXT_UNKNOWN, tools: (off?.tools_mode ?? (off?.tools ? 'native' : 'none')) === 'native', sees: seesNow(off) ? (width, height) => sightTokens(off.sees, width, height) : null });
 export const filesIn = (messages) => messages.flatMap((m) => m.files ?? []);
 
 /** @param {{ store: object, accountId: () => string|null, reading?: object, now?: () => number }} o store: of openFiles() or memoryFiles(); use() takes another */
@@ -24,6 +27,7 @@ export function createFiles({ store, accountId, reading = webReading(), now = Da
     open: async (r) => { const f = await mine(r.id); return { id: r.id, hash: r.hash, about: f?.about ?? { name: r.name, bytes: 0, gone: true }, text: f?.text ?? null }; },
     piece: (id, i) => store.piece(id, i),
     look: reading.look,
+    draw: async (id, pages, o) => { const file = await store.piece(id, ITSELF); return file ? reading.draw(file, pages, o) : []; },
   });
   const talk = talking(plan);
 
@@ -45,6 +49,7 @@ export function createFiles({ store, accountId, reading = webReading(), now = Da
           onRestart: async () => { await to.remove([id]); await to.put(row); },
         });
         still();
+        if (about.drawn) await to.putPiece(id, ITSELF, file.slice(0, file.size, 'application/pdf')); // without its name
         const record = recordOf({ id }, about, text);
         await to.put({ ...row, record, about, ...(text === undefined ? {} : { text }) });
         still(); // taken out while it was written
@@ -93,8 +98,8 @@ export function createFiles({ store, accountId, reading = webReading(), now = Da
     answer: (build, messages, off, o) => talk.answer(build, messages, modelOf(off), { priceIn: (off.price_in || 0) / 1e6, priceOut: (off.price_out || 0) / 1e6 }, o),
     /**
      * What is shown of the files before a message goes, never at the box (R-F10, R-F8). details: for the tip of the limit, null: nothing;
-     * partly: file id → what this model gets of it, "the first 40 of 600 pages". messages: the new one last; typed: bytes set aside for
-     * what is typed in it.
+     * partly: file id → what this model gets of it, "the first 40 of 600 pages"; unseen: file id → the pages that are pictures, which it does
+     * not see, null: all (R-SP7). messages: the new one last; typed: bytes set aside for what is typed in it.
      */
     async words(build, messages, off, { typed = 0 } = {}) {
       const model = () => modelOf(off);
@@ -103,7 +108,8 @@ export function createFiles({ store, accountId, reading = webReading(), now = Da
       const short = made.files.filter((c) => c.as === 'start');
       const all = messages.flatMap((m) => m.files ?? []);
       const same = (id) => { const hash = all.find((f) => f.id === id)?.hash; return hash ? all.filter((f) => f.hash === hash).map((f) => f.id) : [id]; }; // the same text attached twice goes once
-      return { details: [line?.cut, line?.cost].filter(Boolean).join(' ') || null, partly: new Map(short.flatMap((c, i) => same(c.file.id).map((id) => [id, has[i].has]))) };
+      const unseen = new Map(made.files.filter((c) => c.shows === false).flatMap((c) => same(c.file.id).map((id) => [id, all.find((f) => f.id === id)?.scan ? null : numbers(c.file.about.drawn)])));
+      return { details: [line?.cut, line?.cost].filter(Boolean).join(' ') || null, unseen, partly: new Map(short.flatMap((c, i) => same(c.file.id).map((id) => [id, has[i].has]))) };
     },
   };
 }

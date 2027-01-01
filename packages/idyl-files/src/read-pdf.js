@@ -1,8 +1,9 @@
-// A PDF as text, page after page, by Mozilla's reader. Only the parts of the file that are needed are read; nothing is drawn, no script
-// of the file runs, no font and nothing else is taken from outside.
+// A PDF as text, page after page, by Mozilla's reader. Only the parts of the file that are needed are read; nothing is drawn here (draw-pdf.js), no
+// script of the file runs, no font and nothing else is taken from outside.
 import { getDocument, PDFDataRangeTransport } from '../vendor/pdf.js';
 import { contentsList } from './archive.js';
 import { createWriter, stop } from './blocks.js';
+import { PAGE_THIN, PICTURE_POINTS } from './limits.js';
 
 /** Character tables for Chinese, Japanese and Korean, only when a file asks for one. */
 class Tables {
@@ -14,6 +15,9 @@ class Tables {
     return Uint8Array.from(atob(t), (c) => c.charCodeAt(0));
   }
 }
+
+/** Where the decoders of fax, JBIG2 and JPEG 2000 pictures lie; pdf.js loads one when a picture needs it. */
+export const DECODERS = new URL('../vendor/', import.meta.url).href;
 
 class Range extends PDFDataRangeTransport {
   constructor(source, first, failed) { super(source.size, first, false); this.source = source; this.failed = failed; }
@@ -29,7 +33,11 @@ function pageText({ items }) {
   return out.replace(/[\f\u0000]/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-export async function readPdf(source, { emit, progress, alive }) {
+/**
+ * The file, opened by pdf.js. Only the parts of it that are needed are read, and nothing is taken from outside.
+ * @returns {{ task, wait }} wait(promise): that, or { code } where the file is locked or gone meanwhile
+ */
+export async function open(source, more = {}) {
   let lost; // a drive that is taken out would leave pdf.js waiting for ever
   const gone = new Promise((_, reject) => { lost = reject; });
   gone.catch(() => {});
@@ -37,16 +45,27 @@ export async function readPdf(source, { emit, progress, alive }) {
   const task = getDocument({
     range: new Range(source, first, lost), length: source.size, rangeChunkSize: 262_144, disableAutoFetch: true, disableStream: true,
     BinaryDataFactory: Tables, CMapReaderFactory: Tables, cMapUrl: 'none/', cMapPacked: true, useWorkerFetch: false, useWasm: false,
-    disableFontFace: true, useSystemFonts: false, enableXfa: false, isOffscreenCanvasSupported: false, isImageDecoderSupported: false, stopAtErrors: false, verbosity: 0,
+    disableFontFace: true, useSystemFonts: false, enableXfa: false, isOffscreenCanvasSupported: false, isImageDecoderSupported: false, stopAtErrors: false, verbosity: 0, maxImageSize: PICTURE_POINTS,
+    ...more,
   });
   task.onPassword = () => { lost(stop('locked')); };
-  const wait = (p) => Promise.race([p, gone]);
+  return { task, wait: (p) => Promise.race([p, gone]) };
+}
+/** Of what pdf.js or a source throws: an error with a code of say.js. */
+export const coded = (e) => (typeof e?.code === 'string' && e.code ? e : stop(e?.name === 'PasswordException' ? 'locked' : 'broken', String(e?.message ?? e).slice(0, 200)));
+export const end = (task) => Promise.race([task.destroy().catch(() => {}), new Promise((r) => { setTimeout(r, 1000); })]);
+
+/** draws: whoever asks can draw pages (draw-pdf.js): a file of pictures only is not refused, and those pages are named in `drawn`. */
+export async function readPdf(source, { emit, progress, alive, draws = false }) {
+  const { task, wait } = await open(source, draws ? { wasmUrl: DECODERS } : {});
   try {
     const doc = await wait(task.promise);
     const w = createWriter({ what: 'page', emit });
     const contents = contentsList();
     await outline(doc, contents, wait).catch((e) => { if (e?.code) throw e; });
     const empty = [];
+    const thin = [];
+    let shape = 0; // of the pages that may be drawn, the one nearest to a square: how long its short side is to its long one
     const broken = [];
     for (let i = 1; i <= doc.numPages; i++) {
       let text = '';
@@ -54,7 +73,9 @@ export async function readPdf(source, { emit, progress, alive }) {
         const page = await wait(doc.getPage(i));
         text = pageText(await wait(page.getTextContent()));
         page.cleanup();
-        if (!text) empty.push(i);
+        const little = text.length < 4 * PAGE_THIN && text.replace(/\s/g, '').length < PAGE_THIN;
+        if (little) (text ? thin : empty).push(i);
+        if (little && draws) { const { width, height } = page.getViewport({ scale: 1 }); shape = Math.max(shape, Math.min(width, height) / Math.max(width, height)); }
       } catch (e) {
         if (e?.code === 'gone' || e?.code === 'locked') throw e;
         broken.push(i);
@@ -66,14 +87,29 @@ export async function readPdf(source, { emit, progress, alive }) {
     }
     const pages = doc.numPages;
     if (broken.length === pages) throw stop('broken');
-    if (empty.length + broken.length === pages) throw stop('scanned');
-    return { ...(await w.end()), contents: contents.list, missing: { pages: empty, broken } };
+    if (!draws && empty.length + broken.length === pages) throw stop('scanned');
+    let drawn = draws ? empty : [];
+    // A scan often has a stamp as text on every page. Looked at are the first and the last such page: to look at all would unpack every picture.
+    if (draws && thin.length && 2 * (empty.length + thin.length) >= pages && await hasPicture(await wait(doc.getPage(thin[0])), wait) && await hasPicture(await wait(doc.getPage(thin.at(-1))), wait)) drawn = [...empty, ...thin].sort((a, b) => a - b);
+    return { ...(await w.end()), contents: contents.list, missing: { pages: draws ? [] : empty, broken }, ...(drawn.length ? { drawn, shape } : {}) };
   } catch (e) {
-    if (e?.code && typeof e.code === 'string') throw e;
-    throw stop(e?.name === 'PasswordException' ? 'locked' : 'broken', String(e?.message ?? e).slice(0, 200));
+    throw coded(e);
   } finally {
-    await Promise.race([task.destroy().catch(() => {}), new Promise((r) => { setTimeout(r, 1000); })]);
+    await end(task);
   }
+}
+
+/** Its numbers for "draw a picture" (OPS paintImageMaskXObject, paintImageXObject, paintInlineImageXObject). */
+const PAINTS = [83, 85, 86];
+/** A page has pictures as large as a page is, in one piece or in strips: half a million points, 700 by 800. */
+async function hasPicture(page, wait) {
+  let list;
+  try { list = await wait(page.getOperatorList()); } catch (e) { if (e?.code) throw e; return false; } // its text was read all the same
+  const { fnArray, argsArray } = list;
+  let points = 0;
+  fnArray.forEach((fn, i) => { if (PAINTS.includes(fn)) { const [a, w, h] = argsArray[i]; points += (a?.width ?? w) * (a?.height ?? h); } });
+  page.cleanup();
+  return points >= 500_000;
 }
 
 /** The PDF's own table of contents. */

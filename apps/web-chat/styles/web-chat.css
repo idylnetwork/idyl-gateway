@@ -675,6 +675,28 @@ body { overflow: hidden; }
 .chat-text.is-md th { min-width: 6.5em; font-weight: 560; background: var(--ink-800); }
 .chat-text.is-md [data-align="right"] { text-align: right; }
 .chat-text.is-md [data-align="center"] { text-align: center; }
+/* Charts (chart.js): drawn for two widths, one of them shown. Eight colours that stay apart for every eye, in this order. */
+.chat-text.is-md .md-chart { container-type: inline-size; margin: 4px 0 14px; }
+.chat-text.is-md .md-chart svg { width: 100%; height: auto; max-width: 640px; overflow: visible; font: 12px var(--font-ui); font-variant-numeric: tabular-nums; }
+.chat-text.is-md .md-chart svg.is-narrow { display: none; max-width: 420px; }
+@container (max-width: 520px) { .chat-text.is-md .md-chart svg.is-wide { display: none; } .chat-text.is-md .md-chart svg.is-narrow { display: block; } }
+.md-chart .ch-text { fill: var(--bone-2); }
+.md-chart .ch-text.is-name { fill: var(--bone); }
+.md-chart .ch-text.is-tick { fill: var(--mute); }
+.md-chart .ch-text.is-number { fill: var(--bone); }
+.md-chart .ch-grid { stroke: var(--line); }
+.md-chart .ch-base { stroke: var(--line-strong); }
+.md-chart .ch-1 { --ch: #d28e05; } .md-chart .ch-2 { --ch: #338ced; } .md-chart .ch-3 { --ch: #eb6263; } .md-chart .ch-4 { --ch: #9887ef; }
+.md-chart .ch-5 { --ch: #0aac23; } .md-chart .ch-6 { --ch: #00a888; } .md-chart .ch-7 { --ch: #e76624; } .md-chart .ch-8 { --ch: #e24d8b; }
+.md-chart .ch-fill { fill: var(--ch); }
+.md-chart .ch-line { fill: none; stroke: var(--ch); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.md-chart .ch-dot { fill: var(--ch); stroke: var(--ink-950); stroke-width: 2; }
+.md-chart .ch-slice { stroke: var(--ink-950); stroke-width: 2; }
+.md-chart .ch-slice:hover { opacity: .85; }
+.md-chart .ch-band { fill: transparent; }
+.md-chart .ch-band:hover { fill: rgb(255 255 255 / .05); }
+.chat-text.is-md .md-chart-table > summary { width: fit-content; margin: 6px 0; font-size: 12.5px; color: var(--mute); cursor: pointer; }
+.chat-text.is-md .md-chart-table > summary:hover { color: var(--bone-2); }
 /* Colours in code (code-colors.js) */
 .chat-text.is-md .code-comment { color: var(--mute); }
 .chat-text.is-md .code-string { color: #9bd8ae; }

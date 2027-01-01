@@ -25,7 +25,7 @@ export const WEB_MANIFEST_PATH = '/v1/web-manifest';
 export const WEB_TREES = Object.freeze(['apps/web-chat', 'packages/idyl-protocol/src', 'packages/idyl-protocol/vendor', 'packages/idyl-files/src']);
 export const WEB_SINGLE = Object.freeze([
   ...['client.js', 'g0.js', 'protocol.js', 'store.js', 'transport.js', 'quote-verifier.js', 'index.js', 'quote/dcap.js'].map((f) => `packages/idyl-verify/src/${f}`),
-  ...['parts.js', 'pdf.js', 'cmaps.js', 'LICENSES.txt'].map((f) => `packages/idyl-files/vendor/${f}`),
+  ...['parts.js', 'pdf.js', 'cmaps.js', 'jbig2_nowasm_fallback.js', 'openjpeg_nowasm_fallback.js', 'LICENSES.txt'].map((f) => `packages/idyl-files/vendor/${f}`),
 ]);
 /** The one worker of the page: it reads the files a person attaches, in the browser, and gets a policy without any connection. */
 export const WEB_WORKER = 'packages/idyl-files/src/web-worker.js';

@@ -14,8 +14,8 @@ export function startWorker() {
     end: () => { end = () => {}; w.terminate(); },
   };
 }
-/** @returns {{ read(name: string, file: Blob, o), look(calls, o) }} */
-export function webReading({ start = startWorker, ...o } = {}) {
+/** @returns {{ read(name: string, file: Blob, o), look(calls, o), draw(file: Blob, pages: number[], o) }} draws: this browser can draw in a worker */
+export function webReading({ start = startWorker, draws = typeof OffscreenCanvas === 'function', ...o } = {}) {
   const reading = createReading({ start, ...o });
-  return { read: (name, blob, p) => reading.read({ name, source: { blob } }, p), look: reading.look };
+  return { read: (name, blob, p) => reading.read({ name, source: { blob }, draws }, p), look: reading.look, draw: (blob, pages, p) => reading.draw({ source: { blob }, pages }, p) };
 }

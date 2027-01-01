@@ -9,10 +9,12 @@ import { goesLine } from './say.js';
 /** What a model takes in, where the catalog does not say it. */
 export const CONTEXT_UNKNOWN = 32_768;
 
-/** The record of a file that was read, as a message keeps it. id: { ref } or { id }, as its host names it. */
+/** Every page that can be read is a picture (R-SP7). */
+const scanned = ({ drawn, missing: m, n }) => Boolean(drawn && drawn.length + (m?.broken?.length ?? 0) === n[0]);
+/** The record of a file that was read, as a message keeps it. id: { ref } or { id }, as its host names it. scan: a model that sees no pictures gets nothing of it. */
 export function recordOf(id, about, text) {
   const note = missing(about).join(' ');
-  return { ...id, name: about.name, kind: about.kind, size: about.size, bytes: about.bytes, hash: about.hash, ...(text === undefined ? { large: true } : {}), ...(note ? { note } : {}),
+  return { ...id, name: about.name, kind: about.kind, size: about.size, bytes: about.bytes, hash: about.hash, ...(text === undefined ? { large: true } : {}), ...(note ? { note } : {}), ...(scanned(about) ? { scan: true } : {}),
     goes: textBytes(fileText({ n: 1, file: { about }, as: text === undefined ? 'parts' : 'whole' }, text)) - 2 };
 }
 

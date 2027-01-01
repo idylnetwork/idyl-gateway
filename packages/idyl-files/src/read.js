@@ -33,11 +33,12 @@ async function kindOf(name, source) {
 /**
  * @param {{ size: number, read: Function }} source
  * @param {{ name: string, emit: (text: string) => Promise<void>, restart?: () => Promise<void>, progress?: (share: number) => void, alive?: () => void }} o
- *   emit: a piece of a large file's text, in order; restart: what was given so far does not count; most: bytes an archive may unpack to (UNPACKED_MAX)
- * @returns {Promise<object>} about: { v, kind, name, size, what, n, bytes, chars, blocks, contents, missing, parts?, delimiter?, encoding?, head } and,
+ *   emit: a piece of a large file's text, in order; restart: what was given so far does not count; most: bytes an archive may unpack to (UNPACKED_MAX);
+ *   draws: its pages can be drawn later (read-pdf.js)
+ * @returns {Promise<object>} about: { v, kind, name, size, what, n, bytes, chars, blocks, contents, missing, drawn?, shape?, parts?, delimiter?, encoding?, head } and,
  *   of a small file, its `text`. Throws { code } (say.js NOT)
  */
-export async function readFile(source, { name, emit, restart = null, progress = () => {}, alive = () => {}, most }) {
+export async function readFile(source, { name, emit, restart = null, progress = () => {}, alive = () => {}, most, draws = false }) {
   const shown = cleanName(name);
   if (!shown) throw stop('no_name');
   if (!source.size) throw stop('empty');
@@ -49,7 +50,7 @@ export async function readFile(source, { name, emit, restart = null, progress = 
   const take = async (text) => { if (head.length < DESCRIPTION_ONE) head += text.slice(0, DESCRIPTION_ONE - head.length); sent++; await emit(text); };
   let got;
   try {
-    got = await (await READERS[kind]())(source, { emit: take, progress, alive, most, name: shown });
+    got = await (await READERS[kind]())(source, { emit: take, progress, alive, most, draws, name: shown });
   } catch (e) {
     if (e?.code !== 'rows' || (sent && !restart)) throw e?.code === 'rows' ? stop('broken') : e;
     if (sent) await restart();
@@ -57,7 +58,7 @@ export async function readFile(source, { name, emit, restart = null, progress = 
     kind = 'text'; // called a table, and is none
     got = await (await READERS.text())(source, { emit: take, progress, alive, most, name: shown });
   }
-  if (!got.chars || got.text?.trim() === '') throw stop('no_text');
+  if (!got.chars || (got.text?.trim() === '' && !got.drawn)) throw stop('no_text');
   return { v: 1, kind, name: shown, size: source.size, ...got, head: got.text === undefined ? head : '' };
 }
 export const readBytes = (bytes, o) => readFile(bytesSource(bytes), o);

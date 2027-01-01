@@ -224,6 +224,8 @@ export const ATTACHED_FILES = 'Attached files';
 export const READING = (share) => `Reading ${Math.floor(100 * share)}%`;
 /** On the file itself, a small sign with these words (R-F8). */
 export const FILE_PARTLY = (has) => `This model gets only ${has}.`;
+/** pages: "3, 7 to 9"; null: all of them. */
+export const FILE_UNSEEN = (pages) => (pages ? `This model can’t see some pages, for they are pictures: ${pages}.` : 'This model can’t see the pages of this file: they are pictures.');
 export const FILE_STAYS = 'This model makes a picture from your words alone. The file stays here.';
 export const FILE_AGAIN = (name) => `“${name}” is attached already.`;
 export const FILES_NOT_KEPT = 'This browser could not keep your files with this conversation. Attach them again if you need them later.';

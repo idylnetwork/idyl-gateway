@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Rebuilds the libraries that read files, and compares them with the committed copies, or writes them:
 //   parts.js   zip.js (opens single entries of an archive), saxes (XML in pieces), papaparse (CSV in pieces)
-//   pdf.js     pdf.js of Mozilla, its reader and its worker in one, without drawing
+//   pdf.js     pdf.js of Mozilla, its reader and its worker in one
+//   jbig2_nowasm_fallback.js, openjpeg_nowasm_fallback.js   for pages that are drawn: fax and JBIG2 pictures, and JPEG 2000. As plain
+//              JavaScript, since the page's policy allows no WebAssembly; pdf.js asks for them by these names
 //   cmaps.js   the character tables of Chinese, Japanese and Korean PDFs, loaded only when one needs them
 //   LICENSES.txt
 //
@@ -54,13 +56,15 @@ try {
   if (!at('pdfjs-dist/legacy/build/pdf.min.mjs').includes(`core-js/blob/v${core}/LICENSE`)) throw new Error('pdf.js has another core-js inside than package.json names');
   licences.push(`core-js ${core} (MIT), inside pdf.js\n\n${at('core-js/LICENSE')}`);
   licences.push(`The JavaScript that loads qcms (MIT), inside pdf.js; qcms itself is not here\n\n${at('pdfjs-dist/wasm/LICENSE_PDFJS_QCMS')}\n\n${at('pdfjs-dist/wasm/LICENSE_QCMS')}`);
-  licences.push(`The JavaScript that loads OpenJPEG (BSD-2-Clause), inside pdf.js; OpenJPEG itself is not here\n\n${at('pdfjs-dist/wasm/LICENSE_PDFJS_OPENJPEG')}`);
+  licences.push(`OpenJPEG (BSD-2-Clause) in openjpeg_nowasm_fallback.js, and the JavaScript that loads it\n\n${at('pdfjs-dist/wasm/LICENSE_PDFJS_OPENJPEG')}\n\n${at('pdfjs-dist/wasm/LICENSE_OPENJPEG')}`);
+  licences.push(`The JBIG2 and fax decoder of PDFium (BSD-3-Clause, Apache-2.0) in jbig2_nowasm_fallback.js, and the JavaScript that loads it\n\n${at('pdfjs-dist/wasm/LICENSE_PDFJS_JBIG2')}\n\n${at('pdfjs-dist/wasm/LICENSE_JBIG2')}`);
   licences.push(`sax 1.2.4 (ISC), of which saxes is a fork\n\n${at('sax/LICENSE')}`);
   licences.push(`The character tables in cmaps.js\n\n${readFileSync(path.join(cmaps, 'LICENSE'), 'utf8').trim()}`);
   const out = {
     'parts.js': head('ZIP, XML and CSV for reading attached files.', ['@zip.js/zip.js', 'saxes', 'xmlchars', 'papaparse']) + bundle('entry-parts.js'),
     'pdf.js': head('PDF for reading attached files.', ['pdfjs-dist']) + bundle('entry-pdf.js', ['--external:node:*', '--external:fs', '--external:url', '--external:module', '--external:@napi-rs/canvas']),
     'cmaps.js': `${head('Character tables for PDFs in Chinese, Japanese and Korean, from pdfjs-dist.', ['pdfjs-dist'])}export default {\n${tables.join('\n')}\n};\n`,
+    ...Object.fromEntries([['jbig2_nowasm_fallback.js', 'Fax and JBIG2 pictures in PDFs.'], ['openjpeg_nowasm_fallback.js', 'JPEG 2000 pictures in PDFs.']].map(([f, title]) => [f, head(title, ['pdfjs-dist']) + at(`pdfjs-dist/wasm/${f}`) + '\n'])),
     'LICENSES.txt': `${licences.join(`\n\n${'-'.repeat(78)}\n\n`)}\n`,
   };
   for (const [name, text] of Object.entries(out)) {

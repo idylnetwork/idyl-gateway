@@ -1,7 +1,7 @@
 // The three tools by which a model reads attached files (R-F7): the same in an answer, in a task, on Desktop and in the web chat.
 // check() turns a call into a question for the reader; tell() turns the reader's answer into the text the model gets.
-import { PART_MAX, PLACES_MAX, ROWS_MAX } from './limits.js';
-import { marked } from './carry.js';
+import { PAGES_MOST, PART_MAX, PLACES_MAX, ROWS_MAX } from './limits.js';
+import { marked, pictured } from './carry.js';
 import { bad, CONDITIONS, partOf, places, placeWord, SUMS, thousands } from './places.js';
 
 const FILE = { type: 'integer', description: 'The number of the attached file, as in "Attached file 2".' };
@@ -42,13 +42,16 @@ export const TOOLS = Object.freeze([
 ]);
 export const TOOL_NAMES = Object.freeze(TOOLS.map((t) => t.name));
 export const isFileTool = (name) => TOOL_NAMES.includes(name);
-/** As a provider takes them. */
-export const definitions = () => TOOLS.map(({ name, description, parameters }) => ({ type: 'function', function: { name, description, parameters } }));
+/** As a provider takes them. pages: there are some that attached_read shows as pictures (R-SP4). */
+export const definitions = ({ names = TOOL_NAMES, pages = false } = {}) => TOOLS.filter((t) => names.includes(t.name)).map(({ name, description, parameters }) => ({ type: 'function', function: { name, description: pages && name === 'attached_read' ? `${description} Pages of a PDF that are pictures are shown to you, at most ${PAGES_MOST} at once.` : description, parameters } }));
 
 /** The files a model can ask for: of carry(), each once. */
 export const reachable = (carried) => [...new Map(carried.flat().filter((c) => c.as !== 'again').map((c) => [c.n, c])).values()];
-/** R-F7: offered where they can do something, that is for a file in parts or a table. */
-export const wanted = (carried) => reachable(carried).some((c) => c.as === 'parts' || c.file.about.what === 'row');
+/** R-F7: the tools that can do something here: all for a file in parts or a table; for pages that are pictures the one that shows them. */
+export function wanted(carried) {
+  const files = reachable(carried);
+  return files.some((c) => c.as === 'parts' || c.file.about.what === 'row') ? TOOL_NAMES : files.some((c) => c.shows) ? ['attached_read'] : [];
+}
 
 const said = (files) => files.map((c) => `${c.n} (${c.file.about.name})`).slice(0, 50).join(', ');
 /**
@@ -81,8 +84,11 @@ const use = (o) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => `${k}=
 const Word = (w) => w[0].toUpperCase() + w.slice(1);
 const sheetName = (about, part) => (about.parts?.length > 1 ? about.parts[part].name : null);
 
-/** @param {object[]} results one for each file of the question, in order: what look.js and table.js give, or { error } */
-export function tell({ look, args, files }, results) {
+/**
+ * @param {object[]} results one for each file of the question, in order: what look.js and table.js give, or { error }
+ * @param {Map<number, string>} [shown] of the pages that are pictures: what came of each (carry.js marked)
+ */
+export function tell({ look, args, files }, results, shown = null) {
   if (look === 'search') return found(args, files, results);
   const [c] = files;
   const [r] = results;
@@ -101,7 +107,7 @@ export function tell({ look, args, files }, results) {
     const end = !r.next ? `(End of ${sheet ? `sheet “${sheet}”` : 'file'} - total ${all} ${word}${all === 1 ? '' : 's'})`
       : r.next.skip ? `(${Word(word)} ${r.next.offset} goes on. Use ${use({ sheet, ...r.next })} to continue.)`
         : `(Showing ${word}s ${r.from}-${r.to} of ${all}${sheet ? ` in sheet “${sheet}”` : ''}. Use ${use({ sheet, offset: r.next.offset })} to continue.)`;
-    return `${title}${on}. ${DATA}\n\n${columns}${marked(about.what, r.text, { from: r.from, skip: Number(args.skip) || 0 }).replace(/\n$/, '')}\n\n${cut}${end}`;
+    return `${title}${on}. ${DATA}\n\n${columns}${marked(about.what, r.text, { from: r.from, skip: Number(args.skip) || 0, shown: shown ?? pictured(about) }).replace(/\n$/, '')}\n\n${cut}${end}`;
   }
   const notes = [];
   if (r.groups !== null) notes.push(`${thousands(r.groups)} ${r.groups === 1 ? 'group' : 'groups'}${r.lines.length < r.groups ? `, ${thousands(r.lines.length)} shown` : ''}.`);
@@ -133,7 +139,7 @@ function found(args, files, results) {
       ...(next && show.length ? [`(More places. Use file=${c.n} and offset=${next} to continue.)`] : [])].join('\n'));
   }
   if (without.length && (total || files.length > 1)) out.push(`Nothing found in: ${said(without)}.`);
-  if (!total && files.length === 1 && !results[0].error) return `Nothing found for “${String(args.query).slice(0, 200)}” in attached file ${files[0].n}: ${files[0].file.about.name}. Try other words${files[0].file.about.missing?.pages?.length ? '; some of its pages have no text' : ''}.`;
+  if (!total && files.length === 1 && !results[0].error) return `Nothing found for “${String(args.query).slice(0, 200)}” in attached file ${files[0].n}: ${files[0].file.about.name}. Try other words${files[0].file.about.missing?.pages?.length || files[0].file.about.drawn ? '; some of its pages have no text' : ''}.`;
   return `${total ? `${DATA}\n\n` : ''}${out.join('\n\n')}`;
 }
 

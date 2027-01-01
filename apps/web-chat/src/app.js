@@ -20,6 +20,7 @@ import { openPictures, memoryPictures } from './picture-store.js';
 import { pictureMode, pictureModel, pieces, tailOf, fileName, shapeOf, PROMPT_MAX } from './pictures.js';
 import { viewOf } from './steps.js';
 import { wallets, walletSignIn } from './wallet.js';
+import { chartEl } from './chart.js';
 import { inline, markdownEl, parse, streamInto } from './markdown.js';
 import { h, copyAnswer, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
 import { createStage, stageOf } from './picture-motion.js';
@@ -54,6 +55,7 @@ const capText = (c) => (c === NO_LIMIT ? 'No limit' : `${fmtMicro(c)} cap`);
 globalThis.idyl = Object.freeze({
   pilotOpenUrl: (url) => { if (globalThis.confirm(`Open this link in a new tab?\n\n${url}`)) globalThis.open(url, '_blank', 'noopener,noreferrer'); },
   copy: (text) => globalThis.navigator.clipboard?.writeText(String(text)),
+  chart: chartEl,
   tableCorner: (b) => menuButton(T.SAVE, (button, holder) => openMenu(button, T.SAVE, T.SAVE_TABLE.map(([ending, name]) => [null, null, name, () => saveTable(b, ending)]), holder), ' is-table'),
 });
 
@@ -1526,7 +1528,7 @@ function messageEl(m, open = false) {
   const cls = ['chat-msg', 'is-assistant', m.pending ? 'is-pending' : '', m.label ? `is-${m.label}` : '', m.error ? 'is-error' : ''].join(' ');
   // The last piece is always there: the answer goes on in it.
   const view = viewOf(m); // what it wrote between its looks into files stands folded with them
-  const body = pieces(view).map(({ text, picture, search, read, made }) => [text.trim() ? markdownEl(document, text) : picture || search || read || made ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : search ? searchEl(search) : read ? readEl(read) : made ? fileEl(made, state.icon, saveFile) : null]);
+  const body = pieces(view).map(({ text, picture, search, read, made }, i, all) => [text.trim() ? markdownEl(document, text, { writing: m.pending && i === all.length - 1 }) : picture || search || read || made ? null : h('div', { class: 'chat-text' }), picture ? pictureEl(picture, m.direct) : search ? searchEl(search) : read ? readEl(read) : made ? fileEl(made, state.icon, saveFile) : null]);
   const foot = [];
   if (!m.pending && view.content.trim()) foot.push(copyAnswer(view.content), menuButton(T.SAVE, (button, holder) => openMenu(button, T.SAVE, T.SAVE_ANSWER.map(([ending, name]) => [null, null, name, () => saveAnswer(view.content, ending)]), holder)));
   const asked = m === state.conv?.messages.at(-1) ? state.conv.messages.at(-2) : null;
@@ -1787,14 +1789,14 @@ function renderFiles(off) {
     const at = `${conv?.id} ${off.id} ${off.price_in}`;
     const typed = typedRoom($('#prompt').value);
     const mine = instructions();
-    const key = JSON.stringify([at, conv?.messages.length, conv?.messages.at(-1)?.id, off.context_window, off.tools_mode, off.tools, list.map((f) => f.id), typed, mine]);
+    const key = JSON.stringify([at, conv?.messages.length, conv?.messages.at(-1)?.id, off.context_window, off.tools_mode, off.tools, seesNow(off), list.map((f) => f.id), typed, mine]);
     if (filesSaid.key !== key) {
       const said = (filesSaid = { ...(filesSaid.at === at ? filesSaid : {}), key, at, model: off.id });
       const messages = [...(conv?.messages ?? []), { role: 'user', content: '', files: list }];
       state.files.words((say, o) => turns(messages, pictureMode(state.api.images(), off, wantPictures()), null, { say, read: o.read, instructions: mine, day: newDay(conv?.messages ?? [], Date.now()), seeks: maySearch(off), opens: mayRead(off) }), messages, off, { typed }).catch(() => null).then((word) => {
         if (filesSaid !== said) return;
         said.details = word?.details ?? null;
-        said.partly = new Map([...(word?.partly ?? [])].map(([id, has]) => [id, T.FILE_PARTLY(has)]));
+        said.partly = new Map([...[...(word?.partly ?? [])].map(([id, has]) => [id, T.FILE_PARTLY(has)]), ...[...(word?.unseen ?? [])].map(([id, pages]) => [id, T.FILE_UNSEEN(pages)])]);
         renderFiles(picked()); // another one may be picked by now
       });
     }
@@ -1804,13 +1806,15 @@ function renderFiles(off) {
 /** The person's word that this model gets the text alone: for this conversation, until pictures go along again. */
 const agreed = () => (state.conv ?? state.pref).textOnly ?? null;
 function agree(id) { const at = state.conv ?? state.pref; if (id) at.textOnly = id; else delete at.textOnly; }
+/** A PDF of pictures only is one of the files of these messages: a model that does not see gets nothing of it (R-SP7). */
+const scansIn = (messages) => messages.some((m) => m.files?.some((f) => f.scan));
 /** The model does not see and there are pictures: nothing goes until the person has chosen (R-V11). null: nothing to choose. */
 function sightWord(off) {
   const waiting = state.draft.list.filter((x) => x.kept);
-  if (!off?.available || seesNow(off) || (!state.draft.list.length && !state.conv)) return null;
+  if (!off?.available || seesNow(off) || (!state.draft.list.length && !state.fileDraft.list.length && !state.conv)) return null;
   const now = goingOn();
   const makes = off.kind === 'picture'; // it gets the text of one message, never the conversation
-  if (!waiting.length && (makes || !now.size)) return null;
+  if (!waiting.length && (makes || !(now.size || scansIn([{ files: state.fileDraft.list }, ...state.conv?.messages ?? []])))) return null;
   if (agreed() === off.id) return null;
   const why = makes ? 'makes' : state.saw.has(off.id) || state.conv?.sight === off.id ? 'now' : 'never';
   const back = [state.conv?.sight, state.sawLast].map((id) => state.offerings.find((o) => o.id === id)).find((o) => o?.available && seesNow(o)) ?? null;
@@ -2169,7 +2173,7 @@ async function sendNow(again, wrote) {
   }
   if (waiting.some((x) => x.reading) || (!again && !drawing && state.fileDraft.reading) || (!again && sightWord(off))) return; // the line beside the box asks; what is written stays
   if (old && drawing && (old.shown?.length || old.files?.length)) return notice(T.WORDS_ALONE);
-  if (old && !drawing && !seesNow(off) && agreed() !== off.id && going(line.slice(0, place + 1), state.shown, sightLimits()).size) return notice(T.ANSWERED_BLIND);
+  if (old && !drawing && !seesNow(off) && agreed() !== off.id && (going(line.slice(0, place + 1), state.shown, sightLimits()).size || scansIn(line.slice(0, place + 1)))) return notice(T.ANSWERED_BLIND);
   if (state.asks?.id === off.id) { // R-P7: asked for a price: only the button there says yes, so the keys stay in the box
     Object.assign(state.asks, { again, box: boxNow() }); // the question is about what was sent last
     $('#spare').dataset.key = ''; // said once more to a screen reader

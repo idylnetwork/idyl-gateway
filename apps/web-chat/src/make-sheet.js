@@ -6,12 +6,28 @@ import { plainText } from './plain-text.js';
 import { zip } from './zip.js';
 
 const QUOTE = /[ \t]*(?=")/y;
+const FORMULA = / *=/y;
 
+/** Where a formula without quotes round it ends: a comma in its brackets, braces or texts is its own, =SUMPRODUCT(B2:B6,C2:C6). -1: it is not whole in this line. */
+function formulaEnd(s, from, sign) {
+  let depth = 0;
+  let text = '';
+  for (let i = from; i <= s.length && i - from <= 8000; i++) {
+    const c = s[i];
+    if (c === undefined || c === '\n' || (c === sign && !depth && !text)) return depth || text ? -1 : i;
+    if (text) { if (c === text) text = ''; } else if (c === '"' || c === "'") text = c;
+    else if (c === '(' || c === '{') depth++;
+    else if ((c === ')' || c === '}') && --depth < 0) return -1;
+  }
+  return -1;
+}
 /** Rows of CSV, each { cells, quoted }: quoted[i], the cell stood in quotes. */
 export function csvRows(text, sign = ',') {
   const rows = [];
   let row = { cells: [], quoted: [] };
+  let broken = 0;
   const s = text.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n');
+  const slashed = /\\"[^",;\t\n ]/.test(s); // \" with more of the cell behind it: a quote inside a cell is written so here, not as ""
   const end = () => { rows.push(row); row = { cells: [], quoted: [] }; };
   for (let i = 0; i < s.length;) {
     let cell = '';
@@ -21,6 +37,7 @@ export function csvRows(text, sign = ',') {
       for (i = s.indexOf('"', i) + 1; i < s.length; ) {
         const q = s.indexOf('"', i);
         if (q === -1) { cell += s.slice(i); i = s.length; break; }
+        if (slashed && s[q - 1] === '\\') { cell += `${s.slice(i, q - 1)}"`; i = q + 1; continue; }
         cell += s.slice(i, q);
         i = q + 1;
         if (s[i] !== '"') break;
@@ -29,7 +46,11 @@ export function csvRows(text, sign = ',') {
       }
     }
     const from = i;
-    while (i < s.length && s[i] !== sign && s[i] !== '\n') i++;
+    FORMULA.lastIndex = i;
+    const formula = !quoted && broken < 1000 && FORMULA.test(s); // not without end: each look at a broken one costs up to 8,000 signs
+    const whole = formula ? formulaEnd(s, i, sign) : -1;
+    if (formula && whole < 0) broken++;
+    if (whole >= 0) i = whole; else while (i < s.length && s[i] !== sign && s[i] !== '\n') i++;
     const rest = s.slice(from, i);
     row.cells.push(quoted ? cell + rest.trimEnd() : rest.trim());
     row.quoted.push(quoted);

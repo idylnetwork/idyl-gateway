@@ -54,6 +54,8 @@ COPY packages/idyl-files/package.json /app/packages/idyl-files/package.json
 COPY packages/idyl-files/vendor/parts.js /app/packages/idyl-files/vendor/parts.js
 COPY packages/idyl-files/vendor/pdf.js /app/packages/idyl-files/vendor/pdf.js
 COPY packages/idyl-files/vendor/cmaps.js /app/packages/idyl-files/vendor/cmaps.js
+COPY packages/idyl-files/vendor/jbig2_nowasm_fallback.js /app/packages/idyl-files/vendor/jbig2_nowasm_fallback.js
+COPY packages/idyl-files/vendor/openjpeg_nowasm_fallback.js /app/packages/idyl-files/vendor/openjpeg_nowasm_fallback.js
 COPY packages/idyl-files/vendor/LICENSES.txt /app/packages/idyl-files/vendor/LICENSES.txt
 # A web page's bytes to text and links (services/gateway-tee/src/reader.js).
 COPY packages/page-text/src /app/packages/page-text/src

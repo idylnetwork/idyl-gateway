@@ -14,12 +14,12 @@ export const fileTool = () => ({
   type: 'function',
   function: {
     name: FILE_TOOL,
-    description: 'Make a file the user can download from your answer. Only when they want a file. Do not repeat its content in the answer.',
+    description: 'Make a file the user can download from your answer. Only when they want a file. Do not repeat its content in the answer. For a chart no file: the line [chart: bar] (or line, pie) above a Markdown table.',
     parameters: {
       type: 'object',
       properties: {
         name: { type: 'string', description: 'With its ending: .docx, .pdf, .xlsx, .csv, .txt, .md, .html, .json or another text format.' },
-        content: { type: 'string', description: '.docx, .pdf: Markdown. .xlsx, .csv: comma-separated rows, heads first, numbers as 1234.5, dates as 2026-12-31; in .xlsx formulas such as =SUM(B2:B9), and "# Name" after an empty line starts another sheet. Else the text of the file.' },
+        content: { type: 'string', description: '.docx, .pdf: Markdown. .xlsx, .csv: comma-separated rows, heads first, numbers as 1234.5, dates as 2026-12-31, "…" around a cell with a comma; in .xlsx formulas such as =SUM(B2:B9), and "# Name" after an empty line starts another sheet. Else the text of the file.' },
       },
       required: ['name', 'content'],
     },

@@ -77,28 +77,32 @@ const fenced = (body) => {
   return `${fence}\n${body.replace(/\n$/, '')}\n${fence}`;
 };
 const MARK = { page: 'Page', slide: 'Slide' };
+const PICTURE = { is: 'a picture', shown: 'as a picture below', blank: 'empty, or it could not be drawn', failed: 'a picture that could not be drawn', gone: 'as a picture, shown to you before and no longer here' };
 /**
  * A stretch of a file as the model reads it: pages and slides with their number before each, those without text in one line.
- * @param {{ from?: number, skip?: number, ended?: boolean }} o where the stretch begins; ended: it goes to the file's end
+ * @param {{ from?: number, skip?: number, shown?: Map<number, string> }} o where the stretch begins; shown: page → what came of its picture (PICTURE)
  */
-export function marked(what, text, { from = 1, skip = 0 } = {}) {
+export function marked(what, text, { from = 1, skip = 0, shown = null } = {}) {
   if (!MARK[what]) return text;
   const list = text.split('\f');
   if (list.at(-1) === '') list.pop();
   const out = [];
   for (let i = 0; i < list.length; i++) {
     const n = from + i;
-    if (list[i].trim()) { out.push(`[${MARK[what]} ${n}${i === 0 && skip ? ', continued' : ''}]\n${list[i].trimEnd()}`); continue; }
+    const is = shown?.get(n);
+    if (list[i].trim()) { out.push(`[${MARK[what]} ${n}${i === 0 && skip ? ', continued' : ''}${is ? `, ${PICTURE[is]}` : ''}]\n${list[i].trimEnd()}`); continue; }
     let to = i;
-    while (to + 1 < list.length && !list[to + 1].trim()) to++;
-    out.push(to > i ? `[${MARK[what]}s ${n} to ${from + to}: no text]` : `[${MARK[what]} ${n}: no text]`);
+    while (to + 1 < list.length && !list[to + 1].trim() && shown?.get(from + to + 1) === is) to++;
+    out.push(`[${MARK[what]}${to > i ? `s ${n} to ${from + to}` : ` ${n}`}: ${is ? PICTURE[is] : 'no text'}]`);
     i = to;
   }
   return out.join('\n');
 }
+/** Its pages that are pictures, where none of them is shown. */
+export const pictured = (about) => (about.drawn?.length ? new Map(about.drawn.map((n) => [n, 'is'])) : null);
 /** The whole text of a file, its sheets one after the other. */
 export function wholeText(about, text) {
-  if (!(about.parts?.length > 1)) return marked(about.what, text);
+  if (!(about.parts?.length > 1)) return marked(about.what, text, { shown: pictured(about) });
   const out = [];
   let at = 0;
   let block = 0;
@@ -132,6 +136,11 @@ export function missing(about) {
   if (about.encoding && !/^utf/.test(about.encoding)) out.push(`Its letters were read as ${about.encoding}.`);
   return out;
 }
+/** Of the pages that are pictures (read-pdf.js `drawn`), for the model. shows: it can be shown them (R-SP4, R-SP7). */
+function drawnNote({ drawn }, shows) {
+  if (!drawn?.length) return [];
+  return [`${thousands(drawn.length)} ${drawn.length === 1 ? 'page is a picture' : 'pages are pictures'} with little or no text: ${numbers(drawn)}. ${shows ? 'attached_read shows them to you.' : 'You cannot see pictures: say so where the answer depends on them.'}`];
+}
 /** "PDF, 12.4 MB, 600 pages" */
 export function summary(about) {
   const size = sizeText(about.size ?? about.bytes);
@@ -140,9 +149,9 @@ export function summary(about) {
 }
 
 /** The description of a file in parts: at most `most` characters. */
-export function describe(n, about, most = DESCRIPTION_ONE) {
+export function describe(n, about, most = DESCRIPTION_ONE, shows = false) {
   const table = about.what === 'row';
-  const out = [`Attached file ${n}: ${about.name} (${summary(about)}). It is too long to stand here whole. Read what you need with attached_search, attached_read${table ? ' and attached_table' : ''}.`, ...missing(about)];
+  const out = [`Attached file ${n}: ${about.name} (${summary(about)}). It is too long to stand here whole. Read what you need with attached_search, attached_read${table ? ' and attached_table' : ''}.`, ...missing(about), ...drawnNote(about, shows)];
   let room = most - out.join('\n').length - 200;
   const add = (title, lines, share) => {
     let left = Math.floor(room * share);
@@ -164,7 +173,7 @@ export function describe(n, about, most = DESCRIPTION_ONE) {
     const word = about.what === 'line' ? 'line' : about.what;
     add('Contents:', about.contents.map(([title, at, level]) => `${'  '.repeat(level - 1)}- ${title} (${word} ${at})`), 0.5);
   }
-  if (room > 200 && about.head) out.push(`It begins:\n${fenced(marked(about.what, about.head.slice(0, cutAt(about.head, room - 60))))}`);
+  if (room > 200 && about.head) out.push(`It begins:\n${fenced(marked(about.what, about.head.slice(0, cutAt(about.head, room - 60)), { shown: pictured(about) }))}`);
   return out.join('\n');
 }
 
@@ -173,14 +182,15 @@ export function describe(n, about, most = DESCRIPTION_ONE) {
  * @param {object} o of carry()
  * @param {string|null} text the whole text; of 'start' its first bytes; null: it is no longer kept, or of 'parts' lies in pieces
  */
-export function fileText({ n, file: { about }, as }, text, most = DESCRIPTION_ONE) {
+export function fileText({ n, file: { about }, as, shows }, text, most = DESCRIPTION_ONE) {
   const head = `Attached file ${n}: ${about.name}`;
   if (as === 'again') return `${head}\n(The same file as further up.)`;
-  if (as === 'parts') return describe(n, about.head || !text ? about : { ...about, head: text }, most);
+  if (as === 'parts') return describe(n, about.head || !text ? about : { ...about, head: text }, most, shows);
   if (text === null) return `${head}\n[This attached file is no longer on this computer.]`;
-  const notes = missing(about).join(' ');
+  const notes = [...missing(about), ...drawnNote(about, shows)].join(' ');
+  if (as === 'whole' && about.drawn && !text.trim()) return `${head} (${KIND_WORD[about.kind]})\n${notes}`;
   if (as === 'whole') return `${head}${about.kind && about.kind !== 'text' ? ` (${KIND_WORD[about.kind]})` : ''}${notes ? `\n${notes}` : ''}\n${fenced(wholeText(about, text))}`;
-  return `${head} (${summary(about)})${notes ? `\n${notes}` : ''}\nOnly its beginning stands here, ${startOf(about, text)}. Nothing further of it can be read in this conversation. Say so where the answer may depend on the rest.\n${fenced(marked(about.what, text))}`;
+  return `${head} (${summary(about)})${notes ? `\n${notes}` : ''}\nOnly its beginning stands here, ${startOf(about, text)}. Nothing further of it can be read in this conversation. Say so where the answer may depend on the rest.\n${fenced(marked(about.what, text, { shown: pictured(about) }))}`;
 }
 /** "the first 40 of 600 pages" */
 export function startOf(about, text) {
