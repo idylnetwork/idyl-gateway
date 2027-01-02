@@ -7,6 +7,7 @@
 // It holds no key of its own: the program that calls it sends the IDYL key, as to any OpenAI server. It writes no request,
 // answer or key anywhere; only the versions of the newest signed lists it has seen go to disk (never back to an older one).
 import http from 'node:http';
+import { createProviderVerifiers } from '../../idyl-provider-verify/index.js';
 import { createClient, fileStore, memoryStore, KEYS, isActivityKey } from '../../idyl-verify/src/index.js';
 import { ProtocolError, ERROR_CODES } from '../../idyl-verify/src/protocol.js';
 import { checkSight } from '../../idyl-protocol/src/sight.js';
@@ -52,7 +53,7 @@ export function brokerError(e) {
  * → { server, client, verify() }
  */
 export function createBroker({ gatewayUrl, releaseKeys, threshold = 1, minListVersion = 0, quoteVerifier, stateDir = null, transport, clientOptions = {}, totalMs = TOTAL_MS, catalogMs = CATALOG_MS }) {
-  const client = createClient({ gatewayUrl, releaseKeys, threshold, minListVersion, quoteVerifier, store: brokerStore(stateDir), ...(transport ? { transport } : {}), ...clientOptions });
+  const client = createClient({ createProviderVerifiers, gatewayUrl, releaseKeys, threshold, minListVersion, quoteVerifier, store: brokerStore(stateDir), ...(transport ? { transport } : {}), ...clientOptions });
   const credential = (key) => (key ? { kind: 'api_key', value: key } : null);
 
   async function models(key) {

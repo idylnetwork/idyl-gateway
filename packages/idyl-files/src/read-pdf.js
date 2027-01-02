@@ -3,7 +3,7 @@
 import { getDocument, PDFDataRangeTransport } from '../vendor/pdf.js';
 import { contentsList } from './archive.js';
 import { createWriter, stop } from './blocks.js';
-import { PAGE_THIN, PICTURE_POINTS } from './limits.js';
+import { PAGE_THIN, PICTURE_POINTS, STREAM_MAX } from './limits.js';
 
 /** Character tables for Chinese, Japanese and Korean, only when a file asks for one. */
 class Tables {
@@ -19,10 +19,24 @@ class Tables {
 /** Where the decoders of fax, JBIG2 and JPEG 2000 pictures lie; pdf.js loads one when a picture needs it. */
 export const DECODERS = new URL('../vendor/', import.meta.url).href;
 
+/** All bytes from `begin` to `end`. A source may give less at once than it is asked for; pdf.js would take that for all of it and wait for the rest for ever. */
+async function whole(source, begin, end) {
+  let b = new Uint8Array(await source.read(begin, end - begin));
+  if (b.length === end - begin) return b;
+  const all = new Uint8Array(end - begin);
+  for (let n = 0; ;) {
+    if (!b.length) throw stop('gone'); // the file has become shorter
+    all.set(b, n);
+    n += b.length;
+    if (n === all.length) return all;
+    b = await source.read(begin + n, all.length - n);
+  }
+}
+
 class Range extends PDFDataRangeTransport {
   constructor(source, first, failed) { super(source.size, first, false); this.source = source; this.failed = failed; }
   requestDataRange(begin, end) {
-    this.source.read(begin, end - begin).then((b) => this.onDataRange(begin, new Uint8Array(b)), (e) => this.failed(e));
+    whole(this.source, begin, end).then((b) => this.onDataRange(begin, b), (e) => this.failed(e));
   }
 }
 
@@ -35,13 +49,17 @@ function pageText({ items }) {
 
 /**
  * The file, opened by pdf.js. Only the parts of it that are needed are read, and nothing is taken from outside.
- * @returns {{ task, wait }} wait(promise): that, or { code } where the file is locked or gone meanwhile
+ * @returns {{ task, wait, over }} wait(promise): that, or { code } where the file is locked or gone meanwhile; over(): it has come to that
  */
 export async function open(source, more = {}) {
   let lost; // a drive that is taken out would leave pdf.js waiting for ever
-  const gone = new Promise((_, reject) => { lost = reject; });
+  let over = false;
+  const gone = new Promise((_, reject) => { lost = (e) => { over = true; reject(e); }; });
   gone.catch(() => {});
-  const first = new Uint8Array(await source.read(0, Math.min(65_536, source.size)));
+  // Asked by pdf.js before it unpacks more (vendor/build.mjs). It would go on without the stream, so the end is said here as well.
+  const most = more.wasmUrl ? 4 * PICTURE_POINTS : STREAM_MAX; // where pages can be drawn, a picture may be as large as pdf.js takes one
+  globalThis.idylRoom = (size) => { if (size > most) { const e = stop('too_much_inside'); lost(e); throw e; } };
+  const first = await whole(source, 0, Math.min(65_536, source.size));
   const task = getDocument({
     range: new Range(source, first, lost), length: source.size, rangeChunkSize: 262_144, disableAutoFetch: true, disableStream: true,
     BinaryDataFactory: Tables, CMapReaderFactory: Tables, cMapUrl: 'none/', cMapPacked: true, useWorkerFetch: false, useWasm: false,
@@ -49,7 +67,7 @@ export async function open(source, more = {}) {
     ...more,
   });
   task.onPassword = () => { lost(stop('locked')); };
-  return { task, wait: (p) => Promise.race([p, gone]) };
+  return { task, wait: (p) => Promise.race([p, gone]), over: () => over };
 }
 /** Of what pdf.js or a source throws: an error with a code of say.js. */
 export const coded = (e) => (typeof e?.code === 'string' && e.code ? e : stop(e?.name === 'PasswordException' ? 'locked' : 'broken', String(e?.message ?? e).slice(0, 200)));
@@ -57,7 +75,7 @@ export const end = (task) => Promise.race([task.destroy().catch(() => {}), new P
 
 /** draws: whoever asks can draw pages (draw-pdf.js): a file of pictures only is not refused, and those pages are named in `drawn`. */
 export async function readPdf(source, { emit, progress, alive, draws = false }) {
-  const { task, wait } = await open(source, draws ? { wasmUrl: DECODERS } : {});
+  const { task, wait, over } = await open(source, draws ? { wasmUrl: DECODERS } : {});
   try {
     const doc = await wait(task.promise);
     const w = createWriter({ what: 'page', emit });
@@ -77,7 +95,7 @@ export async function readPdf(source, { emit, progress, alive, draws = false }) 
         if (little) (text ? thin : empty).push(i);
         if (little && draws) { const { width, height } = page.getViewport({ scale: 1 }); shape = Math.max(shape, Math.min(width, height) / Math.max(width, height)); }
       } catch (e) {
-        if (e?.code === 'gone' || e?.code === 'locked') throw e;
+        if (['gone', 'locked', 'too_much_inside'].includes(e?.code)) throw e;
         broken.push(i);
       }
       await w.add(`${text}\f`);
@@ -95,7 +113,9 @@ export async function readPdf(source, { emit, progress, alive, draws = false }) 
   } catch (e) {
     throw coded(e);
   } finally {
-    await end(task);
+    // pdf.js is still busy with what was too much, or waits for what does not come, and would only add an error of its own: whoever started this
+    // reader ends it now.
+    if (!over()) await end(task);
   }
 }
 

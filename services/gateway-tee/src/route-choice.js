@@ -1,3 +1,4 @@
+import { PROTOCOL_MINOR } from '../../../packages/idyl-protocol/src/constants.js';
 // Which route of an offering is in use, over time (R-C2): the routing options every choice is made with, and the memory
 // that keeps prices from jumping back and forth. A route seen down counts as settled again only after it has stayed up for
 // RETURN_STABLE_MS; until then it serves only when no other route passes (routing.js pickRoute `settled`).
@@ -45,7 +46,7 @@ export function createRouteChoice({ catalog, providers, preference = 'grade_firs
     for (const id of due.slice(0, Math.max(0, DUE_AT_ONCE - checking.size))) {
       lastDue.set(id, t);
       checking.add(id);
-      Promise.resolve().then(() => bounded(() => providers.verify(routes.get(id)))).catch(() => {}).finally(() => checking.delete(id));
+      Promise.resolve().then(() => bounded(() => providers.verify(routes.get(id), { clientProto: PROTOCOL_MINOR }))).catch(() => {}).finally(() => checking.delete(id));
     }
   }
 
@@ -82,7 +83,7 @@ export function createRouteChoice({ catalog, providers, preference = 'grade_firs
     await Promise.all(due.map(async (id) => {
       lastCheck.set(id, now());
       try {
-        const found = await bounded(() => providers.verify(routes.get(id)));
+        const found = await bounded(() => providers.verify(routes.get(id), { clientProto: PROTOCOL_MINOR }));
         if (!Array.isArray(found) || found.length === 0) sawDown(id, now());
         else if (lastDown.has(id) && brief(id)) settle(id);
       } catch {

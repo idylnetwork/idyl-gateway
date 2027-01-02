@@ -139,3 +139,9 @@ export const HANDOVER_ANSWERS_MS = 60 * 60 * 1000;
 export const HANDOVER_CUT_MS = 50 * 60 * 1000;
 /** A report is counts and names; evidence goes beside it. */
 export const HANDOVER_REPORT_MAX = 16_384;
+
+/** ST15l: so many orders in doubt within this time stop new ones until somebody has looked. */
+export const ORDER_DOUBTS = 3;
+export const ORDER_DOUBTS_MS = 24 * 60 * 60 * 1000;
+/** ST15e: a charged order the gateway could not ask about for the last time (it asks for 3 days) leaves the state after this, so that the state stays small. */
+export const ORDER_KEPT_MS = 10 * 24 * 60 * 60 * 1000;

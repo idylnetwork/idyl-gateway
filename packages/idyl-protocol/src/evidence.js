@@ -31,6 +31,7 @@ const ProvenBody = T.obj({
   route: T.nonEmpty(128), enclave_key: T.nonEmpty(4096), provider_attestation_hash: T.hex(32),
   checked_at: T.int(0), accepted_list_version: T.int(1),
   proof: T.oneOf(...PROOF.filter((x) => x !== 'none')), boot_id: T.hex(16), tcb_policy_version: T.int(1),
+  phala_stable: T.opt(T.hex(32)), // v0.39: compose authorized by the signed release rule
   tool_coverage: T.opt(T.oneOf(...TOOL_COVERAGE)), // v0.4: present only for an answer that used tools
   proof_grade: T.opt(T.oneOf(...PROOF_GRADES)), // v0.13: absent = not stated (an older gateway), never read as e2e
 });
@@ -48,7 +49,7 @@ export const EvidenceBody = (v, p) => (isOpen(v) ? OpenBody : ProvenBody)(v, p);
  * so a gateway builds the body for the client's version BEFORE signing (evidenceBodyFor); a client of version p
  * refuses a body with a later field (verifyEvidence → 'malformed').
  */
-export const EVIDENCE_FIELDS_SINCE = Object.freeze([{ key: 'tool_coverage', since: 4 }, { key: 'proof_grade', since: 13 }]);
+export const EVIDENCE_FIELDS_SINCE = Object.freeze([{ key: 'tool_coverage', since: 4 }, { key: 'proof_grade', since: 13 }, { key: 'phala_stable', since: 39 }]);
 export function evidenceBodyFor(body, proto) {
   const out = { ...body };
   for (const f of EVIDENCE_FIELDS_SINCE) if (f.since > proto) delete out[f.key];

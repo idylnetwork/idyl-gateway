@@ -138,6 +138,8 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
   // allowStagingCompose: TEST builds only (the app passes it from its TEST-only module); G0 then accepts the TEST
   // staging compose under the same code-hash check (g0.js composeCode). Anything but true is false.
   const stagingOk = allowStagingCompose === true;
+  // R-PH4. Only the web client (R-K3) and clients with the matching offline
+  // verifier can use an automatically admitted deployment.
   // allowUnlabelledCompose: test fixtures only (a compose without idyl.code_sha256, report_data v1). Never in an app
   // build, TEST or real: G0 refuses such a compose by default. Anything but true is false.
   const unlabelledOk = allowUnlabelledCompose === true;
@@ -146,6 +148,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
   // HPKE envelope alone"). G0 steps 1-6, the sealing and every frame and evidence check are unchanged. Anything but
   // true is false; Desktop and the SDK never set it.
   const tlsBlind = tlsUnobservable === true;
+  const proto = tlsBlind || (!providerVerify && createProviderVerifiers?.phalaStable === true) ? PROTOCOL_MINOR : 38;
   const tlsCheck = tlsBlind ? () => {} : checkTls;
   if (!Number.isSafeInteger(minListVersion) || minListVersion < 0) throw new TypeError('createClient: minListVersion must be a non-negative integer');
   if (typeof quoteVerifier !== 'function') throw new Error('createClient: quoteVerifier is required (no default; spike S3)');
@@ -258,7 +261,14 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     return verifyGateway({ signal });
   }
 
-  async function post(record, request, signal, st) {
+  async function post(record, request, signal, st, allowSend) {
+    // R-N6. This synchronous policy is local to the caller. Recheck after each wait, including
+    // the transport connection. No bytes have left for this attempt until the body is handed over.
+    const checkSend = () => {
+      if (allowSend === undefined || allowSend() === true) return;
+      throw new ProtocolError('not_sent', 'Permission withdrawn before sending.', { request_id: request.request_id, sent: false, sentNothing: true });
+    };
+    checkSend();
     const { body, answer } = sealRequest({ hpkePub: Buffer.from(record.hpke_pub, 'base64'), keyId: record.key_id, request });
     const res = await transport.request({
       method: 'POST', url: `${base}${HTTP.SEALED}`, signal, answer: ANSWER_OPS.includes(request.op),
@@ -266,7 +276,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
       expectTls: { groups, spki_sha256: record.tls_spki },
       // (b) the client's own check, called by the transport after the handshake: the sealed body is handed over
       // only as its return value, after the check passed (the transport never gets it otherwise).
-      onTls(tls) { tlsCheck(tls, record.tls_spki); st.sent = true; return body; },
+      onTls(tls) { tlsCheck(tls, record.tls_spki); checkSend(); st.sent = true; return body; },
     });
     tlsCheck(res.tls, record.tls_spki);
     if (!st.sent) { await res.body?.return?.(); throw new ProtocolError('g0_tls_group', 'transport did not report TLS before sending'); }
@@ -279,12 +289,12 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
   }
 
   /**
-   * call(op, payload, { signal, credential, requestId, resend }) → async iterator (with .requestId) of every decoded, checked
+   * call(op, payload, { signal, credential, requestId, resend, allowSend }) → async iterator (with .requestId) of every decoded, checked
    * protocol v0 frame in order ({ n, final, t, ... } exactly as frames.js defines them). Gateway error frames are
    * yielded. Client-side failures throw ProtocolError(code). The evidence frame is verified before it is yielded.
    */
   // .requestId is the id of the attempt in progress; it changes only on an anchor_unavailable retry.
-  function call(op, payload, { signal, credential: cred = credential, requestId, resend = false, taskId } = {}) {
+  function call(op, payload, { signal, credential: cred = credential, requestId, resend = false, taskId, allowSend } = {}) {
     // taskId (v0.4): the agent task a request was made under; for op 'result' it turns on the task-figure check.
     if (taskId !== undefined && !(typeof taskId === 'string' && /^[0-9a-f]{32}$/.test(taskId))) throw new ProtocolError('bad_request', 'taskId: 32 lower-case hex characters', { request_id: requestId });
     if (taskId !== undefined && ANSWER_OPS.includes(op) && taskId !== payload?.task_id) throw new ProtocolError('bad_request', 'taskId differs from payload.task_id', { request_id: requestId });
@@ -294,19 +304,19 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     if (resend && requestId === undefined) throw new ProtocolError('bad_request', 'resend needs the requestId of the request sent before');
     if (requestId === undefined) requestId = newRequestId();
     const holder = {};
-    const it = withAnchorRetry(op, payload, { signal, cred, requestId, resend, taskId }, holder);
+    const it = withAnchorRetry(op, payload, { signal, cred, requestId, resend, taskId, allowSend }, holder);
     holder.it = it;
     it.requestId = requestId;
     return it;
   }
 
-  async function* withAnchorRetry(op, payload, { signal, cred, requestId, resend, taskId }, holder) {
+  async function* withAnchorRetry(op, payload, { signal, cred, requestId, resend, taskId, allowSend }, holder) {
     for (let attempt = 0; ; attempt++) {
       const id = attempt === 0 ? requestId : newRequestId();
       holder.it.requestId = id;
       let retry = false;
       let first = true;
-      for await (const f of run(op, payload, { signal, cred, requestId: id, resend: resend && attempt === 0, taskId })) {
+      for await (const f of run(op, payload, { signal, cred, requestId: id, resend: resend && attempt === 0, taskId, allowSend })) {
         // Only a refusal before admission, as the very first and final frame; never for op 'result' (a lookup).
         if (first && f.t === 'error' && f.final && f.code === 'anchor_unavailable' && op !== 'result' && attempt < anchorRetryDelaysMs.length) { retry = true; break; }
         first = false;
@@ -337,11 +347,11 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
       if (ANSWER_OPS.includes(op) && !opts.resend && (!st.got200 || refused)) await store.set(KEYS.sent(opts.requestId), null).catch(() => {});
     }
   }
-  async function* run0(op, payload, { signal, cred, requestId, resend = false, taskId, st = {} }) {
+  async function* run0(op, payload, { signal, cred, requestId, resend = false, taskId, st = {}, allowSend }) {
     if (!Object.hasOwn(OPS, String(op))) throw new ProtocolError('unknown_op', 'unknown op', { request_id: requestId });
     let record = await ensureRecord(signal); // (a) nothing is sent before this passes
     // v0.4: proto tells the gateway which fields and ops this client knows (the compatibility rule).
-    let request = { v: 1, cred, request_id: requestId, issued_at: now(), release_hash: record.release_hash, op, payload, proto: PROTOCOL_MINOR };
+    let request = { v: 1, cred, request_id: requestId, issued_at: now(), release_hash: record.release_hash, op, payload, proto };
     const expectedId = op === 'result' ? payload?.request_id : requestId;
 
     // v0.4: remember the first send time of this request_id (a resend or a later op 'result' keeps the first one).
@@ -351,7 +361,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     let res;
     let answer;
     for (let checks = 0; ;) {
-      ({ res, answer } = await post(record, request, signal, st)); // (b), (c)
+      ({ res, answer } = await post(record, request, signal, st, allowSend)); // (b), (c)
       if (res.status === 200) { st.got200 = true; break; }
       const code = await plainCode(res);
       if (res.status === 421 && code === 'reverify' && checks <= reverifyDelaysMs.length) { // (d)
@@ -401,9 +411,9 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
           if (f.t === 'evidence' && f.bundle?.body?.request_id !== expectedId) throw new ProtocolError('bad_evidence', 'evidence names another request_id');
           seq.push(f);
           if (f.t === 'data') { hasher.add(f.d); nData += 1; }
-          if (f.t === 'result') { try { checkResult(op, f.d, { proto: PROTOCOL_MINOR }); } catch { throw new ProtocolError('bad_frame', 'result shape'); } }
+          if (f.t === 'result') { try { checkResult(op, f.d, { proto }); } catch { throw new ProtocolError('bad_frame', 'result shape'); } }
           if (f.t === 'result' && op === 'catalog' && openOfferings !== true) f.d.offerings = f.d.offerings.filter((o) => o.min_grade !== 'open');
-          if (f.t === 'evidence') await checkAndStoreEvidence(f, { record, request, op, expectedId, nData, hasher, settlement: settlementOf(seq.settlement), resend });
+          if (f.t === 'evidence') await checkAndStoreEvidence(f, { record, request, op, expectedId, nData, hasher, settlement: settlementOf(seq.settlement), resend, signal });
           // A chat settlement with no data before it is held until its evidence is checked, so a replay's settlement
           // (the FIRST request's charge) is yielded marked `replayed` too and never looks like a second charge.
           if (ANSWER_OPS.includes(op) && f.t === 'settlement' && !f.final && nData === 0) { held = f; continue; }
@@ -428,7 +438,7 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
   // request and this answer (request_hash, answer_hash over the data frames, even when there were none) and to the
   // record the request was sealed to. op 'result' (a recorded outcome, possibly from an earlier boot): checked against
   // the stored gateway record whose boot_id the bundle names (section 2.3); unknown boot_id → bad_evidence.
-  async function checkAndStoreEvidence(f, { record, request, op, expectedId, nData, hasher, settlement, resend }) {
+  async function checkAndStoreEvidence(f, { record, request, op, expectedId, nData, hasher, settlement, resend, signal }) {
     let gateway = record;
     let expect;
     if (op === 'result') {
@@ -463,20 +473,34 @@ export function createClient({ gatewayUrl, releaseKey, releaseKeys = releaseKey,
     // replaces the entry of the answer this client actually received.
     const recorded = op === 'result' || replayed;
     const key = KEYS.evidence(expectedId);
+    let sentAt = recorded ? null : request.issued_at;
+    let storedAt = now();
     // One transaction: a concurrent op 'result' for the same id cannot slip a recorded copy (without sent_at) in.
     await locked(async (tx) => {
-      if (recorded && (await tx.get(key))) return;
+      const prior = recorded ? await tx.get(key) : null;
+      if (prior) {
+        sentAt = prior.sent_at ?? null;
+        storedAt = prior.stored_at ?? storedAt;
+        return;
+      }
       // sent_at (v0.4): when this client first sent the request; bounds the bundle's checked_at.
       let first = null;
       try { first = await tx.get(KEYS.sent(expectedId)); } catch { /* hint only */ }
-      const sentAt = Number.isSafeInteger(first) ? first : recorded ? null : request.issued_at;
-      await tx.set(key, { request_id: expectedId, bundle: f.bundle, provider_evidence: f.provider_evidence, gateway, settlement, partial: recorded, ...(replayed ? { replayed: true } : {}), ...(sentAt != null ? { sent_at: sentAt } : {}), stored_at: now() });
+      if (Number.isSafeInteger(first)) sentAt = first;
+      await tx.set(key, { request_id: expectedId, bundle: f.bundle, provider_evidence: f.provider_evidence, gateway, settlement, partial: recorded, ...(replayed ? { replayed: true } : {}), ...(sentAt != null ? { sent_at: sentAt } : {}), stored_at: storedAt });
       try { await tx.set(KEYS.sent(expectedId), null); } catch { /* hint only: never fatal */ } // the entry carries sent_at
     });
     // v0.4: fetch the AcceptedList this evidence names now, while it is likely still the gateway's current one (lists
     // are re-signed about weekly in the pilot), so a later re-check has it. In the background; failures only mean a later fetch.
     const lv = f.bundle?.body?.accepted_list_version;
-    if (Number.isSafeInteger(lv)) getAcceptedList(lv, { at: f.bundle.body.checked_at }).catch(() => {});
+    if (f.bundle.body.phala_stable && !tlsBlind) {
+      if (proto < 39 || !f.bundle.body.route.startsWith('phala:')) throw new ProtocolError('bad_evidence','unsupported Phala proof');
+      // R-K2. A broker discards activity, so use the frame directly. Any
+      // multipart fetch is for evidence only and cannot repeat the chat.
+      const entry = { request_id:expectedId, bundle:f.bundle, provider_evidence:f.provider_evidence, gateway, stored_at:storedAt, sent_at:sentAt };
+      const checked = await recheckEvidenceImpl(entry,{fetch:true,fetchList:true,signal,cred:request.cred});
+      if (!checked.ok) throw new ProtocolError('bad_evidence','Phala proof did not verify');
+    } else if (Number.isSafeInteger(lv)) getAcceptedList(lv, { at: f.bundle.body.checked_at }).catch(() => {});
   }
 
   // opts.taskId: the agent task the request was made under; the recorded settlement must then report it (v0.4).

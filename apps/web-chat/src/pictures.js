@@ -42,12 +42,16 @@ export const SYSTEM_TEXT = Object.freeze({
 
 const NEW_ONLY = 'You cannot see the pictures you create: for a change, describe the whole new picture.';
 const CHANGES = 'You cannot see the pictures you create. To change a picture of this conversation, or to use it for a new one, name it in "pictures" and say in the prompt what changes and what stays.';
-/** The tool as the model gets it. changes: pictures of the conversation can be changed (R-PQ12); asks: there are two ways to draw, and the model says whether the words are about somebody (R-PQ7). */
+/**
+ * The tool as the model gets it. per_answer: how many one plain answer may have, only when the user asks. Left out for a task of Desktop: it makes what
+ * the task needs, and nothing but the money limits them (R-X9, 2026-12-31). folder: that task has one, and each picture is a file there too (R-X9a).
+ * changes: pictures of the conversation can be changed (R-PQ12); asks: there are two ways to draw, and the model says whether the words are about somebody (R-PQ7).
+ */
 export const pictureTool = (images, { changes = false, asks = false } = {}) => ({
   type: 'function',
   function: {
     name: TOOL_NAME,
-    description: `Creates a picture and shows it to the user inside your answer. Only when the user asks for one: each costs them money; at most ${images.per_answer} per answer. For several, make all the calls at once: they are created at the same time. ${changes ? CHANGES : NEW_ONLY}`,
+    description: `Creates a picture and shows it to the user inside your answer. ${images.per_answer ? `Only when the user asks for one: each costs them money; at most ${images.per_answer} per answer.` : 'Make every picture that the task needs, without asking first; each costs the user money.'} For several, make all the calls at once: they are created at the same time.${images.folder ? ' Each is also saved as a file in the folder, and the result says its name: use that file where the task needs a picture, for example on a page.' : ''} ${changes ? CHANGES : NEW_ONLY}`,
     parameters: {
       type: 'object',
       properties: {
@@ -104,6 +108,8 @@ export const TOOL_RESULT = Object.freeze({
   no_change: 'Not created: pictures cannot be changed right now. Tell the user briefly.',
   too_large: 'Not created: the pictures are too large together. Tell the user briefly; fewer pictures may work.',
 });
+/** The same for a picture in a task: it goes on. */
+export const TASK_DONE = 'Done. The user sees the picture here. Go on with the task; no link to the picture.';
 /** The picture is there; name: what it is called when it is to be changed. */
 export const doneText = (name) => (name ? `${TOOL_RESULT.done} Its name for later changes: "${name}".` : TOOL_RESULT.done);
 export const noSuchPicture = (name, named) => `Not created: this conversation has no "${name.slice(0, 40)}". ${named.length ? `Its pictures: ${named.map((p) => p.name).join(', ')}.` : 'It has no pictures yet: leave "pictures" out.'}`;
@@ -175,10 +181,10 @@ export function earlierAnswer(m, { draws = true, stepOf = null, names = null, as
   out.push({ role: 'assistant', content: tail.trimStart() || last });
   return out;
 }
-/** For a model without the tool: said apart from its own answers. Written into them, a model imitates it instead of making a picture (tried). */
+/** For a model without the tool: said apart from its own answers. Written into them, a model imitates it instead of making a picture (tried). file: only a task of Desktop has it (R-X9a, 2026-12-31). */
 export const earlierPictures = (messages) => {
   const all = messages.flatMap(madeIn).slice(-8);
-  return all.length ? `Pictures the user was shown earlier in this conversation: ${all.map((p, i) => `${i + 1}. ${p.prompt.slice(0, 300)}`).join(' ')}` : '';
+  return all.length ? `Pictures the user was shown earlier in this conversation: ${all.map((p, i) => `${i + 1}. ${p.prompt.slice(0, 300)}${p.file ? ` (file: ${p.file})` : ''}`).join(' ')}` : '';
 };
 export const madeIn = (m) => (m.pictures ?? []).filter((p) => p.state === 'done');
 

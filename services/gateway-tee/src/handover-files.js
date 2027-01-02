@@ -16,6 +16,7 @@ const PLACES = Object.freeze([
   { kind: 'first', file: 'provider-state.json' },
   { kind: 'first', file: 'picture-provider-state.json' },
   { kind: 'first', file: 'dictation-provider-state.json' },
+  { kind: 'first', file: 'phala-proofs.json' },
   { kind: 'first', file: 'near-builds.json' }, // R-P3 build rule: without them a value that only the rule accepts fails the check of the routes
   { kind: 'first', file: 'near-rule-state.json' },
   { kind: 'first', dir: 'tls' },
@@ -29,6 +30,8 @@ const PLACES = Object.freeze([
   { kind: 'records', dir: 'replay/pev' },
   { kind: 'records', dir: 'own-refusals' },
 ]);
+/** Release 41 refuses this name, and with it the whole hand-over. It has no Phala rule and needs no proof of it. */
+export const UNKNOWN_TO_41 = Object.freeze(['phala-proofs.json']);
 export const PIECE = 4 << 20;
 
 /** The kind of a name, or null: not one of ours, so it is never written. */

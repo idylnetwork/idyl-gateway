@@ -8,6 +8,7 @@
 // Nothing here throws, and old records are counted in short steps after the start: a count never stops a charge or a start. The proof is chargedOf: what was credited, less
 // what was taken back, less the balance and what is held, is what was charged.
 import { dayOf } from './archive.js';
+import { isOpen } from './orders.js';
 
 export const USAGE_DAYS = 7;
 const KEEP_DAYS = USAGE_DAYS + 1; // one more than shown, for a clock that is set back a little
@@ -49,12 +50,16 @@ export function addTotals(totals, id, b) {
   for (const old of Object.keys(a.days).sort().slice(0, -KEEP_DAYS)) delete a.days[old];
 }
 
-/** What running requests hold: account_id → sum, of all or of one account. */
+/** What running requests and orders hold: account_id → sum, of all or of one account. */
 export function heldOf(s, only = null) {
   const out = new Map();
   for (const id in s.reservations) {
     const r = s.reservations[id];
     if (only === null || r.account_id === only) out.set(r.account_id, (out.get(r.account_id) ?? 0) + r.max_cost);
+  }
+  for (const id in s.orders) {
+    const o = s.orders[id];
+    if (isOpen(o) && (only === null || o.account_id === only)) out.set(o.account_id, (out.get(o.account_id) ?? 0) + o.held);
   }
   return out;
 }

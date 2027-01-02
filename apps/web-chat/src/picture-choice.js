@@ -23,6 +23,20 @@ export const CHOICE_TEXT = Object.freeze({
   mine: 'Best quality then also holds for your other files and photos. You can change this in Settings.',
 });
 
+const srcOf = (base, e, way) => `${base}${e.file}-${way}.webp`;
+const early = []; // kept, so that the browser has them when the window opens
+/** The examples before they are asked for, one pair after the other, for somebody who may see the window: it then opens with its pictures. Once; what fails is asked for again by the window. */
+export async function loadExamples(base = 'examples/') {
+  if (early.length) return;
+  for (const e of EXAMPLES) {
+    await Promise.all(['best', 'private'].map((way) => new Promise((done) => {
+      const img = h('img', { decoding: 'async', fetchpriority: 'low', onload: done, onerror: done });
+      img.src = srcOf(base, e, way);
+      early.push(img);
+    })));
+  }
+}
+
 /** why: 'first' (a person's first picture) | 'own' (a picture of the person goes with it) | 'file' (the message or the answer has a file or picture of theirs, R-PQ7a); prices: { best: 'about $0.05', private: '$0.0144' },
  *  as the page writes money (R-PQ4a). mine: "Best quality" would be the default for their files and photos (picture-way.js bestForMine). signal: ends the question with the answer that waits for it. → 'best' | 'private' | null (closed) */
 export function askPictureChoice({ why = 'first', prices = {}, mine = false, signal = null, base = 'examples/' } = {}) {
@@ -30,12 +44,18 @@ export function askPictureChoice({ why = 'first', prices = {}, mine = false, sig
   let picked = null;
   let led = false; // by the person: nothing goes on by itself any more
   let over = false; // the mouse is on the pictures or the three buttons
-  let coming = 2 * EXAMPLES.length;
+  const coming = EXAMPLES.map(() => 2); // of each example: the pictures that are not here yet
+  const asked = new Set(); // the examples whose pictures are on their way or here: the one that is seen first, then the next
   const good = new Set(EXAMPLES.keys()); // an example with a picture that did not come is left out
   const shown = EXAMPLES.map(() => []); // of each example: its two pictures and its sentence
   const card = (way) => {
     const t = CHOICE_TEXT[way];
-    const pictures = EXAMPLES.map((e, i) => { const img = h('img', { src: `${base}${e.file}-${way}.webp`, alt: e.alt[way], width: 800, height: 800, decoding: 'async', onload: () => came(i, true), onerror: () => came(i, false) }); shown[i].push(img); return img; });
+    const pictures = EXAMPLES.map((e, i) => {
+      const img = h('img', { alt: e.alt[way], width: 800, height: 800, decoding: 'async', onload: () => came(i, true, img), onerror: () => came(i, false, img) });
+      img.dataset.src = srcOf(base, e, way);
+      shown[i].push(img);
+      return img;
+    });
     return h('section', { class: `pq-card is-${way}`, 'aria-label': t.name },
       h('div', { class: 'pq-frame' }, pictures),
       h('div', { class: 'pq-head' }, h('h3', { text: t.name }), h('span', { class: 'pq-tag', text: t.tag })),
@@ -58,18 +78,29 @@ export function askPictureChoice({ why = 'first', prices = {}, mine = false, sig
   // and it is gone with the window.
   function show(i) {
     at = i;
+    load(i);
     shown.forEach((all, n) => { for (const el of all) { el.classList.toggle('is-on', n === i); el.setAttribute('aria-hidden', String(n !== i)); } });
     tabs.forEach((t, n) => t.setAttribute('aria-pressed', String(n === i)));
     look();
   }
   function look() {
-    d.classList.toggle('is-going', !led && !coming && good.size > 1);
+    d.classList.toggle('is-going', !led && !coming[at] && after(1) !== at && !coming[after(1)]);
     d.classList.toggle('is-waiting', over || document.hidden || tabs.includes(document.activeElement));
   }
-  const step = (by) => { let i = at; do i = (i + by + EXAMPLES.length) % EXAMPLES.length; while (i !== at && !good.has(i)); show(i); };
-  function came(i, whole) {
-    coming--;
+  const after = (by) => { let i = at; do i = (i + by + EXAMPLES.length) % EXAMPLES.length; while (i !== at && !good.has(i)); return i; };
+  const step = (by) => show(after(by));
+  /** One pair after the other; one that is pressed does not wait for its turn. */
+  function load(i) {
+    if (asked.has(i)) return;
+    asked.add(i);
+    for (const img of shown[i]) if (img.dataset.src) { img.src = img.dataset.src; if (img.complete && img.naturalWidth) img.dataset.here = ''; }
+  }
+  function came(i, whole, img) {
+    coming[i]--;
+    img.dataset.here = ''; // where none of the examples came, its words stand there
     if (!whole && good.delete(i)) { tabs[i].hidden = true; if (i === at) step(1); }
+    const next = EXAMPLES.findIndex((e, n) => !asked.has(n));
+    if ((!coming[i] || !good.has(i)) && next >= 0) load(next);
     look();
   }
   d.addEventListener('animationend', (e) => { if (e.target === times[at] && !document.hidden) step(1); });

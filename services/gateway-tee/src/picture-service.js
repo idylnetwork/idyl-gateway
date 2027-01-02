@@ -39,7 +39,7 @@ const STEP = 100;
 /** A cost beyond this for one picture is no count but a mistake: micro-USD. */
 const COST_MOST = 10_000_000;
 /** sizes of ours → what the service calls the shape. The pixels are its own. */
-export const SHAPES = Object.freeze({ '1024x1024': '1:1', '1216x832': '3:2', '832x1216': '2:3' });
+export const SHAPES = Object.freeze({ '1024x1024': '1:1', '1216x832': '3:2', '832x1216': '2:3', '1344x768': '16:9', '768x1344': '9:16' });
 const RESOLUTION = '1K'; // always said: without it a host may make a larger one, at another price
 
 /** Its words for: what was asked for is not drawn here. */
@@ -47,7 +47,14 @@ const DECLINED = new Set(['content_policy_violation', 'content_filter', 'content
 const NO_MONEY = new Set(['insufficient_credits', 'spend_cap_exceeded']);
 /** Words of a 403 that is about our key or account. Any other may be about this one request. */
 const OURS = /key|scope|account|organi[sz]ation|\borg_|suspend|terminat|disabled|billing|credit|quota|model_not_allowed/i;
-const JOB = /^[A-Za-z0-9_-]{1,128}$/;
+/**
+ * The number of an order is the service's own word, for example `fal:…` or `wavespeed:…` (its docs; the first trial order, 2027-01-02, was lost to a rule that knew no colon):
+ * any visible signs, as long as the ledger keeps them. It goes back as it came, as one part of a path.
+ */
+export const isNumber = (x) => typeof x === 'string' && /^[\x21-\x7e]{1,256}$/.test(x) && !/^\.+$/.test(x);
+export const inPath = (number) => encodeURIComponent(number).replaceAll('%3A', ':');
+/** What an unreadable number looks like, without saying it: letters as a, digits as 0. For the operator's trial alone. */
+export const formOf = (x) => (typeof x === 'string' ? x.slice(0, 80).replace(/[A-Za-z]/g, 'a').replace(/\d/g, '0').replace(/[^\x20-\x7e]/g, '?') : x === null ? 'null' : typeof x);
 /** What it calls a job that ended well; an answer at once may have no state at all. Any other word is no end that somebody pays for. */
 const WELL = new Set(['completed', 'succeeded']);
 const RUNS = new Set(['processing', 'queued', 'pending', 'in_progress', 'running', 'starting']);
@@ -65,11 +72,13 @@ export class PictureFailed extends Error {
 }
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+/** What was asked for is not made there: its word in an answer, or in an order that failed. */
+export const isDeclined = (json) => DECLINED.has(json?.error?.code) || DECLINED.has(json?.error?.type);
 /** Dollars as the service writes them → what it takes for them in micro-USD, rounded up at every step; null: no count. */
-export function costOfAnswer(usd) {
+export function costOfAnswer(usd, { most = COST_MOST, fee = FEE_PERMILLE } = {}) {
   if (typeof usd !== 'number' || !Number.isFinite(usd) || usd <= 0) return null;
   const micro = Math.ceil(Number((usd * 1e6).toFixed(3)));
-  return micro > COST_MOST ? null : Math.ceil((micro * (1000 + FEE_PERMILLE)) / (1000 * STEP)) * STEP;
+  return micro > most ? null : Math.ceil((micro * (1000 + fee)) / (1000 * STEP)) * STEP;
 }
 
 /** dns.lookup for a connection: every address of the name must be a public one. */
@@ -81,14 +90,10 @@ const publicLookup = (lookup) => (name, options, cb) =>
   });
 
 /**
- * @param {object} o
- * @param {string} o.host        the service, one fixed name
- * @param {string|null} o.files  its storage, one fixed name; null: a picture that is only sent on to is not fetched
- * @param {string} o.key
- * connect, lookup, limits: tests only
+ * What the clients of this service share (this one and studio-service.js): one answer as JSON, the free question about the balance, what a refusal means,
+ * and a file without the key. limits: SHORT_MS, POLL_MOST_MS, ANSWER_BYTES.
  */
-export function createPictureService({ host, files = null, key, connect = connectPublic, lookup = dns.lookup, limits = {} }) {
-  const L = { ...PICTURE_SERVICE, ...limits };
+export function speakTo({ host, key, connect = connectPublic, lookup = dns.lookup, limits: L }) {
   const reach = (u, o) => connect(u, { ...o, tlsOptions: { lookup: publicLookup(lookup) } });
   const ask = (url, o) => pqRequest(url, { connect: reach, ...o, headers: { accept: 'application/json', 'accept-encoding': 'identity', ...o.headers } });
   const auth = { authorization: `Bearer ${key}` };
@@ -113,7 +118,7 @@ export function createPictureService({ host, files = null, key, connect = connec
   /** What is not a picture. A 4xx and a failed job are never billed there. */
   function refusal({ status, headers, json }) {
     const code = isObj(json?.error) ? [json.error.code, json.error.type].find((c) => typeof c === 'string') : null;
-    if (DECLINED.has(json?.error?.code) || DECLINED.has(json?.error?.type)) return new PictureFailed('declined', { unbilled: true });
+    if (isDeclined(json)) return new PictureFailed('declined', { unbilled: true });
     if (status === 401 || status === 402 || NO_MONEY.has(code) || (status === 403 && [json?.error?.code, json?.error?.type].some((x) => typeof x === 'string' && OURS.test(x)))) return new PictureFailed('out', { unbilled: true });
     if (status === 403) return Object.assign(new PictureFailed('out', { unbilled: true }), { unsure: true });
     if (status === 429) return new PictureFailed('busy', { unbilled: true, retryAfterMs: waitOf(headers) });
@@ -140,15 +145,14 @@ export function createPictureService({ host, files = null, key, connect = connec
     return e.unsure && (await balance()) > 0 ? new PictureFailed('failed', { unbilled: true }) : e;
   }
 
-  /** The bytes behind an address of the answer: at the service itself, sent on to its storage at most once, never with the key. */
-  async function fetched(address, signal) {
+  /** The bytes behind an address of the answer, sent on at most once, never with the key. hops: the names it may be at first, and those it may be sent on to. */
+  async function fetched(address, { signal, hops, accept, most }) {
     let to = address;
     for (let hop = 0; hop < 2; hop++) {
       let u;
       try { u = new URL(to); } catch { throw new PictureFailed('failed'); }
-      const named = hop === 0 ? host : files;
-      if (named === null || u.protocol !== 'https:' || u.hostname !== named || u.port || u.username || u.password) throw new PictureFailed('failed');
-      const res = await ask(u.href, { signal, idleTimeoutMs: L.SHORT_MS, headers: { accept: 'image/*' } });
+      if (u.protocol !== 'https:' || !hops[hop].includes(u.hostname) || u.port || u.username || u.password) throw new PictureFailed('failed');
+      const res = await ask(u.href, { signal, idleTimeoutMs: L.SHORT_MS, headers: { accept } });
       if (hop === 0 && [301, 302, 303, 307, 308].includes(res.status)) {
         res.destroy();
         to = String(res.headers.location ?? '');
@@ -158,10 +162,25 @@ export function createPictureService({ host, files = null, key, connect = connec
         res.destroy();
         throw Object.assign(new Error('not there'), { again: res.status === 404 || res.status === 429 || res.status >= 500 });
       }
-      return await readBody(res.body, P.PICTURE.MAX_BYTES);
+      return await readBody(res.body, most);
     }
     throw new PictureFailed('failed');
   }
+
+  return { said, auth, waitOf, refused, balance, fetched };
+}
+
+/**
+ * @param {object} o
+ * @param {string} o.host        the service, one fixed name
+ * @param {string|null} o.files  its storage, one fixed name; null: a picture that is only sent on to is not fetched
+ * @param {string} o.key
+ * connect, lookup, limits: tests only
+ */
+export function createPictureService({ host, files = null, key, connect, lookup, limits = {} }) {
+  const L = { ...PICTURE_SERVICE, ...limits };
+  const { said, auth, waitOf, refused, balance, fetched } = speakTo({ host, key, connect, lookup, limits: L });
+  const hops = [[host], files === null ? [] : [files]];
 
   const inWords = (json) => Array.isArray(json?.data) && json.data.length === 0 && (json.error ?? null) === null && ((json.status ?? null) === null || WELL.has(json.status)) && costOfAnswer(json.usage?.cost) !== null;
   const countOf = (n) => (Number.isSafeInteger(n) && n > 0 ? n : null);
@@ -178,7 +197,7 @@ export function createPictureService({ host, files = null, key, connect = connec
     else if (typeof one?.url === 'string') {
       for (let n = 1; bytes === null; n++) { // it is paid for: fetched again when that fails
         try {
-          bytes = await fetched(one.url, signal);
+          bytes = await fetched(one.url, { signal, hops, accept: 'image/*', most: P.PICTURE.MAX_BYTES });
         } catch (e) {
           if (signal?.aborted || e instanceof PictureFailed || e?.code === 'too_large' || e?.again === false || n >= L.FETCH) throw new PictureFailed('lost');
           await delay(L.AGAIN_MS * n, undefined, { signal }).catch(() => {});
@@ -235,11 +254,11 @@ export function createPictureService({ host, files = null, key, connect = connec
       doubt = true;
       if ((Array.isArray(answer.json?.data) && answer.json.data.length > 0) || (answer.status === 200 && inWords(answer.json))) return pictureOf(answer.json, signal);
       const id = answer.json?.id;
-      if (typeof id !== 'string' || !JOB.test(id)) throw new PictureFailed('lost');
+      if (!isNumber(id)) throw new PictureFailed('lost');
       for (let again = waitOf(answer.headers); ; again = answer ? waitOf(answer.headers) : null) {
         await rest(again ?? L.POLL_MS);
         try {
-          answer = await said(`https://${host}/v1/images/${id}`, { headers: auth, signal, idleTimeoutMs: L.SHORT_MS });
+          answer = await said(`https://${host}/v1/images/${inPath(id)}`, { headers: auth, signal, idleTimeoutMs: L.SHORT_MS });
         } catch (e) {
           if (e instanceof PictureFailed) throw e;
           answer = null;

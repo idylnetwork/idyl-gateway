@@ -865,7 +865,7 @@
       "price_image": 14400
     }
   },
-  "_comment_pictures_open": "The open way to draw, best quality and not private (services/gateway-tee/src/pictures-open.js, R-PQ1): a service that sees the words and the pictures of a request, and nothing of the account. Off until ops.mjs pictures-open --on, and without the IDYL_PICTURES_KEY secret. host: the only name a request goes to. files_host: the only name a finished picture may be fetched from, after one redirect of the host's. ways: best first; which one a request takes is said by its offering, and none takes over for another. name: what people see, never a model's name. price_image: micro-USD for one picture as a rule; charged is what this one cost, in the same proportion, never more than price_most. hold_least: so much must be free; held is what is free up to price_most. While both are the same, a picture that came costs IDYL nothing. edits: how many pictures of the person one request may bring. trial: also in the free allowance (ops.mjs pictures-open --free off ends it). words_per_token and read_per_token: for the way that is billed by the token. A whole answer without a picture is paid as words when it cost under half of a picture, or no more than so many micro-USD for each token written and for each token read (the words of the request and the pictures sent along); else the picture is lost, and free. Both are bounds, rounded up, and no prices. Measured at the service on 2027-01-01 with short and long answers in words, with and without pictures sent along, and with pictures drawn: words stay under them at any length, a picture lies well over them. A picture that was billed and lost would look like words only after about 8,950 tokens of thinking, with eight pictures sent along after about 7,150. Cost prices: IDYL_PROVIDER_PRICES under the offering's name, for one as a rule and for the most one can cost.",
+  "_comment_pictures_open": "The open way to draw, best quality and not private (services/gateway-tee/src/pictures-open.js, R-PQ1): a service that sees the words and the pictures of a request, and nothing of the account. Off until ops.mjs pictures-open --on, and without the IDYL_PICTURES_KEY secret. host: the only name a request goes to. files_host: the only name a finished picture may be fetched from, after one redirect of the host's. ways: best first; which one a request takes is said by its offering, and none takes over for another. name: what people see, never a model's name. price_image: micro-USD for one picture as a rule; charged is what this one cost, in the same proportion, never more than price_most. hold_least: so much must be free; held is what is free up to price_most. While both are the same, a picture that came costs IDYL nothing. edits: how many pictures of the person one request may bring. trial: also in the free allowance (ops.mjs pictures-open --free off ends it). words_per_token and read_per_token: for the way that is billed by the token. A whole answer without a picture is paid as words when it cost under half of a picture, or no more than so many micro-USD for each token written and for each token read (the words of the request and the pictures sent along); else the picture is lost, and free. Both are bounds, rounded up, and no prices. Measured at the service on 2027-01-01 with short and long answers in words, with and without pictures sent along, and with pictures drawn: words stay under them at any length, a picture lies well over them. A picture that was billed and lost would look like words only after about 8,950 tokens of thinking, with eight pictures sent along after about 7,150. studio, with a tier: one of Studio's picture models (S20). Only Studio lists and names it, by the model's name; Studio's switch opens it and not this one, and the free allowance never pays for it. Cost prices: IDYL_PROVIDER_PRICES under the offering's name, for one as a rule and for the most one can cost.",
   "pictures_open": {
     "host": "videorouter.sh",
     "files_host": "d2d501fcb72ea1638649b5b855c1b71b.r2.cloudflarestorage.com",
@@ -901,6 +901,1470 @@
           "832x1216"
         ],
         "trial": true
+      },
+      {
+        "offering": "seedream-5.5",
+        "name": "Seedream 5.5",
+        "model": "opensand/seedream-5.5",
+        "at": "opensand",
+        "price_image": 19434,
+        "price_most": 19434,
+        "hold_least": 19434,
+        "sizes": [
+          "1024x1024",
+          "1216x832",
+          "832x1216",
+          "1344x768",
+          "768x1344"
+        ],
+        "studio": "standard"
+      },
+      {
+        "offering": "seedream-5.0-pro",
+        "name": "Seedream 5.0 Pro",
+        "model": "opensand/seedream-5.0-pro",
+        "at": "opensand",
+        "price_image": 37085,
+        "price_most": 37085,
+        "hold_least": 37085,
+        "sizes": [
+          "1024x1024",
+          "1216x832",
+          "832x1216",
+          "1344x768",
+          "768x1344"
+        ],
+        "studio": "standard"
+      },
+      {
+        "offering": "z-image-exp0622-unrestricted",
+        "name": "Z-Image exp0622 Unrestricted",
+        "model": "sandbase/z-image-exp0622-unrestricted",
+        "at": "sandbase",
+        "price_image": 15990,
+        "price_most": 15990,
+        "hold_least": 15990,
+        "sizes": [
+          "1024x1024",
+          "832x1216",
+          "1344x768",
+          "768x1344"
+        ],
+        "studio": "unrestricted",
+        "supports_nsfw": true
+      }
+    ]
+  },
+  "_comment_studio": "Videos for Studio (services/gateway-tee/src/studio.js, ST15): ordered at the service of pictures_open with the same key, which sees the words and the frames and nothing of the account. Off until ops.mjs studio --on. host: the only name an order or a question goes to. files_hosts: the only names a finished video may be fetched from. Those two are the names of the pictures; where videos lie is not measured yet, and one at another name is an alert, paid without our share, and fetched once a release knows the name. keep_balance: no video is ordered when it would leave less than so many micro-USD at the service; that much stays for the pictures. files_days: so long a file can be fetched after its order. 30 is what the service states as its default, and not measured. key_minutes is left out: whether the service takes one key for one video is not measured, so an order whose answer was lost is not repeated. offers: one model at one resolution each. id, name and resolution are what the app shows; the name is the same at every resolution. price_unit: micro-USD a second, all in; the most a video costs, and a lower bill makes it cheaper. durations: seconds, the usual one first. ratios: the usual one first; where the service names none for a model, the five it takes at others. reference: takes a first frame; frames: a last one too. supports_nsfw: the service's own mark. off: listed and not sold: 4k, until the size of its files is measured. Lengths, shapes, frames and marks: the service's list of 2027-01-01. Cost prices: IDYL_PROVIDER_PRICES under studio:<id>.",
+  "studio": {
+    "host": "videorouter.sh",
+    "files_hosts": [
+      "videorouter.sh",
+      "d2d501fcb72ea1638649b5b855c1b71b.r2.cloudflarestorage.com"
+    ],
+    "keep_balance": 5000000,
+    "files_days": 30,
+    "offers": [
+      {
+        "id": "seedance-2.6.720p",
+        "name": "Seedance 2.6",
+        "tier": "standard",
+        "model": "opensand/seedance-2.6",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 290952,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true
+      },
+      {
+        "id": "seedance-2.6.1080p",
+        "name": "Seedance 2.6",
+        "tier": "standard",
+        "model": "opensand/seedance-2.6",
+        "at": "opensand",
+        "resolution": "1080p",
+        "price_unit": 716189,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true
+      },
+      {
+        "id": "seedance-2.6-unrestricted.720p",
+        "name": "Seedance 2.6 Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2.6-unrestricted",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 290952,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2.6-unrestricted.1080p",
+        "name": "Seedance 2.6 Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2.6-unrestricted",
+        "at": "opensand",
+        "resolution": "1080p",
+        "price_unit": 716189,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "happywan-prime.480p",
+        "name": "HappyWan Prime",
+        "tier": "standard",
+        "model": "opensand/happywan-prime",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 78021,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "happywan-prime.720p",
+        "name": "HappyWan Prime",
+        "tier": "standard",
+        "model": "opensand/happywan-prime",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 160629,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "happywan-prime.1080p",
+        "name": "HappyWan Prime",
+        "tier": "standard",
+        "model": "opensand/happywan-prime",
+        "at": "opensand",
+        "resolution": "1080p",
+        "price_unit": 321257,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "happywan.480p",
+        "name": "HappyWan",
+        "tier": "standard",
+        "model": "opensand/happywan",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 46740,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "happywan.720p",
+        "name": "HappyWan",
+        "tier": "standard",
+        "model": "opensand/happywan",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 93480,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "happywan.1080p",
+        "name": "HappyWan",
+        "tier": "standard",
+        "model": "opensand/happywan",
+        "at": "opensand",
+        "resolution": "1080p",
+        "price_unit": 186962,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "wan-3.0-prime.480p",
+        "name": "Wan 3.0 Prime",
+        "tier": "standard",
+        "model": "sandbase/wan-3.0-prime",
+        "at": "sandbase",
+        "resolution": "480p",
+        "price_unit": 52443,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "wan-3.0-prime.720p",
+        "name": "Wan 3.0 Prime",
+        "tier": "standard",
+        "model": "sandbase/wan-3.0-prime",
+        "at": "sandbase",
+        "resolution": "720p",
+        "price_unit": 107970,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "wan-3.0-prime.1080p",
+        "name": "Wan 3.0 Prime",
+        "tier": "standard",
+        "model": "sandbase/wan-3.0-prime",
+        "at": "sandbase",
+        "resolution": "1080p",
+        "price_unit": 215939,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "wan-3.0-prime-unrestricted.480p",
+        "name": "Wan 3.0 Prime Unrestricted",
+        "tier": "unrestricted",
+        "model": "sandbase/wan-3.0-prime-unrestricted",
+        "at": "sandbase",
+        "resolution": "480p",
+        "price_unit": 62730,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "wan-3.0-prime-unrestricted.720p",
+        "name": "Wan 3.0 Prime Unrestricted",
+        "tier": "unrestricted",
+        "model": "sandbase/wan-3.0-prime-unrestricted",
+        "at": "sandbase",
+        "resolution": "720p",
+        "price_unit": 129150,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "wan-3.0-prime-unrestricted.1080p",
+        "name": "Wan 3.0 Prime Unrestricted",
+        "tier": "unrestricted",
+        "model": "sandbase/wan-3.0-prime-unrestricted",
+        "at": "sandbase",
+        "resolution": "1080p",
+        "price_unit": 258300,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "wan-3.0.480p",
+        "name": "Wan 3.0",
+        "tier": "standard",
+        "model": "sandbase/wan-3.0",
+        "at": "sandbase",
+        "resolution": "480p",
+        "price_unit": 40590,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "wan-3.0.720p",
+        "name": "Wan 3.0",
+        "tier": "standard",
+        "model": "sandbase/wan-3.0",
+        "at": "sandbase",
+        "resolution": "720p",
+        "price_unit": 81180,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "wan-3.0.1080p",
+        "name": "Wan 3.0",
+        "tier": "standard",
+        "model": "sandbase/wan-3.0",
+        "at": "sandbase",
+        "resolution": "1080p",
+        "price_unit": 162360,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "wan-3.0-unrestricted.480p",
+        "name": "Wan 3.0 Unrestricted",
+        "tier": "unrestricted",
+        "model": "sandbase/wan-3.0-unrestricted",
+        "at": "sandbase",
+        "resolution": "480p",
+        "price_unit": 46126,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "wan-3.0-unrestricted.720p",
+        "name": "Wan 3.0 Unrestricted",
+        "tier": "unrestricted",
+        "model": "sandbase/wan-3.0-unrestricted",
+        "at": "sandbase",
+        "resolution": "720p",
+        "price_unit": 92250,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "wan-3.0-unrestricted.1080p",
+        "name": "Wan 3.0 Unrestricted",
+        "tier": "unrestricted",
+        "model": "sandbase/wan-3.0-unrestricted",
+        "at": "sandbase",
+        "resolution": "1080p",
+        "price_unit": 184500,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2.5.480p",
+        "name": "Seedance 2.5",
+        "tier": "standard",
+        "model": "opensand/seedance-2.5",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 98829,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "seedance-2.5.720p",
+        "name": "Seedance 2.5",
+        "tier": "standard",
+        "model": "opensand/seedance-2.5",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 219890,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "seedance-2.5.1080p",
+        "name": "Seedance 2.5",
+        "tier": "standard",
+        "model": "opensand/seedance-2.5",
+        "at": "opensand",
+        "resolution": "1080p",
+        "price_unit": 540989,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "seedance-2.5-unrestricted.480p",
+        "name": "Seedance 2.5 Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2.5-unrestricted",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 117546,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2.5-unrestricted.720p",
+        "name": "Seedance 2.5 Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2.5-unrestricted",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 261537,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2.5-unrestricted.1080p",
+        "name": "Seedance 2.5 Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2.5-unrestricted",
+        "at": "opensand",
+        "resolution": "1080p",
+        "price_unit": 643451,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2-0.480p",
+        "name": "Seedance 2.0",
+        "tier": "standard",
+        "model": "opensand/seedance-2-0",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 64774,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ]
+      },
+      {
+        "id": "seedance-2-0.720p",
+        "name": "Seedance 2.0",
+        "tier": "standard",
+        "model": "opensand/seedance-2-0",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 139298,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ]
+      },
+      {
+        "id": "seedance-2-0.1080p",
+        "name": "Seedance 2.0",
+        "tier": "standard",
+        "model": "opensand/seedance-2-0",
+        "at": "opensand",
+        "resolution": "1080p",
+        "price_unit": 344759,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ]
+      },
+      {
+        "id": "seedance-2-0.4k",
+        "name": "Seedance 2.0",
+        "tier": "standard",
+        "model": "opensand/seedance-2-0",
+        "at": "opensand",
+        "resolution": "4k",
+        "price_unit": 723843,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "off": true
+      },
+      {
+        "id": "seedance-2-0-unrestricted.480p",
+        "name": "Seedance 2.0 Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2-0-unrestricted",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 79560,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2-0-unrestricted.720p",
+        "name": "Seedance 2.0 Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2-0-unrestricted",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 171099,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2-0-unrestricted.1080p",
+        "name": "Seedance 2.0 Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2-0-unrestricted",
+        "at": "opensand",
+        "resolution": "1080p",
+        "price_unit": 423468,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2-0-unrestricted.4k",
+        "name": "Seedance 2.0 Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2-0-unrestricted",
+        "at": "opensand",
+        "resolution": "4k",
+        "price_unit": 889100,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true,
+        "off": true
+      },
+      {
+        "id": "seedance-2.6-flash.480p",
+        "name": "Seedance 2.6 Flash",
+        "tier": "standard",
+        "model": "botsmart/seedance-2.6-flash",
+        "at": "botsmart",
+        "resolution": "480p",
+        "price_unit": 51798,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "seedance-2.6-flash.720p",
+        "name": "Seedance 2.6 Flash",
+        "tier": "standard",
+        "model": "botsmart/seedance-2.6-flash",
+        "at": "botsmart",
+        "resolution": "720p",
+        "price_unit": 105250,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "seedance-2.6-flash.1080p",
+        "name": "Seedance 2.6 Flash",
+        "tier": "standard",
+        "model": "botsmart/seedance-2.6-flash",
+        "at": "botsmart",
+        "resolution": "1080p",
+        "price_unit": 211462,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4",
+          "21:9"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "seedance-2.5-flash.480p",
+        "name": "Seedance 2.5 Flash",
+        "tier": "standard",
+        "model": "opensand/seedance-2.5-flash",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 66591,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "seedance-2.5-flash.720p",
+        "name": "Seedance 2.5 Flash",
+        "tier": "standard",
+        "model": "opensand/seedance-2.5-flash",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 143202,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true
+      },
+      {
+        "id": "seedance-2.5-flash-unrestricted.480p",
+        "name": "Seedance 2.5 Flash Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2.5-flash-unrestricted",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 81636,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2.5-flash-unrestricted.720p",
+        "name": "Seedance 2.5 Flash Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2.5-flash-unrestricted",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 175563,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2-0-fast.480p",
+        "name": "Seedance 2.0 Fast",
+        "tier": "standard",
+        "model": "opensand/seedance-2-0-fast",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 34628,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ]
+      },
+      {
+        "id": "seedance-2-0-fast.720p",
+        "name": "Seedance 2.0 Fast",
+        "tier": "standard",
+        "model": "opensand/seedance-2-0-fast",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 74466,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ]
+      },
+      {
+        "id": "seedance-2-0-fast-unrestricted.480p",
+        "name": "Seedance 2.0 Fast Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2-0-fast-unrestricted",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 39573,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2-0-fast-unrestricted.720p",
+        "name": "Seedance 2.0 Fast Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2-0-fast-unrestricted",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 85103,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2-0-mini.480p",
+        "name": "Seedance 2.0 Mini",
+        "tier": "standard",
+        "model": "opensand/seedance-2-0-mini",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 17764,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ]
+      },
+      {
+        "id": "seedance-2-0-mini.720p",
+        "name": "Seedance 2.0 Mini",
+        "tier": "standard",
+        "model": "opensand/seedance-2-0-mini",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 38201,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ]
+      },
+      {
+        "id": "seedance-2-0-mini-unrestricted.480p",
+        "name": "Seedance 2.0 Mini Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2-0-mini-unrestricted",
+        "at": "opensand",
+        "resolution": "480p",
+        "price_unit": 20302,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
+      },
+      {
+        "id": "seedance-2-0-mini-unrestricted.720p",
+        "name": "Seedance 2.0 Mini Unrestricted",
+        "tier": "unrestricted",
+        "model": "opensand/seedance-2-0-mini-unrestricted",
+        "at": "opensand",
+        "resolution": "720p",
+        "price_unit": 43656,
+        "durations": [
+          5,
+          4,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "reference": true,
+        "frames": true,
+        "supports_nsfw": true
       }
     ]
   },

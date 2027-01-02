@@ -36,6 +36,8 @@ import {
   REPLAY_CACHE_MAX,
   REPLAY_CACHE_MAX_BYTES,
   ACCOUNT_OPS_PER_MINUTE,
+  STUDIO_ASKS_PER_MINUTE,
+  STUDIO_PARTS_PER_MINUTE,
   API_KEYS_REQUESTS_PER_MINUTE,
   API_KEYS_CONCURRENT_REQUESTS,
   PLAIN_TOTAL_TIMEOUT_MS,
@@ -179,11 +181,12 @@ function bounded(promiseFn, ms, signal) {
  * @param {object} [o.picturesOpen]  pictures-open.js: the same op for an offering of the open way (v0.37); none → there is no such offering
  * @param {object} [o.dictation]  dictation.js: protocol v0.22 op transcribe; none → unknown_op
  * @param {object} [o.reader]   reader.js: protocol v0.36 op page.read; none → unknown_op
+ * @param {object} [o.studio]   studio.js: the ops studio.* of protocol v0.38; none → unknown_op, and no toggle in the apps
  * @param {string|null} [o.openConsentVersion] R-O4: the warning in force (open.js); null → no open offering can be used
  * @param {string|null} [o.openConsentOldest] a yes to a warning before this one counts no more; null → every yes counts
  * @param {object} [o.topup]     topup/topup.js: crypto top-ups (protocol v0.12); none → topup.networks says enabled false
  */
-export function createGateway({ keys, release, catalog, trialCosts = null, trialsPerDay = Infinity, knownRoutes = null, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, picturesOpen = null, dictation = null, captcha = null, search = null, reader = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
+export function createGateway({ keys, release, catalog, trialCosts = null, trialsPerDay = Infinity, knownRoutes = null, ledger, providers, now = Date.now, logWrite, timing = {}, onEnd = () => {}, counters: given, mailer = null, google = null, webSigninDomain = null, replayStore = null, ownStore = null, routeSpeed = createRouteSpeed({ now }), probeProviders = null, topup = null, pictures = null, picturesOpen = null, dictation = null, captcha = null, search = null, reader = null, studio = null, routePreference = 'grade_first', releasedSpeeds = new Map(), apiUrl = () => null, termsVersion = null, openConsentVersion = null, openConsentOldest = null }) {
   const t = {
     firstToken: FIRST_TOKEN_TIMEOUT_MS,
     total: TOTAL_TIMEOUT_MS, // pictures only
@@ -199,6 +202,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     batch: FRAME_BATCH_MS,
     drainPause: DRAIN_PAUSE_MS,
     doorCut: DOOR_CUT_MS,
+    studioAsks: STUDIO_ASKS_PER_MINUTE,
     doorOpens: DOOR_OPENS_MS,
     switchWait: SWITCH_WAIT_MS,
     freeLeft: FREE_LEFT_WAIT_MS,
@@ -223,6 +227,8 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
   // R-P7: what an account's API keys may take together of those two (constants.js), and their own share of the rest
   const keysLimiter = RateLimiter.perMinute(t.keysRequestsPerMinute, undefined, { now });
   const keysConcurrent = new Map();
+  const studioAsks = RateLimiter.perMinute(t.studioAsks, undefined, { now });
+  const studioFiles = RateLimiter.perMinute(STUDIO_PARTS_PER_MINUTE, undefined, { now });
   const shareOf = (account) => (account.via === 'api_key' ? `${account.id}/keys` : account.id);
   const count = (map, id, by) => {
     const n = (map.get(id) || 0) + by;
@@ -293,6 +299,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     counters.inc('alert', what);
     log('alert', { alert: what });
   };
+  studio?.listen({ alert });
   // E5 has one owner, the provider module (2026-12-15): it keeps the slow-route state, takes the half-open probe slot
   // in chat and shows a tripped route as down in routes(); the gateway reports each R-B3 first-token timeout by the
   // chat's signal. Gateway probes on the probe key (gateway-probe.js): no ledger, no account; main.js ticks them,
@@ -589,7 +596,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       const openWays = images && picturesOpen ? picturesOpen.catalog() : undefined; // the tool, its tiers and counts are those of `images`
       const speech = dictation ? await bounded(() => dictation.catalog(who.account), t.providerCall).catch(() => undefined) : undefined;
       const puzzles = captcha ? captcha.catalog(who.account) : undefined;
-      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}), ...(openWays ? { images_open: openWays } : {}), ...(speech ? { dictation: speech } : {}), ...(puzzles ? { captcha: puzzles } : {}), ...(search ? { search: search.catalog } : {}), ...(reader ? { pages: true } : {}) });
+      return opResultFrame(ctx, { offerings: publicCatalog(catalog, await routesMap(P.requestProto(request)), { proto: P.requestProto(request), speedOf: fast.speedOf, choice, ...who }), ...(images ? { images } : {}), ...(openWays ? { images_open: openWays } : {}), ...(speech ? { dictation: speech } : {}), ...(puzzles ? { captcha: puzzles } : {}), ...(search ? { search: search.catalog } : {}), ...(reader ? { pages: true } : {}), ...(request.cred?.kind === 'session' && who.account && studio?.open(who.account.id) ? { studio: true } : {}) });
     }
     if (request.op.startsWith('login.')) return loginOnce(ctx);
 
@@ -606,6 +613,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     ctx.accountId = account.id;
 
     if (request.op === 'page.read') return opRead(ctx, account);
+    if (P.STUDIO_OPS.includes(request.op)) return opStudio(ctx, account);
 
     // a picture or a recording: { of: its module, run }, only in our own apps, never with an API key
     const piece = { image: picturesOpen?.wayOf(request.payload ?? {}) ? { of: picturesOpen, run: runOpenPicture } : { of: pictures, run: runPicture }, transcribe: { of: dictation, run: runDictation }, captcha: { of: captcha, run: runCaptcha }, search: { of: search, run: runSearch } }[request.op] ?? null;
@@ -804,7 +812,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       if (payload.trial && (!trialCosts || !trialOffering(offering, P.requestProto(request)))) return refuseUnreserved(ctx, account, ERR.NO_FUNDS);
       let routes;
       try {
-        routes = await bounded(() => routesMap(), t.providerCall, ac.signal);
+        routes = await bounded(() => routesMap(P.requestProto(ctx.request)), t.providerCall, ac.signal);
       } catch {
         return refuseEarly(ctx, ERR.INTERNAL);
       }
@@ -948,7 +956,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       const upstream = upstreamOf(route, res.max_tokens);
       let enclaves = null;
       try {
-        enclaves = await bounded(() => providers.verify(route, { waitMs: RENEWAL_WAIT_MS }), t.providerCall, ac.signal);
+        enclaves = await bounded(() => providers.verify(route, { clientProto: P.requestProto(ctx.request), waitMs: RENEWAL_WAIT_MS }), t.providerCall, ac.signal);
       } catch {
         enclaves = null;
       }
@@ -981,7 +989,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
        * refusal names it (ctx.spare). Between the two nothing is with a provider: a crash or a person who leaves costs nothing.
        */
       async function moveOn(refused) {
-        routes = await bounded(() => routesMap(), t.providerCall, ac.signal);
+        routes = await bounded(() => routesMap(P.requestProto(ctx.request)), t.providerCall, ac.signal);
         const next = nextRoute(refused, payload.max_price);
         if (!next) {
           const dear = nextRoute(refused, null);
@@ -993,7 +1001,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         if (!held) return null;
         ctx.forwarded = false;
         const up = upstreamOf(next, held.max_tokens);
-        const entry = (await bounded(() => providers.verify(next, { waitMs: RENEWAL_WAIT_MS }), t.providerCall, ac.signal).catch(() => null))?.[0];
+        const entry = (await bounded(() => providers.verify(next, { clientProto: P.requestProto(ctx.request), waitMs: RENEWAL_WAIT_MS }), t.providerCall, ac.signal).catch(() => null))?.[0];
         if (ctx.gone || ac.signal.aborted) return null; // gone: they left while the first route could still not be stopped (leave)
         if (!entry) {
           counters.inc('alert', 'provider_check_failure');
@@ -1161,7 +1169,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       });
       const send = (input_tokens) => {
         try {
-          iter = providers.chat(route, upstream, ac.signal, ctx.enclave, { account_id: ctx.accountId, key_id: ctx.providerKeyId ?? undefined, input_tokens, waitMs: RENEWAL_WAIT_MS, onSend })[Symbol.asyncIterator]();
+          iter = providers.chat(route, upstream, ac.signal, ctx.enclave, { account_id: ctx.accountId, key_id: ctx.providerKeyId ?? undefined, input_tokens, clientProto: P.requestProto(ctx.request), waitMs: RENEWAL_WAIT_MS, onSend })[Symbol.asyncIterator]();
         } catch (e) {
           throw fromProvider(e);
         }
@@ -1755,7 +1763,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     cutters.set(abort, () => false); // as a picture: a cut could leave a paid one on our bill
     sink.onClose(onClose);
     out.onBroken = (why) => (why === 'internal' ? (broken = true) : abort('client_disconnected'));
-    const turn = ownBlocked(account, request.issued_at) ? null : picturesOpen.turn(account.id, { alone: payload.trial === true });
+    const turn = ownBlocked(account, request.issued_at) ? null : picturesOpen.turn(account.id, way, { alone: payload.trial === true });
     try {
       if (!turn) {
         ctx.retryAfterMs = picturesOpen.waitMs(account.id, way);
@@ -1772,7 +1780,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         }
       }
       if (!(await waitFor(ctx, () => turn.ready, until - performance.now()))) return await waitedInVain(ctx, account);
-      const not = turn.takes(way);
+      const not = turn.takes();
       if (not === 'waits') ctx.retryAfterMs = picturesOpen.waitMs(account.id, way);
       if (not) return await refuseUnreserved(ctx, account, not === 'waits' ? ERR.RATE_LIMITED : ERR.NO_ROUTE);
       if (payload.max_price !== undefined && way.price_most > payload.max_price) return refuseEarly(ctx, ERR.PRICE_CHANGED);
@@ -2068,6 +2076,28 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     }
   }
 
+  /**
+   * ST15: an order of a video, a question about it, a part of its file. The ledger knows the order by the app's own id, so the same request asked twice is
+   * one order, and an envelope that comes again changes nothing. What runs at the service needs no request to stay open.
+   */
+  async function opStudio(ctx, account) {
+    const { op, payload } = ctx.request;
+    if (account.via !== 'session') return refuseEarly(ctx, ERR.SESSION_REQUIRED);
+    if (!studio) return refuseEarly(ctx, ERR.UNKNOWN_OP);
+    if (op === 'studio.submit' && shut()) return refuseEarly(ctx, ERR.ANCHOR);
+    if (!(op === 'studio.file' ? studioFiles : studioAsks).take(account.id).ok) return refuseEarly(ctx, ERR.RATE_LIMITED);
+    const file = op === 'studio.file';
+    if (file) ctx.forwarded = true; // R-U8: it holds nothing of ours that the switch to another machine has to wait for
+    const alive = file ? setInterval(ctx.out.waiting, t.alive) : null; // it may have to be fetched first
+    try {
+      return opResultFrame(ctx, await studio.ops[op](account.id, payload));
+    } catch (e) {
+      return refuseEarly(ctx, e?.refuse ?? (e?.code === 'no_funds' ? ERR.NO_FUNDS : PRE_LEDGER[e?.code] ?? ERR.INTERNAL));
+    } finally {
+      clearInterval(alive);
+    }
+  }
+
   /** R-K1 for pictures: provider-tee's bookkeeping, and an alert that only informs. */
   function pictureProof(route, proof) {
     try {
@@ -2109,6 +2139,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
           answer_hash: ctx.out.answerHash(), // over the data frames as the client received them (idyl-protocol: answerHasher)
           route: ctx.route.id,
           enclave_key: String(ctx.enclave.enclave_key),
+          ...(ctx.enclave.by_phala_rule ? { phala_stable:ctx.enclave.phala_stable } : {}),
           provider_attestation_hash: sha256hex(Buffer.from(fullEvidence ?? '', 'base64')),
           checked_at: ctx.enclave.checked_at,
           accepted_list_version: ctx.enclave.accepted_list_version ?? providers.acceptedListVersion(), // the list G4 used
@@ -2232,7 +2263,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
       log('request_end', { state: ctx.fsm.state, reason: ERR.INTERNAL });
       return ctx.out.end([...frames, { t: 'settlement', ...settlementOut(ctx, { ...s, proof }) }]);
     }
-    remember(ctx.requestId, { evidence, ...(ctx.buildRuleEvidence ? { buildRule: true } : {}) }, ctx.largeEvidence);
+    remember(ctx.requestId, { evidence, ...(ctx.enclave?.by_phala_rule ? { phalaRule: true } : {}), ...(ctx.buildRuleEvidence ? { buildRule: true } : {}) }, ctx.largeEvidence);
     counters.inc('proof', proof);
     log('request_end', { state: ctx.fsm.state, reason: 'ok', proof });
     frames.push({ t: 'settlement', ...settlementOut(ctx, { ...s, proof }) }, evidence);
@@ -2372,7 +2403,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     if (s.proof === null) return [{ t: 'error', code: P.errorCodeFor(rec?.code ?? replayCode(reason) ?? ERR.INTERNAL, P.requestProto(ctx.request)), request_id: requestId }, { t: 'settlement', final: true, ...s }];
     if (rec?.evidence) {
       let ev = rec.evidence;
-      if (rec.evidenceRef && !rec.evidenceParted && !(rec.buildRule && P.requestProto(ctx.request) < P.BUILD_RULE_SINCE)) {
+      if (rec.evidenceRef && !(rec.phalaRule && P.requestProto(ctx.request) < P.PHALA_STABLE_SINCE) && !rec.evidenceParted && !(rec.buildRule && P.requestProto(ctx.request) < P.BUILD_RULE_SINCE)) {
         const b64 = evidenceOf(rec.evidenceRef);
         if (b64 === undefined) counters.inc('alert', 'provider_evidence_evicted');
         else {
@@ -2427,6 +2458,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
     const rec = recorded.get(target);
     const h = rec?.evidence?.bundle?.body?.provider_attestation_hash;
     if (!evidenceLimiter.take(shareOf(account)).ok) return refuseEarly(ctx, ERR.RATE_LIMITED); // R-P7
+    if (rec?.phalaRule && P.requestProto(ctx.request) < P.PHALA_STABLE_SINCE) return refuseEarly(ctx, ERR.UNKNOWN_REQUEST);
     if (rec?.buildRule && P.requestProto(ctx.request) < P.BUILD_RULE_SINCE) return refuseEarly(ctx, ERR.UNKNOWN_REQUEST); // as buildEvidence
     const b64 = k && h && rec.evidenceRef === h ? evidenceOf(h) : undefined;
     if (b64 === undefined) {
@@ -2771,9 +2803,10 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
   }
 
   /** provider-tee's routes (E5: provider-tee already shows a slow route down). */
-  async function routesMap() {
+  async function routesMap(proto = P.PROTOCOL_MINOR) {
     const list = await providers.routes();
-    return choice.observe(list instanceof Map ? list : new Map(list.map((r) => [r.id, r])));
+    const routes = choice.observe(list instanceof Map ? list : new Map(list.map((r) => [r.id, r])));
+    return proto >= P.PHALA_STABLE_SINCE ? routes : new Map([...routes].filter(([,r])=>!r.stable_only));
   }
 
   /** Section 10: counts each time a fast offering starts or stops counting as fast (R-C3). */
@@ -3000,6 +3033,7 @@ export function createGateway({ keys, release, catalog, trialCosts = null, trial
         offerings_cost_unknown: catalog.costUnknown?.length ?? 0,
         ...(pictures ? { pictures: pictures.health() } : {}),
         ...(picturesOpen ? { pictures_open: picturesOpen.health() } : {}),
+        ...(studio ? { studio: studio.health() } : {}),
         ...(dictation ? { dictation: dictation.health() } : {}),
         ...(captcha ? { captcha: captcha.health() } : {}),
         answer_ends: Object.fromEntries([...answerEnds].map(([id, n]) => [id, { ...n }])),

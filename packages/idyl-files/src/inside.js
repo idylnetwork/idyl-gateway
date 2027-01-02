@@ -1,6 +1,7 @@
 // What runs in the process (Desktop) or worker (web chat) that reads a person's file: one job, then it ends. It gets a way to read the
 // file and gives back text; it has no network, no window and none of the app's own data. The other side: host.js.
 //   → { op: 'read', name, source, most?, draws? } ← { t: 'block', data, chars } → {} … { t: 'done', about, text? }
+//   → { op: 'page', source, … }              ← { t: 'done', page }: a web page (Desktop)
 //   → { op: 'look', calls: [{ look, args, most?, files: [{ about, text? }] }] }
 //                                             ← { t: 'need', file, i } → { data } … { t: 'done', results }
 //   → { op: 'draw', source, pages: [number] }  ← { t: 'page', n, width, height, data } or { t: 'page', n, blank } → {} … { t: 'done' }: a PDF's (web chat)
@@ -28,10 +29,10 @@ export function noNetwork(g = globalThis) {
 
 /**
  * @param {object} job
- * @param {{ post: (msg: object) => void, hear: (f: (msg: object) => void) => void, open?: (source: any) => object, tooMuch?: () => boolean }} o
+ * @param {{ post: (msg: object) => void, hear: (f: (msg: object) => void) => void, open?: (source: any) => object, tooMuch?: () => boolean, readPage?: (o: object) => object }} o
  *   hear: gives on what the other side says; open: { size, read } of what the job names; tooMuch: more memory in use than a reader may have
  */
-export async function run(job, { post, hear, open = null, tooMuch = () => false }) {
+export async function run(job, { post, hear, open = null, tooMuch = () => false, readPage = null }) {
   const asked = new Map();
   hear((msg) => { const f = asked.get(msg?.id); asked.delete(msg?.id); f?.(msg); });
   let n = 0;
@@ -59,6 +60,17 @@ export async function run(job, { post, hear, open = null, tooMuch = () => false 
       return;
     }
     const source = (open ?? remote)(job.source);
+    if (job.op === 'page') {
+      const bytes = new Uint8Array(source.size);
+      for (let at = 0; at < bytes.length;) {
+        const b = await source.read(at, Math.min(bytes.length - at, 8 * 1024 * 1024));
+        if (!b.length) throw stop('gone');
+        bytes.set(b, at);
+        at += b.length;
+      }
+      post({ t: 'done', page: readPage({ ...job, bytes, alive }) });
+      return;
+    }
     if (job.op === 'draw') {
       const { drawPages } = await import('./draw-pdf.js');
       await drawPages(source, job.pages, { alive, give: (page) => ask({ t: 'page', ...page }) });
@@ -67,7 +79,7 @@ export async function run(job, { post, hear, open = null, tooMuch = () => false 
     }
     const seal = hasher();
     const { text, ...about } = await readFile(source, {
-      name: job.name, most: job.most, draws: job.draws, alive, progress: alive,
+      name: job.name, most: job.most, charset: job.charset, draws: job.draws, alive, progress: alive,
       emit: async (s) => { alive(); await seal.add(s); await ask({ t: 'block', data: await pack(s), chars: s.length }); },
       restart: async () => { seal.clear(); await ask({ t: 'restart' }); },
     });

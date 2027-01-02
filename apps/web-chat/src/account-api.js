@@ -43,6 +43,14 @@ const USAGE_RETRY_MS = [250, 500, 1000, 2000, 4000];
 /** One read that gets no answer gives up after this long, so it never holds the reads after it. */
 const USAGE_WAIT_MS = 30_000;
 
+// Receipts remain readable after a model leaves the live catalog.
+function studioLabel(offering) {
+  const name=offering?.replace(/[.](480p|720p|1080p|4k)$/,' · $1')
+    .replace('seedance-2-0','seedance-2.0').replace('z-image-exp0622','Z-Image exp0622').replace(/-([a-z0-9])/g,(_,c)=>' '+c.toUpperCase())
+    .replace('happywan','HappyWan').replace(/^./,c=>c.toUpperCase());
+  return 'Studio · '+(name||'Generation');
+}
+
 export function createAccountApi({ gateway, credential, now = Date.now, signOutWait = SIGN_OUT_WAIT, usageWait = USAGE_WAIT_MS, wait = (ms) => new Promise((r) => { setTimeout(r, ms); }), ready = async () => {}, onBalance = () => {} }) {
   const op = async (name, payload = {}, signal) => {
     await ready(); // nothing before the gateway is verified
@@ -169,12 +177,14 @@ export function createAccountApi({ gateway, credential, now = Date.now, signOutW
       if (!next || rows.length >= limit) break;
     }
     await known;
-    const pictureRow = (e) => (e.no_picture ? { model: PICTURE_ROW.none, no_picture: true, images: 0 } : e.images ? { model: m.models?.get(e.offering) ?? PICTURE_ROW.other, images: e.images }
+    const ofStudio = (e) => /^(?:seedream|z-image)-/.test(e.offering);
+    const pictureRow = (e) => (e.no_picture ? { model: ofStudio(e) ? studioLabel(e.offering) + ', no picture' : PICTURE_ROW.none, no_picture: true, images: 0 } : e.images ? { model: m.models?.get(e.offering) ?? (ofStudio(e) ? studioLabel(e.offering) : PICTURE_ROW.other), images: e.images }
       : [m.images, ...(m.imagesOpen ?? [])].some((x) => x?.offering === e.offering) ? { images: 0 } : {}); // asked for, and none came
     if (rows.some((e) => e.api_key_id && !m.names.has(e.api_key_id))) await keys().catch(() => {}); // only the names are missing then
     return {
       requests: rows.map((e) => ({
         id: e.request_id, at: e.finished_at, model: m.models?.get(e.offering) ?? e.offering ?? 'Unknown model', tokens_in: e.tokens_in, tokens_cached: e.tokens_cached ?? 0, tokens_out: e.tokens_out,
+        ...(e.studio_jobs ? { model: studioLabel(e.offering), studio_jobs: e.studio_jobs } : {}),
         ...pictureRow(e), ...(e.offering === 'web-search' ? { model: 'Web search', searches: e.searches ?? 0 } : {}), ...(e.dictations ? { model: 'Dictation', dictations: e.dictations } : {}), charge_micro: e.charge, outcome: e.outcome, refund_pending: e.refund_pending, api_key_id: e.api_key_id ?? null, ...(e.api_key_id ? { key_name: m.names.get(e.api_key_id) ?? e.api_key_id.slice(0, 8) } : {}),
       })),
       cursor: next,

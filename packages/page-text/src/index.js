@@ -43,27 +43,29 @@ const tidy = (s) => seen(s).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n'
  * @param {string|null} [o.type]   its Content-Type
  * @param {string} o.url           the address it came from, after redirects
  * @param {number} [o.most]        the most characters of text
- * @param {number} [o.mostLinks]
- * @returns {{ kind: 'html'|'text'|'other', title: string, description: string, text: string, links: {text: string, url: string}[], cut: boolean, total: number, needsScripts: boolean, moved: string|null }}
- *   text: what stands in the page's middle first, menus and footers last. total: its characters before the cut. needsScripts: the page
+ * @param {number} [o.mostLinks]     how many links
+ * @param {number} [o.mostLinkText]  the most characters of all links together
+ * @param {(share: number) => void} [o.alive]  called again and again while a long page is read
+ * @returns {{ kind: 'html'|'text'|'other', title: string, description: string, text: string, links: {text: string, url: string}[], moreLinks: boolean, cut: boolean, total: number, needsScripts: boolean, moved: string|null }}
+ *   text: what stands in the page's middle first, menus and footers last. total: its characters before the cut. moreLinks: some links were left out. needsScripts: the page
  *   has as good as no text before its scripts run. moved: a page with nothing to read that sends its reader on at once, and where to:
  *   follow it like a redirect, with the same checks of the address.
  */
-export function readPage({ bytes, type = null, url, most = 200_000, mostLinks = 200 }) {
+export function readPage({ bytes, type = null, url, most = 200_000, mostLinks = 200, mostLinkText = Infinity, alive = () => {} }) {
   const kind = kindOf(type, bytes);
-  const none = { kind, title: '', description: '', text: '', links: [], cut: false, total: 0, needsScripts: false, moved: null };
+  const none = { kind, title: '', description: '', text: '', links: [], moreLinks: false, cut: false, total: 0, needsScripts: false, moved: null };
   if (kind === 'other') return none;
   const raw = decode(bytes, type);
   if (kind === 'text') {
     const text = seen(raw).trim();
     return { ...none, text: cutTo(text, most), cut: text.length > most, total: text.length };
   }
-  const p = readHtml(raw, { url, mostLinks });
+  const p = readHtml(raw, { url, most, mostLinks, mostLinkText, alive });
   const [main, rest, side, without] = [p.main, p.rest, p.side, p.without].map(tidy);
-  const read = main.length + rest.length;
+  const read = main.length + rest.length + p.over;
   const needsScripts = p.scripts > 0 && (read < 40 || (read < 400 && /javascript/i.test(without || rest)));
   const text = [main, rest, side, needsScripts ? without : ''].filter(Boolean).join('\n\n');
-  return { kind, title: tidy(p.title), description: tidy(p.description), text: cutTo(text, most), links: p.links.map((l) => ({ text: tidy(l.text), url: l.url })), cut: text.length > most, total: text.length, needsScripts, moved: read < 400 ? p.moved : null };
+  return { kind, title: tidy(p.title), description: tidy(p.description), text: cutTo(text, most), links: p.links.map((l) => ({ text: tidy(l.text), url: l.url })), moreLinks: p.moreLinks, cut: text.length + p.over > most, total: text.length + p.over, needsScripts, moved: read < 400 ? p.moved : null };
 }
 
 const SIGN_IN = /(?:^|[/.])(?:log-?in|sign-?in|sso|oauth2?|accounts)(?:[/.?]|$)/i;

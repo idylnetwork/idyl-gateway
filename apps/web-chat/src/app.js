@@ -24,7 +24,8 @@ import { chartEl } from './chart.js';
 import { inline, markdownEl, parse, streamInto } from './markdown.js';
 import { h, copyAnswer, mark, $, fmtMicro, fmtBalance, scoreBadge, partHead, installTips, installInputMark, focusAfterMouse } from './dom.js';
 import { createStage, stageOf } from './picture-motion.js';
-import { askPictureChoice } from './picture-choice.js';
+import { keepLarge, opens, saveButton, viewIcons } from './picture-view.js';
+import { askPictureChoice, loadExamples } from './picture-choice.js';
 import { answered, bestForMine, bestOf, laterOf, setTo, settingOf, typedKind, wayOf } from './picture-way.js';
 import { loadPerson, savePerson } from './picture-way-store.js';
 import { groupModels, isOpen, modelName, scoreOf, SECTIONS as PARTS, OPEN_WARNING, OPEN_WARNING_VERSION, OPEN_TAG } from './model-info.js';
@@ -350,6 +351,7 @@ async function refreshCatalog() {
     renderComposer();
   }).catch(() => { /* the next one */ }).finally(() => {
     state.refreshing = null;
+    if (state.session === session) examplesEarly();
     if (state.session !== session || state.catalogRead) return;
     state.catalogRead = true;
     renderComposer();
@@ -596,6 +598,7 @@ function shell(config) {
     return svg;
   };
   state.icon = icon;
+  viewIcons(icon);
   const link = (id, name, href) => h('a', {
     href, title: name, 'aria-label': name,
     ...(href.startsWith('#') ? { dataset: { section: id } } : { target: '_blank', rel: 'noopener noreferrer' }),
@@ -760,6 +763,7 @@ function wasUnsure() {
 /** The sign-in is over: this tab forgets it and all it showed, and the other tabs hear of it. `everywhere`: every sign-in of the account. */
 function leaveAccount(text = null, { told = false, everywhere = false } = {}) {
   closeMenu();
+  keepLarge(() => false);
   models?.close(false);
   state.leftText = text;
   state.abort?.abort(); // an answer still coming in belongs to the account that leaves
@@ -1473,6 +1477,7 @@ function renderTrial() {
 function renderThread() {
   const t = $('#thread');
   const conv = state.conv;
+  keepLarge((id) => conv?.messages.some((m) => [...(m.pictures ?? []), ...(m.shown ?? [])].some((p) => p.id === id)));
   if (!conv || !conv.messages.length) {
     const { open } = state.pref;
     t.replaceChildren(h('div', { class: 'wc-empty', dataset: { open } },
@@ -1529,7 +1534,7 @@ function messageEl(m, open = false) {
   const ways = versions && !m.pending ? waysEl(versions, (id, way) => turnTo(m.id, id, way)) : null;
   if (m.role === 'user') {
     const editing = state.editing?.id === m.id ? state.editing : null;
-    return h('div', { class: `chat-msg is-user${editing ? ' is-editing' : ''}`, dataset: { id: m.id } }, m.shown?.length ? shownEl(m, state.shown, goingOn()) : null, m.files?.length ? filesEl(m, state.gone) : null,
+    return h('div', { class: `chat-msg is-user${editing ? ' is-editing' : ''}`, dataset: { id: m.id } }, m.shown?.length ? large(shownEl(m, state.shown, goingOn())) : null, m.files?.length ? filesEl(m, state.gone) : null,
       editing ? editorEl(editing, { alone: Boolean(m.shown?.length || m.files?.length), typed: touched, cancel: () => editMessage(null), send: () => (state.abort ? notice(T.STILL_ANSWERING) : send({ from: m.id, text: editing.text })) })
         : [onlyPicture(m) || !m.content ? null : h('div', { class: 'chat-text', text: m.content }), h('div', { class: 'wc-own' }, ways, editButton(() => editMessage(m)))]);
   }
@@ -1555,6 +1560,12 @@ function messageEl(m, open = false) {
   return h('div', { class: cls, dataset: { id: m.id } }, m.thinking ? thinkingEl(m, open) : null, looksEl(m, (t) => markdownEl(document, t)), body, silent, early, err, foot.length ? h('div', { class: 'wc-foot' }, foot) : null);
 }
 
+/** The pictures of a sent message open large, too. */
+function large(el) {
+  for (const img of el.querySelectorAll('figure > img')) img.after(opens(img, img.parentElement.dataset.shown, () => ({ src: img.src, alt: img.alt })));
+  return el;
+}
+
 /** A picture in an answer: while it is made, when it is there, or why it is not. The one being made keeps its element (picture-motion.js). */
 function pictureEl(p, again = false) {
   let stage = stageOf(p.id);
@@ -1572,8 +1583,10 @@ function pictureEl(p, again = false) {
     return stage ? stage.gone(why) : why;
   }
   const img = h('img', { alt: p.prompt, width: p.width, height: p.height });
-  const save = h('button', { type: 'button', class: 'wc-link', disabled: true, onclick: () => { const has = state.seen.get(p.id); if (has) downloadFile(fileName(p), has.bytes, p.type); }, text: 'Download' });
-  const row = [save,
+  const keep = () => { const has = state.seen.get(p.id); if (has) downloadFile(fileName(p), has.bytes, p.type); };
+  const save = saveButton(keep, true);
+  const acts = [opens(img, p.id, () => { const has = state.seen.get(p.id); return has ? { src: has.src, alt: p.prompt, save: keep } : null; }), save];
+  const row = [
     again ? h('button', { type: 'button', class: 'wc-link', title: 'Makes a new picture from the same description', onclick: () => drawAgain(p), text: 'Again' }) : null,
     Number.isSafeInteger(p.charge) ? h('span', { class: 'wc-charge tnum', text: `Picture ${fmtMicro(p.charge)}` }) : p.unsure ? h('span', { class: 'wc-charge', title: T.PICTURE_CHARGE_LATE.title, text: T.PICTURE_CHARGE_LATE.text }) : null,
     p.label && p.way === 'best' ? h('span', { class: 'wc-badge is-open', dataset: { tip: T.PICTURE_OPEN.tip }, text: T.PICTURE_OPEN.text }) : null, // also when the word on its charge did not come
@@ -1585,10 +1598,13 @@ function pictureEl(p, again = false) {
   const notes = [T.privatelyText(p) && h('p', { class: 'wc-pic-why muted', text: T.privatelyText(p) }), p.notKept ? h('p', { class: 'wc-err', text: T.PICTURE_NOT_KEPT }) : null].filter(Boolean);
   if (stage) {
     const el = stage.done(source, { img, row, missing: () => stage.el.querySelector('.wc-pic-place')?.replaceWith(gone()) });
+    const at = el.querySelector('.wc-pic-place');
+    at?.querySelectorAll(':scope > button').forEach((b) => b.remove()); // drawn again with a newer row
+    at?.append(...acts);
     for (const x of notes) if (!el.querySelector(`:scope > .${x.classList[0]}`)) el.append(x);
     return el;
   }
-  const place = picturePlace(p.width, p.height, img);
+  const place = picturePlace(p.width, p.height, img, acts);
   source.then((src) => { if (src) img.src = src; else place.replaceWith(gone()); });
   return h('figure', { class: 'wc-pic', dataset: { picture: p.id } }, place, h('figcaption', { class: 'wc-foot mo-row' }, row), notes);
 }
@@ -2158,6 +2174,11 @@ function waysFor(conv, session) {
       return way;
     },
   };
+}
+/** Who may be asked has the window's examples before it opens: when the browser has nothing else to do, and not where it is asked to save data. */
+function examplesEarly() {
+  if (!state.session || settingOf(person()) !== 'ask' || !bestPrice() || globalThis.navigator.connection?.saveData) return;
+  (globalThis.requestIdleCallback ?? ((f) => setTimeout(f, 1500)))(() => { loadExamples(); });
 }
 /** The same in Settings, where what it means stands beside it. */
 function setPictureWay(setting) {

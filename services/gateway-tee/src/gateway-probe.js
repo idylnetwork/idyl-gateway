@@ -1,3 +1,4 @@
+import { PROTOCOL_MINOR } from '../../../packages/idyl-protocol/src/constants.js';
 // E5 gateway probes (2026-12-15; E5 owned by the provider module): the gateway tests a suspect route itself, on
 // the provider module's probe key, so a route used by one account can still be judged (it counts the probe key's
 // requests as one more source, never barred).
@@ -54,7 +55,7 @@ export function createGatewayProbe({ providers, counters, now = Date.now, firstT
       if (!route || (route.status !== 'up' && !balance) || stopped) return;
       let enclave = null;
       try {
-        enclave = (await withTimeout(Promise.resolve(providers.verify(route, ...(balance ? [{ balance }] : []))), providerCallMs))?.[0] ?? null;
+        enclave = (await withTimeout(Promise.resolve(providers.verify(route, { clientProto: PROTOCOL_MINOR, ...(balance ? { balance } : {}) })), providerCallMs))?.[0] ?? null;
       } catch {
         enclave = null;
       }
@@ -68,7 +69,7 @@ export function createGatewayProbe({ providers, counters, now = Date.now, firstT
       let iter = null;
       let verdict = null; // 'pass' | 'timeout' | reason
       try {
-        iter = providers.chat(route, request, ac.signal, enclave, { probe: true, ...(balance ? { balance, ...(key_id ? { key_id } : {}) } : {}) })[Symbol.asyncIterator]();
+        iter = providers.chat(route, request, ac.signal, enclave, { probe: true, clientProto: PROTOCOL_MINOR, ...(balance ? { balance, ...(key_id ? { key_id } : {}) } : {}) })[Symbol.asyncIterator]();
         for (;;) {
           if (timedOut) {
             verdict = 'timeout';

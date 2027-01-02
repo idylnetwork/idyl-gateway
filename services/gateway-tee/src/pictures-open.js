@@ -3,13 +3,16 @@
 //
 // Apart from the private way (pictures.js) on purpose: other offerings, other places, no provider-tee, no route of the models. Which offering a request
 // names is which way it goes; nothing here or there hands one over. Whatever is wrong here turns only this off.
-//   Config `pictures_open`: { host, files_host?, ways: [{ offering, name, model, at, price_image, price_most, hold_least, sizes, edits?, trial?, words_per_token?, read_per_token? }] }, best first.
+//   Config `pictures_open`: { host, files_host?, ways: [{ offering, name, model, at, price_image, price_most, hold_least, sizes, edits?, trial?, words_per_token?, read_per_token?,
+//   studio?, supports_nsfw? }] }, best first.
 //   price_most   the most one picture can cost the person; it must cover the most it can cost us, so that no picture is made at a loss
 //   hold_least   held is what is free, up to price_most, and never less than this. As long as both are the same, IDYL can pay nothing of a picture
 //                that came; below it, what a picture costs beyond the hold is IDYL's, and counted (health `beyond`)
 //   edits        how many pictures of the person it may change (R-PQ12); trial: offered in the free allowance (R-PQ2b), one more switch of the operator's
 //   words_per_token, read_per_token  for a way billed by the token: up to so many micro-USD for each one written, and for each one read, an answer without a picture is words,
 //   however long (isWords). Bounds, no prices; the second only beside the first
+//   studio       a picture model of Studio's (ST15), and its tier: only Studio names it. It stands in no list of the chat, Studio's switch opens it and not this one,
+//                the free allowance never pays for it, and lost ones of it make nobody wait for another way
 //   What one costs us stands in IDYL_PROVIDER_PRICES under the offering's name: out_usd_micro_per_m for one as a rule, in_usd_micro_per_m the most.
 import { P } from './protocol.js';
 import { createTurns } from './turns.js';
@@ -33,7 +36,7 @@ export function picturesOpenProblem(config) {
   if (!Array.isArray(c.ways) || c.ways.length < 1 || c.ways.length > 8) return bad('ways: 1 to 8');
   const taken = new Set([...(Array.isArray(config.catalog) ? config.catalog : []).map((o) => o?.id), config.pictures?.offering, config.pictures?.route?.id, config.dictation?.offering, config.captcha?.offering, 'web-search', 'captcha']);
   for (const w of c.ways) {
-    if (!only(w, ['offering', 'name', 'model', 'at', 'price_image', 'price_most', 'hold_least', 'sizes', 'edits', 'trial', 'words_per_token', 'read_per_token'])) return bad('a way has a field nobody knows');
+    if (!only(w, ['offering', 'name', 'model', 'at', 'price_image', 'price_most', 'hold_least', 'sizes', 'edits', 'trial', 'words_per_token', 'read_per_token', 'studio', 'supports_nsfw'])) return bad('a way has a field nobody knows');
     if (typeof w.offering !== 'string' || !ID.test(w.offering) || taken.has(w.offering)) return bad('offering: a name of its own');
     taken.add(w.offering);
     if (typeof w.name !== 'string' || !/^[\x21-\x7e]([\x20-\x7e]{0,62}[\x21-\x7e])?$/.test(w.name)) return bad(`${w.offering}: name`);
@@ -43,6 +46,8 @@ export function picturesOpenProblem(config) {
     if (!Array.isArray(w.sizes) || w.sizes.length < 1 || new Set(w.sizes).size !== w.sizes.length || !w.sizes.every((s) => Object.hasOwn(SHAPES, s))) return bad(`${w.offering}: sizes, of ${Object.keys(SHAPES).join(', ')}`);
     if (w.edits !== undefined && !(Number.isSafeInteger(w.edits) && w.edits >= 1 && w.edits <= P.SIGHT.MAX_PICTURES)) return bad(`${w.offering}: edits: how many pictures`);
     if (w.trial !== undefined && w.trial !== true) return bad(`${w.offering}: trial: true, or left out`);
+    if (w.studio !== undefined && !(['standard', 'unrestricted'].includes(w.studio) && w.trial === undefined)) return bad(`${w.offering}: studio: its tier, and no free allowance`);
+    if (w.supports_nsfw !== undefined && !(w.supports_nsfw === true && w.studio)) return bad(`${w.offering}: supports_nsfw: true at one of Studio's, or left out`);
     for (const k of ['words_per_token', 'read_per_token']) if (w[k] !== undefined && !(Number.isSafeInteger(w[k]) && w[k] >= 1 && w[k] <= 1_000)) return bad(`${w.offering}: ${k}: micro-USD for one token, up to 1000`);
     if (w.read_per_token !== undefined && w.words_per_token === undefined) return bad(`${w.offering}: read_per_token: only beside words_per_token`);
   }
@@ -105,9 +110,11 @@ export function createPicturesOpen({ spec, service, ledger, now = Date.now }) {
   const fresh = () => ({ row: new Set(), losing: false, until: 0, pauses: 0, tries: new Set(), aside: new Map() });
   const unheld = new Map(); // account id → its pictures here for which nothing is held yet: they share what is free
   const state = new Map(spec.ways.map((w) => [w.offering.id, { made: 0, declined: 0, empty: 0, failed: 0, lost: 0, uncounted: 0, odd: 0, ...fresh(), trying: false }]));
-  const losses = new Map(); // account id → { n, at, until }: its pictures in a row that were lost, billed to us and to nobody else, and when it may ask for the next; the newest last
-  const single = new Set(); // the accounts that lost so many in a row: one under way at a time, until a picture of theirs comes
-  const going = new Map(); // account id → how many of its pictures are under way, on every way
+  // Who waits after lost ones: the account, for every way of the chat; at a model of Studio's for that model alone.
+  const waiter = (accountId, way) => (way?.studio ? `${accountId} ${way.offering.id}` : accountId);
+  const losses = new Map(); // waiter → { n, at, until }: its pictures in a row that were lost, billed to us and to nobody else, and when it may ask for the next; the newest last
+  const single = new Set(); // the waiters that lost so many in a row: one under way at a time, until a picture of theirs comes
+  const going = new Map(); // waiter → how many of its pictures are under way
   /** Called for each of a kind, of everybody → whether this one and the `most` - 1 before it lie within an hour: then the operator is told. */
   const lately = (most) => {
     let at = [];
@@ -143,9 +150,13 @@ export function createPicturesOpen({ spec, service, ledger, now = Date.now }) {
     const s = ledger.picturesOpen?.() ?? {};
     return { on: s.on === true, free: s.free !== false, without: (s.without ?? []).filter((id) => state.has(id)) };
   }
-  const available = (way, s = setting()) => s.on && service !== null && !refused && !s.without.includes(way.offering.id) && now() >= state.get(way.offering.id).until && !state.get(way.offering.id).trying;
-  /** How long this account still has to wait, for this way if one is given; 0: not at all. For the end of its one under way nobody knows the time: the first wait. */
-  const waitMs = (accountId, way = null) => Math.max(single.has(accountId) && going.has(accountId) ? PICTURES_LOST_WAIT_MS : 0, (losses.get(accountId)?.until ?? 0) - now(), ((way && state.get(way.offering.id).aside.get(accountId)) ?? 0) - now());
+  let studio = () => false; // (account id) → whether Studio is switched on for it; without one: for anybody
+  const available = (way, accountId, s = setting()) => (way.studio ? studio(accountId) : s.on) && service !== null && !refused && !s.without.includes(way.offering.id) && now() >= state.get(way.offering.id).until && !state.get(way.offering.id).trying;
+  /** How long this account still has to wait for this way; 0: not at all. For the end of its one under way nobody knows the time: the first wait. */
+  const waitMs = (accountId, way, { aside = true } = {}) => {
+    const who = waiter(accountId, way);
+    return Math.max(single.has(who) && going.has(who) ? PICTURES_LOST_WAIT_MS : 0, (losses.get(who)?.until ?? 0) - now(), ((aside && state.get(way.offering.id).aside.get(accountId)) || 0) - now());
+  };
   const pauseOf = (s) => Math.min(PICTURES_OPEN_PAUSE_MS * 2 ** s.pauses, PICTURES_OPEN_PAUSE_MAX_MS);
   function rest(s) {
     s.until = now() + pauseOf(s);
@@ -161,12 +172,12 @@ export function createPicturesOpen({ spec, service, ledger, now = Date.now }) {
     outSince = null;
     wait = PICTURES_OPEN_PAUSE_MS;
   }
-  function unpaid(accountId) {
+  function unpaid(who) {
     for (const [id, f] of losses) { if (now() - f.at <= PICTURES_LOST_FORGET_MS) break; losses.delete(id); }
-    const n = (losses.get(accountId)?.n ?? 0) + 1;
-    losses.delete(accountId);
-    losses.set(accountId, { n, at: now(), until: n < PICTURES_LOST_IN_ROW ? 0 : now() + Math.min(PICTURES_LOST_WAIT_MS * 2 ** (n - PICTURES_LOST_IN_ROW), PICTURES_LOST_WAIT_MAX_MS) });
-    if (n >= PICTURES_LOST_IN_ROW) single.add(accountId);
+    const n = (losses.get(who)?.n ?? 0) + 1;
+    losses.delete(who);
+    losses.set(who, { n, at: now(), until: n < PICTURES_LOST_IN_ROW ? 0 : now() + Math.min(PICTURES_LOST_WAIT_MS * 2 ** (n - PICTURES_LOST_IN_ROW), PICTURES_LOST_WAIT_MAX_MS) });
+    if (n >= PICTURES_LOST_IN_ROW) single.add(who);
   }
   const wayOf = (p) => spec.ways.find((w) => w.offering.id === p.offering);
   const count = (of, id, by) => {
@@ -179,7 +190,8 @@ export function createPicturesOpen({ spec, service, ledger, now = Date.now }) {
     spec,
     setting,
     wayOf,
-    available,
+    /** studio.js says for whom its picture models are open. */
+    serveStudio(f) { studio = f; },
     waitMs,
     /** The offering of the ledger when this request is one of ours, with a shape this way has. */
     takes: (p) => {
@@ -187,9 +199,9 @@ export function createPicturesOpen({ spec, service, ledger, now = Date.now }) {
       return way?.sizes.includes(p.size) ? way.offering : undefined;
     },
     free: (way) => way.trial === true && setting().free,
-    /** As turns.js, null also while the account waits after lost ones. takes(way): asked when it is ready, before anything is held: whether it may go. `held()`: from now on this one has its own; among(): how many of the account share what is free, this one with them. */
-    turn(accountId, opts) {
-      const t = waitMs(accountId) > 0 ? null : turns.turn(accountId, opts);
+    /** As turns.js, null also while the account waits after lost ones. takes(): asked when it is ready, before anything is held: whether it may go. `held()`: from now on this one has its own; among(): how many of the account share what is free, this one with them. */
+    turn(accountId, way, opts) {
+      const t = waitMs(accountId, way, { aside: false }) > 0 ? null : turns.turn(accountId, opts);
       if (!t) return null;
       let open = true;
       let tried = null;
@@ -201,19 +213,19 @@ export function createPicturesOpen({ spec, service, ledger, now = Date.now }) {
       };
       return { get ready() { return t.ready; }, held, among: () => Math.max(1, unheld.get(accountId) ?? 1),
         /** → null, or why not: 'waits' (this account), 'closed' (the way) */
-        takes(way) {
+        takes() {
           if (waitMs(accountId, way) > 0) return 'waits';
-          if (!available(way)) return 'closed';
+          if (!available(way, accountId)) return 'closed';
           const s = state.get(way.offering.id);
           if (s.pauses > 0) (tried = s).trying = true;
           goes = true;
-          count(going, accountId, 1);
+          count(going, waiter(accountId, way), 1);
           return null;
         },
         leave() {
           if (tried) tried.trying = false;
           tried = null;
-          if (goes) count(going, accountId, -1);
+          if (goes) count(going, waiter(accountId, way), -1);
           goes = false;
           held();
           t.leave();
@@ -227,8 +239,8 @@ export function createPicturesOpen({ spec, service, ledger, now = Date.now }) {
       const s = state.get(way.offering.id);
       s.made++;
       works(s);
-      losses.delete(who);
-      single.delete(who);
+      losses.delete(waiter(who, way));
+      single.delete(waiter(who, way));
       if (cost === null) s.uncounted++;
       else if (cost > 2 * way.usual || 2 * cost < way.usual) s.odd++; // the sign that another model or host drew it: the answer does not say
       return billOf(way, cost, held);
@@ -272,12 +284,12 @@ export function createPicturesOpen({ spec, service, ledger, now = Date.now }) {
       if (code !== 'lost') return null;
       s.lost++;
       s.losing = true;
-      unpaid(who);
+      unpaid(waiter(who, way));
       return manyLost() ? 'pictures_open_lost' : null;
     },
     /** main.js timer: asks the service about our key and balance when it is time. → the alerts to give */
     async tick() {
-      if (asking || service === null || !setting().on || now() < askAt) return [];
+      if (asking || service === null || !(setting().on || studio()) || now() < askAt) return [];
       asking = true;
       const before = askAt;
       const has = await service.balance().catch(() => null);
@@ -302,18 +314,25 @@ export function createPicturesOpen({ spec, service, ledger, now = Date.now }) {
     catalog() {
       const s = setting();
       if (!s.on || service === null) return undefined;
-      const ways = spec.ways.filter((w) => !s.without.includes(w.offering.id));
+      const ways = spec.ways.filter((w) => !w.studio && !s.without.includes(w.offering.id));
       return ways.length === 0 ? undefined : ways.map((w) => ({
         offering: w.offering.id, name: w.name, price_image: w.price_image, price_most: w.price_most, needs: w.hold_least, sizes: [...w.sizes],
         ...(w.edits ? { edits: { max: w.edits, max_bytes: P.SIGHT.MAX_BYTES, max_side: P.SIGHT.MAX_SIDE } } : {}), ...(w.trial && s.free ? { trial: true } : {}),
-        available: available(w, s), ...(available(w, s) ? {} : { unavailable_reason: 'temporary' }),
+        available: available(w, null, s), ...(available(w, null, s) ? {} : { unavailable_reason: 'temporary' }),
       }));
     },
+    /** studio.catalog: its picture models, for this account. */
+    models: (accountId) => spec.ways.filter((w) => w.studio).map((w) => ({
+      id: w.offering.id, name: w.name, kind: 'image', tier: w.studio, min_grade: 'open', available: available(w, accountId), maxPrompt: P.STUDIO.PROMPT_MAX, price_basis: 'output', price_unit: w.price_image,
+      price_most: w.price_most, needs: w.hold_least, sizes: [...w.sizes], ...(w.supports_nsfw ? { supports_nsfw: true } : {}),
+    })),
     /** The operator's admin op. */
     async admin(p) {
       if (Object.keys(p).length > 0) {
         if (p.without?.some((id) => !state.has(id))) throw Object.assign(new Error('pictures_open_way'), { code: 'pictures_open_way' });
-        await ledger.setPicturesOpen({ ...setting(), ...p });
+        const hidden = (ledger.picturesOpen?.()?.without ?? []).filter((id) => !state.has(id)); // not in this release, nor shown: it stays off for a later one
+        const next = { ...setting(), ...p };
+        await ledger.setPicturesOpen({ ...next, without: [...next.without, ...hidden] });
         if (p.on === true) { // everything is tried anew
           for (const s of state.values()) Object.assign(s, fresh());
           losses.clear();
@@ -330,7 +349,7 @@ export function createPicturesOpen({ spec, service, ledger, now = Date.now }) {
         ...s, key_set: service !== null, key_refused: refused, balance_low: low, in_flight: turns.running, out_since: outSince,
         ways: spec.ways.map((w) => {
           const { made, declined, empty, failed, lost, uncounted, odd } = state.get(w.offering.id);
-          return { offering: w.offering.id, available: available(w, s), made, declined, empty, failed, lost, uncounted, odd };
+          return { offering: w.offering.id, ...(w.studio ? { studio: true } : {}), available: w.studio ? available(w, undefined, s) : available(w, null, s), made, declined, empty, failed, lost, uncounted, odd };
         }),
         beyond: ledger.pieceLosses?.(spec.ways.map((w) => w.offering.id)) ?? { times: 0, usd_micro: 0 },
       };

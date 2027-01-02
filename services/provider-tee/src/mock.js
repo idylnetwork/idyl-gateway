@@ -75,6 +75,8 @@ export function createMockProvider({ routes: given = MOCK_ROUTES, scenarios = {}
     },
     loadAcceptedList: () => ({ ok: false, reason: 'mock' }),
     buildRuleSwitched() {},
+    async phalaPreflight() { return null; },
+    phalaChanged() {},
     acceptedEntries: () => [],
     clearReview(id) {
       const r = byId(id);

@@ -250,6 +250,10 @@ export async function checkGatewayConfig(config, { rehearsal = false, prices = n
   const openWay = picturesOpenProblem(config); // pictures_open_bad
   if (openWay) problems.push(openWay);
   else if (config.pictures_open && prices) for (const { offering, why } of picturesOpenOf(config, prices).unused) problems.push(`pictures_open_price: ${why} (${offering}; one picture as 1M units: out as a rule, in at the most)`);
+  const { studioProblem, studioOf } = await import('../../services/gateway-tee/src/studio.js');
+  const films = studioProblem(config); // studio_bad
+  if (films) problems.push(films);
+  else if (config.studio && prices) for (const { id, why } of studioOf(config, prices).unused) problems.push(`studio_price: ${why} (studio:${id}; one second as 1M output units, what it costs as a rule)`);
   const { dictationConfigProblem, dictationOf } = await import('../../services/gateway-tee/src/dictation.js');
   const dictation = dictationConfigProblem(config); // dictation_bad
   if (dictation) problems.push(dictation);

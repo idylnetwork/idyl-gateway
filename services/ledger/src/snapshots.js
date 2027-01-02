@@ -37,7 +37,7 @@ import { LedgerError } from './errors.js';
 
 export const NOTE_FORMAT = 'idyl-ledger-change-note/1';
 /** State maps whose entries belong to one account (key = account id for `accounts`, else entry.account_id). */
-export const NOTE_MAPS = new Set(['accounts', 'sessions', 'reservations', 'records', 'tasks', 'payment_events', 'recoveries', 'refusals']);
+export const NOTE_MAPS = new Set(['accounts', 'sessions', 'reservations', 'records', 'tasks', 'payment_events', 'recoveries', 'refusals', 'orders']);
 /** FileSink defaults: full snapshots kept (distinct versions) and change notes kept (versions) [to set]. */
 export const SNAPSHOTS_KEPT = 8;
 export const NOTES_KEPT = 200_000;

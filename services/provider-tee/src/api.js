@@ -40,6 +40,7 @@
 // R-P3 (AcceptedList at runtime; quarantine per machine; route quarantined only when no accepted machine is left),
 // R-P4 (key pool), R-K1 (proof values and route review), I2 (forward only to a key with a valid entry).
 import { TINFOIL_ROUTER_IDENTITY } from '../../../packages/idyl-protocol/src/lists.js';
+import { PHALA_COMPOSE, PHALA_STABLE_SINCE } from '../../../packages/idyl-protocol/src/phala-rule.js';
 import { BUILD_RULE_KIND } from '../../../packages/idyl-protocol/src/build-rule.js';
 import { isRouterRoute, isOpenRoute, GRADE, TOOLS_MODES, TOOLS_DEFAULT, EFFORT_FORWARDED, EFFORTS, TOOL_COVERAGE, REFUSED_PARAMS, PROVIDERS, routeIdOf, CACHE_AGE_MS, CACHE_MAX_AGE_MS, DOWN_RETRY_MS, RENEW_CHECK_MS, RENEW_CHECK_MIN_MS, RENEW_CHECK_EVERY_MS, RENEW_BEFORE_MS, RENEW_AFTER_MS, RENEW_SLACK_MS, RENEW_LOOK_MS, CONFIRM_MS, UNREACHED, QUARANTINE_RETRY_MS, MISSING_REVIEW, PROOF, MEASUREMENT_KINDS } from './constants.js';
 import { ProviderError, CheckFailed } from './errors.js';
@@ -142,7 +143,7 @@ export function loadRoutes(list) {
  *   buildRule: () → false while the operator has switched that rule off (buildRuleSwitched tells this module at once)
  *   billing: { tinfoil: { adminKey, publicIds: { <key id>: <Tinfoil key public_id> }, match: the ledger's matchTinfoilRecord } }
  */
-export function createProviderApi({ routes: routeList = [], pools = {}, modules = {}, releaseKeys = [], releaseThreshold = 1, acceptedList: firstList = null, stateStore = null, probePools = {}, billing = {}, nearBuilds = null, buildRule = () => true, now = Date.now, onAlert = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log: logArg = () => {} } = {}) {
+export function createProviderApi({ routes: routeList = [], pools = {}, modules = {}, releaseKeys = [], releaseThreshold = 1, acceptedList: firstList = null, stateStore = null, probePools = {}, billing = {}, phalaRule = null, nearBuilds = null, buildRule = () => true, now = Date.now, onAlert = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log: logArg = () => {} } = {}) {
   const log = (what, fields) => {
     try {
       logArg(what, fields);
@@ -458,7 +459,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     const out = [];
     for (const [k, e] of m) {
       const listed = isOpenRoute(route) ? null : v == null ? 'no_list' : e.accepted_list_version !== v ? 'list_version' : null; // R-O1: no list says anything about an open route
-      const why = listed ? listed : t - e.checked_at > ageLimit(route.provider) ? 'age' : e.checked_at > t + 60_000 ? 'checked_in_future' : e.valid_until != null && t >= e.valid_until ? 'valid_until' : null;
+      const why = listed ? listed : e.stable && !phalaRule.allowed(e.stable,v) ? 'phala_rule' : t - e.checked_at > ageLimit(route.provider) ? 'age' : e.checked_at > t + 60_000 ? 'checked_in_future' : e.valid_until != null && t >= e.valid_until ? 'valid_until' : null;
       if (why) {
         m.delete(k);
         lastDrop.set(route.id, { why: `entry_invalid:${why}`, at: t });
@@ -513,6 +514,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     accepted_list_version: e.accepted_list_version,
     tcb_policy_version: e.tcb_policy_version,
     ...(e.tcb_grace_until != null ? { tcb_grace: true, tcb_grace_until: e.tcb_grace_until } : {}), // R-G6 (the gateway alerts)
+    ...(e.stable ? { by_phala_rule: true, phala_stable:e.stable.hash } : {}),
     ...(e.by_build_rule ? { by_build_rule: true } : {}), // R-P3: only the build rule admits it (the gateway keeps its evidence from apps that do not know the rule)
   });
 
@@ -570,6 +572,15 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
     } catch (e) {
       return checkThrew(route, e);
     }
+    if (phalaRule && route.provider === 'phala') {
+      const current = list.current();
+      if (current?.body.version !== listVersion) return [];
+      for (const m of result?.machines ?? []) {
+        if (!m.error && !m.pending && !list.accepts('phala', PHALA_COMPOSE, m.facts?.measurements?.[PHALA_COMPOSE]))
+          await phalaRule.prepare(m, current.body);
+      }
+      if (list.version() !== listVersion) return [];
+    }
     const last = sessions.get(route.id);
     const noSession = result?.machines?.length === 1 && result.machines[0]?.error instanceof CheckFailed && result.machines[0].error.reason === 'no_live_session';
     if (noSession && last && now() >= last.end - RENEW_BEFORE_MS && now() < last.end + RENEW_AFTER_MS) {
@@ -601,6 +612,9 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       try {
         if (m?.error) throw m.error; // a machine whose cryptographic check failed in the module
         const ev = evaluateMachine(route.provider, m.facts, { acceptedList: list, now: t, router: isRouterRoute(route) });
+        const stable = ev.admitted_by_rule.includes(PHALA_COMPOSE) ? m.facts.releases[PHALA_COMPOSE] : null;
+        if (stable && (!phalaRule || !(await phalaRule.admit(stable,listVersion)) || list.version() !== listVersion ||
+            !phalaRule.allowed(stable,listVersion))) throw new CheckFailed('measurement','not_accepted:phala-gateway-compose',{quarantine:true});
         if (ev.tcb_grace_until != null) {
           // R-G6 / section 13: OutOfDate accepted for the grace period "with an alert" (once per machine and grace end)
           const gk = `${route.id}|${m.facts.machine ?? m.facts.enclave_key}|${ev.tcb_grace_until}`;
@@ -630,6 +644,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
           enclave_key: m.facts.enclave_key,
           machine: m.facts.machine,
           measurement: ev.measurement,
+          stable,
           by_build_rule: route.provider === 'near' && ev.admitted_by_rule.length > 0,
           checked_at: checkedAt,
           accepted_list_version: listVersion,
@@ -744,13 +759,13 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
   }
 
   /** verify() as exported: a throw is recorded in last_refusal (`threw:<error class>`) and passed on unchanged. */
-  async function verifyRecorded(routeArg, { waitMs = 0, balance = false } = {}) {
+  async function verifyRecorded(routeArg, { waitMs = 0, balance = false, clientProto = 0 } = {}) {
     try {
       // waitMs (a request that waits to be sent): between two sessions, look again until the new one is there and checked
       const until = now() + waitMs;
       for (;;) {
         const asked = now();
-        const found = await verify(routeArg, balance);
+        const found = (await verify(routeArg, balance)).filter(e => !e.by_phala_rule || clientProto >= PHALA_STABLE_SINCE);
         const route = routes.get(routeArg?.id);
         const r = found.length === 0 && route && waitMs > 0 ? renewing(route) : null;
         // a look that found no session sets the next one: none set, something else is missing (a list, say), and waiting does not help
@@ -835,7 +850,9 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       const mine = sight ? ownSight : own;
       if (!route || statusOf(route.id, ownTry) !== 'up') throw new ProviderError('rejected', NOTHING_BILLED, 'route_down');
       const entries = validEntries(route);
-      const entry = entries.find((e) => e.enclave_key === enclave?.enclave_key);
+      const compatible = e => !e.stable || opts.clientProto >= PHALA_STABLE_SINCE;
+      const entry = entries.find(e => e.enclave_key === enclave?.enclave_key && compatible(e) &&
+        (!(e.stable || enclave?.by_phala_rule) || (e.evidence === enclave.evidence && e.accepted_list_version === enclave.accepted_list_version)));
       if (!entry) throw new ProviderError('rejected', NOTHING_BILLED, 'check_gone');
       // R-B1/I4: the input bound counts text only, so a non-text content part (image, audio, file) is refused before
       // any POST. R-A4: tools are forwarded only on a route measured to pass them.
@@ -915,9 +932,14 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
          * The one POST, on this session, or on the next one when this one was over before a byte was sent (connecting took too long,
          * or a long request needs more time than was left). R-P1 holds: what was refused here never left.
          */
+        // Re-evaluate the exact entry after TLS / encryption, even on a replacement session.
+        const guarded = (e, how) => !e.stable ? how : { ...how, onSend: () => {
+          if (!compatible(e) || !validEntries(route).includes(e)) throw new ProviderError('rejected', NOTHING_BILLED, 'check_gone');
+          how.onSend?.();
+        } };
         const sendOn = async function* (first, how) {
           try {
-            return yield* ask(first.handle, request, signal, how);
+            return yield* ask(first.handle, request, signal, guarded(first, how));
           } catch (e) {
             if (!(e?.session_ended === true && e.nothing_sent === true && opts.waitMs > 0) || signal?.aborted) throw e;
             const until = now() + opts.waitMs;
@@ -938,12 +960,12 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
               signal?.removeEventListener?.('abort', gone);
             }
             if (signal?.aborted) throw e;
-            const next = statusOf(route.id, ownTry) === 'up' ? validEntries(route).find((x) => x.handle?.session_expires_at > first.handle.session_expires_at) : null;
+            const next = statusOf(route.id, ownTry) === 'up' ? validEntries(route).find((x) => compatible(x) && x.handle?.session_expires_at > first.handle.session_expires_at) : null;
             const sameKey = opts.probe === true || keyPools.get(route.provider).keyIdFor(opts.account_id) === key.id;
             if (!next || !sameKey || signal?.aborted) throw e;
             known.add(next.enclave_key);
             yield { type: 'enclave', enclave: publicEntry(next) }; // the evidence of this answer is that of the check it was sent under
-            yield* ask(next.handle, request, signal, how);
+            yield* ask(next.handle, request, signal, guarded(next, how));
           }
         };
         const who = cacheSalt(route.provider, opts.probe === true ? PROBE_SOURCE : `a:${opts.account_id}`);
@@ -1235,6 +1257,7 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
         upstream_model: r.upstream_model,
         grade: r.grade,
         status: statusOf(r.id),
+        ...(r.provider==='phala' && validEntries(r).length && validEntries(r).every(e=>e.stable) ? { stable_only:true } : {}),
         ...(slow.mode(r.id) === 'half_open' && statusOf(r.id) === 'up' ? { needs_probe: true } : {}), // E5: the next request is the route's one probe
         ...(shownOut(r.id) ? { shown_out: shownOut(r.id) } : statusOf(r.id) === 'down' ? { shown_up: true } : {}), // what customers see: out, and why; or not yet out
         ...(renewing(r) ? { renewing: true } : {}), // between two attested sessions: another route first; a request may wait for it (verify waitMs)
@@ -1348,6 +1371,35 @@ export function createProviderApi({ routes: routeList = [], pools = {}, modules 
       }
     },
     /** The entries of the signed list in force (near-builds.js: which configurations it names). */
+    // R-U7: the receiver has no anchored writer yet. Run the real provider
+    // check without adding to cache or making a handle available for a send.
+    async phalaPreflight(id, preview) {
+      const route=routes.get(id);
+      if (!phalaRule || route?.provider!=='phala') return null;
+      const body=list.current()?.body;
+      if (!body || statusOf(id)!=='up') return false;
+      const result=await modules.phala.check(route,{now,tcbPolicy:list.tcbPolicy()});
+      for (const m of result?.machines ?? []) {
+        if (m?.error || m?.pending) continue;
+        try {
+          if (!list.accepts('phala', PHALA_COMPOSE, m.facts?.measurements?.[PHALA_COMPOSE]))
+            await phalaRule.prepare(m,body);
+          const ev=evaluateMachine('phala',m.facts,{acceptedList:list,now:now()});
+          if (body.version!==list.version()) return false;
+          if (!ev.admitted_by_rule.includes(PHALA_COMPOSE) ||
+            phalaRule.preview(m.facts.releases[PHALA_COMPOSE],body,preview)) return true;
+        } catch { /* a bad machine does not hide a good one */ }
+      }
+      return false;
+    },
+    phalaChanged() {
+      for (const r of routes.values()) if (r.provider === 'phala') {
+        const s = state.get(r.id);
+        if (validEntries(r).length) continue;
+        if (s.status === 'quarantined') Object.assign(s,{status:'up',until:0});
+        recheckNow(r.id);
+      }
+    },
     acceptedEntries: () => list.current()?.body.entries ?? [],
     clearReview(route_id) {
       const s = state.get(route_id);

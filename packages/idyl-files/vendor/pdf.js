@@ -4817,6 +4817,7 @@ var DecodeStream = class extends BaseStream {
     if (e3 <= t3.byteLength) return t3;
     let n3 = this.minBufferLength;
     for (; n3 < e3; ) n3 *= 2;
+    globalThis.idylRoom?.(n3);
     const a3 = new Uint8Array(n3);
     a3.set(t3);
     return this.buffer = a3;
@@ -4867,6 +4868,7 @@ var DecodeStream = class extends BaseStream {
         if (t4) break;
         s3.push(e4);
         i3 += e4.byteLength;
+        globalThis.idylRoom?.(i3);
       }
       if (1 === s3.length) return { decompressed: s3[0], compressed: t3 };
       const l3 = new Uint8Array(i3);

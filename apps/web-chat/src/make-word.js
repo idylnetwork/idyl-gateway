@@ -3,6 +3,8 @@
 import { inline, parse } from './markdown.js';
 import { toMath } from './math.js';
 import { HEAD, xml } from './make-sheet.js';
+import { pictureIn, sizeOn } from './file-pictures.js';
+import { plainText } from './plain-text.js';
 import { zip } from './zip.js';
 
 const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -80,8 +82,10 @@ const text = (v, look = '') => (v ? `<w:r>${look ? `<w:rPr>${look}</w:rPr>` : ''
 const LOOK = { strong: '<w:b/>', em: '<w:i/>', del: '<w:strike/>' };
 
 /** letter: the paper of North America, else A4. @returns {Uint8Array} */
-export function wordFile(markdown, { letter = false, at = new Date() } = {}) {
+export function wordFile(markdown, { letter = false, at = new Date(), pictures = null } = {}) {
   const links = new Map(); // address → its number
+  const media = new Map(); // name of a picture → { file, kind, bytes }
+  let drawings = 0;
   const lists = []; // for each list: null, or the number at which it starts
   /** looks: in the order in which Word wants them: b, i, strike. */
   const runs = (nodes, looks = []) => nodes.map((n) => {
@@ -96,11 +100,23 @@ export function wordFile(markdown, { letter = false, at = new Date() } = {}) {
     return n.c ? runs(n.c, [...looks, n.t]) : text(n.v, look());
   }).join('');
   /** One paragraph. in: { style, indent, list: { id, level } }, first: of its item. */
-  const para = (content, { style = null, indent = 0, list = null, align = null, rtl = false, more = '' } = {}) => {
-    const about = [style && `<w:pStyle w:val="${style}"/>`, list && `<w:numPr><w:ilvl w:val="${list.level}"/><w:numId w:val="${list.id}"/></w:numPr>`, more, rtl && '<w:bidi/>', indent && !list && `<w:ind w:left="${indent}"/>`, align && `<w:jc w:val="${align}"/>`].filter(Boolean).join('');
+  const para = (content, { style = null, indent = 0, list = null, align = null, rtl = false, keep = false, more = '' } = {}) => {
+    const about = [style && `<w:pStyle w:val="${style}"/>`, keep && '<w:keepNext/>', list && `<w:numPr><w:ilvl w:val="${list.level}"/><w:numId w:val="${list.id}"/></w:numPr>`, more, rtl && '<w:bidi/>', indent && !list && `<w:ind w:left="${indent}"/>`, align && `<w:jc w:val="${align}"/>`].filter(Boolean).join('');
     return `<w:p>${about ? `<w:pPr>${about}</w:pPr>` : ''}${content}</w:p>`;
   };
   const words = (v, look = []) => ({ content: runs(inline(v), look), rtl: RTL.test(v) });
+  /** A picture in a paragraph of its own, and its description below it. All sizes in Word's own units: 635 to a twentieth of a point. */
+  function picture(p, own) {
+    if (!media.has(p.name)) media.set(p.name, { file: `image${media.size + 1}.${p.kind}`, kind: p.kind, bytes: p.bytes });
+    const { file } = media.get(p.name);
+    const [cx, cy] = sizeOn(p, 914400, ((letter ? 9360 : 9026) - own.indent) * 635, (letter ? 11400 : 12400) * 635).map(Math.round);
+    const id = ++drawings;
+    const about = xml(plainText(inline(p.about)));
+    const size = `cx="${cx}" cy="${cy}"`;
+    const drawing = `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent ${size}/><wp:docPr id="${id}" name="Picture ${id}"${about ? ` descr="${about}"` : ''}/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${id}" name="${file}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdPicture${[...media.keys()].indexOf(p.name) + 1}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext ${size}/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`;
+    const { content, rtl } = words(p.about);
+    return para(drawing, { ...own, keep: Boolean(p.about) }) + (p.about ? para(content, { indent: own.indent, style: 'Caption', rtl }) : '');
+  }
   function blocks(all, at = {}) {
     return all.map((b, i) => {
       const { indent = 0, level = -1, quote = false } = at;
@@ -125,7 +141,12 @@ export function wordFile(markdown, { letter = false, at = new Date() } = {}) {
           }).join('')}</w:tr>`;
           return `${list ? para('', own) : ''}<w:tbl><w:tblPr><w:tblStyle w:val="Table"/><w:tblW w:w="5000" w:type="pct"/>${indent ? `<w:tblInd w:w="${indent}" w:type="dxa"/>` : ''}</w:tblPr><w:tblGrid>${b.head.map(() => `<w:gridCol w:w="${wide}"/>`).join('')}</w:tblGrid>${row(b.head, true)}${b.rows.map((r) => row(r, false)).join('')}</w:tbl>${para('', { style: 'Cell' })}`;
         }
-        default: { const { content, rtl } = words(b.text); return para(content, { ...own, rtl }); }
+        default: {
+          const pic = pictureIn(b.text, pictures);
+          if (pic) return picture(pic, own);
+          const { content, rtl } = words(b.text);
+          return para(content, { ...own, rtl });
+        }
       }
     }).join('');
   }
@@ -133,15 +154,15 @@ export function wordFile(markdown, { letter = false, at = new Date() } = {}) {
   const paper = letter ? '<w:pgSz w:w="12240" w:h="15840"/>' : '<w:pgSz w:w="11906" w:h="16838"/>';
   const space = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
   const parts = {
-    '[Content_Types].xml': `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${[['document', 'document.main'], ['styles', 'styles'], ['numbering', 'numbering'], ['settings', 'settings']].map(([f, t]) => `<Override PartName="/word/${f}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${t}+xml"/>`).join('')}</Types>`,
+    '[Content_Types].xml': `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${[...new Set([...media.values()].map((m) => m.kind))].map((k) => `<Default Extension="${k}" ContentType="image/${k}"/>`).join('')}${[['document', 'document.main'], ['styles', 'styles'], ['numbering', 'numbering'], ['settings', 'settings']].map(([f, t]) => `<Override PartName="/word/${f}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${t}+xml"/>`).join('')}</Types>`,
     '_rels/.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL}/officeDocument" Target="word/document.xml"/></Relationships>`,
-    'word/document.xml': `<w:document ${space} xmlns:r="${REL}" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>${body || para('')}<w:sectPr>${paper}<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>`,
-    'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${['styles', 'numbering', 'settings'].map((f, i) => `<Relationship Id="rId${i + 1}" Type="${REL}/${f}" Target="${f}.xml"/>`).join('')}${[...links].map(([url, id]) => `<Relationship Id="rId${id}" Type="${REL}/hyperlink" Target="${xml(url)}" TargetMode="External"/>`).join('')}</Relationships>`,
+    'word/document.xml': `<w:document ${space} xmlns:r="${REL}" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"${media.size ? ' xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"' : ''}><w:body>${body || para('')}<w:sectPr>${paper}<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>`,
+    'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${['styles', 'numbering', 'settings'].map((f, i) => `<Relationship Id="rId${i + 1}" Type="${REL}/${f}" Target="${f}.xml"/>`).join('')}${[...media.values()].map((m, i) => `<Relationship Id="rIdPicture${i + 1}" Type="${REL}/image" Target="media/${m.file}"/>`).join('')}${[...links].map(([url, id]) => `<Relationship Id="rId${id}" Type="${REL}/hyperlink" Target="${xml(url)}" TargetMode="External"/>`).join('')}</Relationships>`,
     'word/settings.xml': `<w:settings ${space}><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>`,
     'word/styles.xml': `<w:styles ${space}>${STYLES}</w:styles>`,
     'word/numbering.xml': `<w:numbering ${space}>${numbering(lists)}</w:numbering>`,
   };
-  return zip(Object.entries(parts).map(([name, s]) => ({ name, bytes: new TextEncoder().encode(HEAD + s) })), at);
+  return zip([...Object.entries(parts).map(([name, s]) => ({ name, bytes: new TextEncoder().encode(HEAD + s) })), ...[...media.values()].map((m) => ({ name: `word/media/${m.file}`, bytes: m.bytes }))], at);
 }
 
 /** Two kinds of lists, and one of them for each list, so that every one counts from its own beginning. */
@@ -160,6 +181,7 @@ const STYLES = `<w:docDefaults><w:rPrDefault><w:rPr>${font('Calibri')}<w:sz w:va
   style('ListParagraph', 'List Paragraph', { para: '<w:spacing w:after="60"/>' })}${
   style('Quote', 'Quote', { para: '<w:pBdr><w:left w:val="single" w:sz="18" w:space="8" w:color="D0D0D0"/></w:pBdr>', look: '<w:color w:val="595959"/>' })}${
   style('Code', 'Code', { para: '<w:shd w:val="clear" w:color="auto" w:fill="F5F5F5"/><w:spacing w:after="160" w:line="240" w:lineRule="auto"/>', look: `${font('Consolas')}<w:noProof/><w:sz w:val="19"/><w:szCs w:val="19"/>` })}${
+  style('Caption', 'caption', { look: '<w:color w:val="595959"/><w:sz w:val="18"/><w:szCs w:val="18"/>' })}${
   style('Cell', 'Cell', { para: '<w:spacing w:before="40" w:after="40" w:line="240" w:lineRule="auto"/>' })}${
   style('CodeWord', 'Code Word', { type: 'character', on: '', look: `${font('Consolas')}<w:noProof/><w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/>` })}${
   style('Hyperlink', 'Hyperlink', { type: 'character', on: '', look: '<w:color w:val="0563C1"/><w:u w:val="single"/>' })}<w:style w:type="table" w:styleId="Table"><w:name w:val="Table"/><w:tblPr><w:tblBorders>${['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((s) => side(s, 'BFBFBF')).join('')}</w:tblBorders><w:tblCellMar><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>`;

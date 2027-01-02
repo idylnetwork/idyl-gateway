@@ -21,7 +21,9 @@ The operator of IDYL cannot read your prompts or answers.
 - Node.js 22 or newer, git, and network access.
 - This repository. It is one git commit; the rebuild uses that commit.
 - Once: `npm ci` in `packages/idyl-verify/src/quote`. This installs the DCAP quote verification library at the
-  exact version pinned by its lockfile. It is the only dependency.
+  exact version pinned by its lockfile.
+- For the local API broker and provider evidence checks, also run
+  `npm ci --prefix packages/idyl-provider-verify`. This includes the offline Sigstore verifier.
 
 ## Steps
 

@@ -28,7 +28,7 @@ export function createReading({ start, readers = READERS, readSilentMs = READ_SI
       try { return await f(); } finally { if (waiting.length) waiting.shift()(); else running--; }
     };
   }
-  const [reads, looks] = [lane(readers), lane(readers)]; // a long file that is read holds up no answer
+  const [reads, looks, pages, links] = [lane(readers), lane(readers), lane(2 * readers), lane(readers)]; // a long file that is read holds up no answer, one of a site none of the person's
 
   /** One job in a process of its own. on(msg) answers what it asks; `silentMs` starts anew with each word of it, `mostMs` does not. */
   function job(first, on, { silentMs = null, mostMs = null, signal = null } = {}) {
@@ -70,12 +70,13 @@ export function createReading({ start, readers = READERS, readSilentMs = READ_SI
   return {
     /**
      * Reads a file. A large one's text comes in pieces through onBlock, packed; onRestart: those given so far do not count;
-     * onBytes(at, length): bytes of the file, where the reader may not open it itself; draws: it can draw a page of it later.
+     * link: it is from a site; charset: what its sender says of its letters; onBytes(at, length): bytes of the file, where the reader may not open it itself;
+     * draws: it can draw a page of it later.
      * @returns {Promise<{ about: object, text?: string }>} rejects with { code } of say.js, or 'cancelled'
      */
-    read: ({ name, source, most, draws }, { onBlock, onRestart, onBytes = null, onShare = () => {}, signal = null }) => reads(signal, async () => {
+    read: ({ name, source, most, charset, draws }, { onBlock, onRestart, onBytes = null, onShare = () => {}, link = false, signal = null }) => (link ? links : reads)(signal, async () => {
       let i = 0;
-      const { about, text } = await job({ op: 'read', name, source, most, draws }, async (msg) => {
+      const { about, text } = await job({ op: 'read', name, source, most, charset, draws }, async (msg) => {
         if (msg.t === 'alive') { if (typeof msg.share === 'number') onShare(Math.min(1, Math.max(0, msg.share))); return {}; }
         if (msg.t === 'bytes' && onBytes) return { data: await onBytes(msg.at, msg.length) };
         if (msg.t === 'restart') { i = 0; await onRestart(); return {}; }
@@ -85,6 +86,12 @@ export function createReading({ start, readers = READERS, readSilentMs = READ_SI
       }, { silentMs: readSilentMs, signal });
       if (!about || typeof about !== 'object' || (text === undefined && about.blocks?.length !== i)) throw stop('failed', 'pieces are missing');
       return { about, ...(typeof text === 'string' ? { text } : {}) };
+    }),
+    /** A web page that is loaded (Desktop; reader-thread.js there brings what reads it). o: { type, url, most, … } @returns what readPage of packages/page-text gives */
+    page: (o, { size, onBytes, signal = null }) => pages(signal, async () => {
+      const { page } = await job({ ...o, op: 'page', source: { size } }, async (msg) => (msg.t === 'bytes' ? { data: await onBytes(msg.at, msg.length) } : {}), { silentMs: readSilentMs, signal });
+      if (typeof page?.text !== 'string' || !Array.isArray(page.links)) throw stop('failed', 'no page');
+      return page;
     }),
     /**
      * Draws pages of a PDF (R-SP3). → those that could be drawn: [{ n, width, height, data: JPEG } | { n, blank: true }]. Rejects only with 'cancelled'.

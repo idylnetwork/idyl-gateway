@@ -3,6 +3,7 @@
 // pictures, with text that is not seen below them for the search and for copying. Nothing in the file runs or loads; a link is only followed by a click.
 import { inline, parse } from './markdown.js';
 import { mathText } from './plain-text.js';
+import { pictureIn, sizeOn } from './file-pictures.js';
 
 // ---- a TrueType font ------------------------------------------------------------------------------------------------
 
@@ -95,7 +96,7 @@ async function packed(bytes) {
  * fonts: { text, mono }: the bytes of two .ttf; draw: how the browser draws words (pdf-page.js), null: there is none, then boxes stand there.
  * letter: the paper of North America, else A4. @returns {Promise<Uint8Array>}
  */
-export async function pdfFile(markdown, { fonts, draw = null, letter = false }) {
+export async function pdfFile(markdown, { fonts, draw = null, letter = false, pictures: shown = null }) {
   const face = { text: openFont(fonts.text), mono: openFont(fonts.mono) };
   const used = { text: new Map(), mono: new Map() }; // glyph → its letter
   const unseen = new Map(); // letter → its number in the font of what is not seen
@@ -256,6 +257,18 @@ export async function pdfFile(markdown, { fonts, draw = null, letter = false }) 
     gap(after);
   }
 
+  /** A picture as wide as it is on a screen, or as the page allows, and its description below it on the same page. */
+  function shownPicture(p, at) {
+    const about = p.about ? linesOf(spans(inline(p.about)), 8.5, at.right - at.x) : [];
+    const below = about.length ? 4 + about.length * 8.5 * 1.35 : 0;
+    const [w, h] = sizeOn(p, 72, at.right - at.x, Math.max(100, H - 2 * EDGE - below));
+    if (!pictures.has(p.name)) pictures.set(p.name, { name: `P${++drawn}`, ...p.pdf, width: p.width, height: p.height });
+    const pic = pictures.get(p.name);
+    line(h, (low) => { page.pictures.add(pic); page.ops.push(`q ${num(w)} 0 0 ${num(h)} ${num(at.x)} ${num(low)} cm /${pic.name} Do Q`); }, below);
+    if (about.length) { gap(4); para(spans(inline(p.about)), { ...at, mark: null, size: 8.5, look: { colour: GREY }, height: 1.35, after: 0 }); }
+    gap(9);
+  }
+
   function table(b, { x, right }) {
     const PAD = 5;
     const cells = [b.head, ...b.rows].map((r, i) => b.head.map((_, k) => spans(inline(r[k] ?? ''), i ? {} : { bold: true })));
@@ -344,7 +357,12 @@ export async function pdfFile(markdown, { fonts, draw = null, letter = false }) 
           if (last || !at.tight) gap(at.tight ? 0 : 4);
           break;
         case 'table': if (mark) para([{ text: '' }], { ...at, mark, after: 0 }); table(b, at); break;
-        default: para(spans(inline(b.text)), { ...at, mark, after: at.tight ? 3 : 7 });
+        default: {
+          const pic = pictureIn(b.text, shown);
+          if (!pic?.pdf) { para(spans(inline(b.text)), { ...at, mark, after: at.tight ? 3 : 7 }); break; }
+          if (mark) para([{ text: '' }], { ...at, mark, after: 0 });
+          shownPicture(pic, at);
+        }
       }
     });
   }
@@ -359,14 +377,17 @@ export async function pdfFile(markdown, { fonts, draw = null, letter = false }) 
   const objects = []; // the bytes of each, from number 1 on
   const encode = (s) => new TextEncoder().encode(s);
   const add = (body) => objects.push(typeof body === 'string' ? encode(body) : body);
+  const asItIs = (dict, parts) => {
+    const length = parts.reduce((n, p) => n + p.length, 0);
+    const head = encode(`<< ${dict} /Length ${length} >>\nstream\n`);
+    const all = new Uint8Array(head.length + length + 10);
+    let at = 0;
+    for (const p of [head, ...parts, encode('\nendstream')]) { all.set(p, at); at += p.length; }
+    return add(all);
+  };
   const stream = async (dict, bytes) => {
     const small = await packed(bytes);
-    const data = small ?? bytes;
-    const head = encode(`<< ${dict} ${small ? '/Filter /FlateDecode ' : ''}/Length ${data.length} >>\nstream\n`);
-    const tail = encode('\nendstream');
-    const all = new Uint8Array(head.length + data.length + tail.length);
-    all.set(head); all.set(data, head.length); all.set(tail, head.length + data.length);
-    return add(all);
+    return asItIs(`${dict}${small ? ' /Filter /FlateDecode' : ''}`, [small ?? bytes]);
   };
   add('<< /Type /Catalog /Pages 2 0 R >>');
   add(''); // the pages: when their numbers are known
@@ -395,7 +416,8 @@ export async function pdfFile(markdown, { fonts, draw = null, letter = false }) 
     fontsUsed.push(`/U ${await font('text', 'AAAAAC+Geist', [...unseen].map(([c, n]) => [n, c]), `/CIDToGIDMap ${none} 0 R /DW 1000`, 32)} 0 R`);
   }
   const placed = new Map();
-  for (const p of pictures.values()) if (p) {
+  for (const p of pictures.values()) if (p?.data) placed.set(p, asItIs(`/Type /XObject /Subtype /Image /Width ${p.width} /Height ${p.height} /ColorSpace ${p.space} /BitsPerComponent ${p.bits} /Filter ${p.filter}`, p.data));
+  else if (p) {
     const see = await stream(`/Type /XObject /Subtype /Image /Width ${p.width} /Height ${p.height} /ColorSpace /DeviceGray /BitsPerComponent 8`, p.alpha);
     placed.set(p, await stream(p.rgb ? `/Type /XObject /Subtype /Image /Width ${p.width} /Height ${p.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask ${see} 0 R` : `/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask ${see} 0 R`, p.rgb ?? new Uint8Array(p.colour.map((n) => Math.round(n * 255)))));
   }

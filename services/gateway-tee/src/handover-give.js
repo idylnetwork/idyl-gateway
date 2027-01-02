@@ -14,13 +14,14 @@
 import { HANDOVER_CUT_MS } from '../../ledger/src/constants.js';
 import { signInsOf } from '../../ledger/src/index.js';
 import { HandoverError } from './handover-channel.js';
-import { filesOf, meaningOf, piecesOf } from './handover-files.js';
+import { UNKNOWN_TO_41, filesOf, meaningOf, piecesOf } from './handover-files.js';
 
 export const TIMES = Object.freeze({
   CHECK: 3 * 60_000, // the next machine's check of its providers
   LOOK: 250,
   HALF_DONE: 1_500, // for what has begun and is not sent yet; what is not ready then asks again by itself
   TOPUPS: 5_000,
+  ORDERS: 3 * 60_000, // ST15 row 18: for an order that is being sent, before the last version for a release without orders; people are served meanwhile
   LAST: 20_000, // the answer to the last version; then only the anchor is asked
   PATIENCE: 3_000, // without an answer: so long the next one may still be asking for the epoch
   AGAIN: 500,
@@ -41,19 +42,22 @@ const within = (p, ms) => {
  * @param {Function} o.connect    (url) → a channel to that machine (handover-channel.js connectNext)
  * @param {Function} o.seal       (version) → the version sealed with the app's key (backup.js sealVersion)
  * @param {object} o.tap          the records written since the copy (handover-files.js createTap)
+ * @param {object} o.studio       studio.js, or null
  * @param {Function} o.routesUp   () → the ids of the routes that are up here
  * @param {Function} o.stopListening  no new connection comes here any more; what runs goes on
  * @param {Function} o.onMoved    another machine has the epoch: nothing here may act for the gateway any more
  * @param {object} o.taker        this machine's own taking side: it says where to look for this gateway from now on
  */
-export function createGiver({ root, ledger, gateway, topup = null, tap, connect, seal, routesUp, stopListening, onMoved = () => {}, taker = null, saveSpeed = () => {}, times = {}, now = Date.now, log = () => {}, alert = () => {} }) {
+export function createGiver({ root, ledger, gateway, topup = null, studio = null, tap, connect, seal, routesUp, stopListening, onMoved = () => {}, taker = null, saveSpeed = () => {}, times = {}, now = Date.now, log = () => {}, alert = () => {} }) {
   const T = { ...TIMES, ...times };
   let phase = 'none';
   let why = null;
   let to = null;
   let next = null; // the channel, as a promise: what is said at the same time opens one, not one each
+  let stable = null;
   let routes = {}; // what the next one's check found
   let first = new Map(); // name → what it said when it was copied
+  let stays = []; // files that the next release does not know: they stay here
   let ends = new Map(); // name of a growing file → how far it is copied
   let turn = 0; // a new try leaves the one before behind
   let at = {}; // phase → when
@@ -110,12 +114,16 @@ export function createGiver({ root, ledger, gateway, topup = null, tap, connect,
       if (mine !== turn) throw new HandoverError('left');
     };
     tap.on(); // before the first look at the records, so none is missed; one that goes over twice is one
-    for (const name of filesOf(root, 'first')) {
+    const { orders } = await talk('state');
+    still();
+    stays = orders === true ? [] : UNKNOWN_TO_41;
+    for (const name of filesOf(root, 'first').filter((n) => !stays.includes(n))) {
       first.set(name, meaningOf(root, name));
       await sendFile(name);
     }
     still();
-    await talk('first');
+    stable = ledger.phalaState?.() ?? null;
+    await talk('first', { json: { stable } });
     saveSpeed();
     for (const kind of ['whole', 'grows', 'records']) {
       for (const name of filesOf(root, kind)) {
@@ -167,11 +175,19 @@ export function createGiver({ root, ledger, gateway, topup = null, tap, connect,
 
   /** R-U7, and what was copied still holds. → null, or why it cannot go on. */
   function notNow() {
+    if (JSON.stringify(ledger.phalaState?.() ?? null) !== JSON.stringify(stable)) return 'files_changed';
     const down = routesUp().filter((id) => routes[id] === false);
     if (down.length) return 'routes_down';
     const names = new Set([...first.keys(), ...filesOf(root, 'first')]);
-    for (const name of names) if (meaningOf(root, name) !== first.get(name)) return 'files_changed';
+    for (const name of names) if (!stays.includes(name) && meaningOf(root, name) !== first.get(name)) return 'files_changed';
     return null;
+  }
+
+  /** ST15 row 18: the next release knows no orders, so none may be on its way out when the last version is written. */
+  async function noneSent() {
+    if (!studio) return;
+    studio.hold(true);
+    for (const until = now() + T.ORDERS; studio.sending > 0; await wait(T.LOOK)) if (now() > until) throw new HandoverError('orders_sending');
   }
 
   async function change() {
@@ -181,11 +197,18 @@ export function createGiver({ root, ledger, gateway, topup = null, tap, connect,
     let reason = null;
     try {
       await since();
-      if ((await talk('state')).phase !== 'ready') throw new HandoverError('next_failed'); // gone since its check: nobody waits for it
+      const s = await talk('state');
+      if (s.phase !== 'ready') throw new HandoverError('next_failed'); // gone since its check: nobody waits for it
+      const orders = s.orders === true;
+      if (!orders) {
+        await noneSent(); // ST15 row 18
+        const no = notNow(); // that took up to minutes, in which people were served and the operator could change something (R-U7, R-PH3)
+        if (no) throw new HandoverError(no);
+      }
       gateway.hold(); // (1)
       if (topup) await within(topup.stop(), T.TOPUPS);
       await gateway.halfDone(T.HALF_DONE);
-      const v = await ledger.handOff(); // (3)
+      const v = await ledger.handOff({ orders }); // (3)
       saveSpeed();
       const last = { version: seal(v), sign_ins: signInsOf(ledger), ...(await since({ inline: true })) };
       left = true;
@@ -206,6 +229,7 @@ export function createGiver({ root, ledger, gateway, topup = null, tap, connect,
       await wait(over ? T.AGAIN : T.LOOK);
     }
     topup?.start();
+    studio?.hold(false);
     gateway.release(false);
     alert('update_stopped');
     stop(reason ?? 'not_taken');
@@ -255,7 +279,7 @@ export function createGiver({ root, ledger, gateway, topup = null, tap, connect,
         to = failed.answer.to;
         continue;
       }
-      if (gateway.inflight === 0 && ledger.reports().length === 0 && tap.waiting === 0) break;
+      if (gateway.inflight === 0 && ledger.reports().length === 0 && ledger.ordersHere() === 0 && tap.waiting === 0) break; // ST15c: one that is being sent has something to say yet
       await new Promise((r) => {
         const timer = setTimeout(r, failed ? T.AGAIN : T.LOOK);
         timer.unref?.();
@@ -280,7 +304,7 @@ export function createGiver({ root, ledger, gateway, topup = null, tap, connect,
       if (url !== undefined && !over && !(url === to && ['copying', 'checking', 'ready'].includes(phase))) {
         const mine = ++turn;
         leave();
-        [to, routes, first, ends, at] = [url, {}, new Map(), new Map(), {}];
+        [to, routes, first, stays, ends, at] = [url, {}, new Map(), [], new Map(), {}];
         step('copying');
         copy(mine).catch((e) => {
           if (mine === turn) stop(e.code ?? 'internal');

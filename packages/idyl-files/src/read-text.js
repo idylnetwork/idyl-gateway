@@ -31,9 +31,16 @@ export function encodingOf(b, whole = false) {
   return cyrillic > 0.9 * high && high > letters / 3 ? 'windows-1251' : high > b.length / 2 ? null : 'windows-1252';
 }
 
-async function* textOf(source, progress) {
+/** The same where its sender has said it (`named`): that counts, unless the text itself shows another. */
+export function encodingAs(b, named, whole = false) {
+  const own = encodingOf(b, whole);
+  if (!named || own?.startsWith('utf-16') || (own === 'utf-8' && b.some((c) => c > 127))) return own;
+  try { return new TextDecoder(named).encoding.replace(/^utf-8$/, own ?? ''); } catch { return own; }
+}
+
+async function* textOf(source, progress, charset) {
   const first = await source.read(0, Math.min(LOOK, source.size));
-  const encoding = encodingOf(first, source.size <= LOOK);
+  const encoding = encodingAs(first, charset, source.size <= LOOK);
   if (!encoding) throw stop('kind');
   yield encoding;
   const decoder = new TextDecoder(encoding);
@@ -53,11 +60,11 @@ async function* textOf(source, progress) {
   yield (decoder.decode() + '').replace(/\r\n?/g, '\n');
 }
 
-export async function readText(source, { emit, progress, name = '' }) {
+export async function readText(source, { emit, progress, name = '', charset }) {
   const w = createWriter({ what: 'line', emit });
   const contents = contentsList();
   const marked = /\.(md|markdown|mdx)$/i.test(name);
-  const all = textOf(source, progress);
+  const all = textOf(source, progress, charset);
   const encoding = (await all.next()).value;
   let seen = 0;
   let open = '';
@@ -74,8 +81,8 @@ export async function readText(source, { emit, progress, name = '' }) {
 
 const heads = (cells) => cells.slice(0, 200).map((c) => c.replace(/\s+/g, ' ').trim().slice(0, 80));
 
-export async function readCsv(source, { emit, progress, name = '' }) {
-  const all = textOf(source, progress);
+export async function readCsv(source, { emit, progress, name = '', charset }) {
+  const all = textOf(source, progress, charset);
   const encoding = (await all.next()).value;
   const w = createWriter({ what: 'row', emit });
   let delimiter = /\.(tsv|tab)$/i.test(name) ? '\t' : null;

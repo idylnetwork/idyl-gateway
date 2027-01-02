@@ -38,14 +38,14 @@ export const admittedFields = (f) => ({ ...f, measurement: shortMeasurement(f?.k
 const routeName = (v) => (typeof v === 'string' && /^[a-z]{1,16}:[A-Za-z0-9._/:-]{1,200}$/.test(v) ? v : 'other');
 
 /** provider-tee's measurements admitted by a release rule (R-P3): public release names and digests, strict shapes only. */
-const RULE_KINDS = ['tinfoil-config-digest', 'tinfoil-code-digest', ...NEAR_RULE_KINDS];
+const RULE_KINDS = ['tinfoil-config-digest', 'tinfoil-code-digest', 'phala-gateway-compose', ...NEAR_RULE_KINDS];
 export function ruleAdmissionsOf(list) {
   const name = (v, re) => (typeof v === 'string' && v.length <= 128 && re.test(v) ? v : 'other'); // never dropped: the digest still says which
   return (Array.isArray(list) ? list : [])
     .map((x) => (x?.kind === 'near-model-workload' ? admittedFields(x) : x))
     .filter((x) => RULE_KINDS.includes(x?.kind) && /^[0-9a-f]{64}$/.test(x.measurement) && Number.isSafeInteger(x.at))
     // project and version null: NEAR changed a set-up without a new build, there is no commit to name
-    .map((x) => ({ route: routeName(x.route), kind: x.kind, project: x.project === null ? null : name(x.project, /^(?:tinfoil-inference|tinfoilsh|nearai)\/[A-Za-z0-9][A-Za-z0-9._-]*$/), version: x.version === null ? null : name(x.version, /^(?:v?\d[A-Za-z0-9.+_-]*|[0-9a-f]{40})$/), measurement: x.measurement, at: x.at }));
+    .map((x) => ({ route: routeName(x.route), kind: x.kind, project: x.project === null ? null : name(x.project, /^(?:tinfoil-inference|tinfoilsh|nearai|Dstack-TEE)\/[A-Za-z0-9][A-Za-z0-9._-]*$/), version: x.version === null ? null : name(x.version, /^(?:gateway-stable-[0-9-]+|v?\d[A-Za-z0-9.+_-]*|[0-9a-f]{40})$/), measurement: x.measurement, at: x.at }));
 }
 /** R-P3 build rule: { on, in_list, waiting: [{ route, kind, value, reason, about, since, at }] }. `about` is a name out of NEAR's public files. */
 export function nearRuleOf(r) {
@@ -76,13 +76,21 @@ function captchaHealth({ captcha: c, ...rest }, off) {
   return { ...rest, captcha: { on: c.on === true, available: c.available === true, host: enumOr(c.host), key_set: c.key_set === true, in_flight: at(c.in_flight) ?? 0, solved: at(c.solved) ?? 0, failed: at(c.failed) ?? 0, twice: (c.twice ?? []).map((k) => enumOr(k)), out_since: at(c.out_since) } };
 }
 
-/** The open way to draw (pictures-open.js): { on, free, without, key_set, in_flight, out_since, ways: [{ offering, available, made, declined, failed, lost, uncounted, odd }], beyond }, or { off: why }. Same rules. */
+/** The open way to draw (pictures-open.js): { on, free, without, key_set, in_flight, out_since, ways: [{ offering, studio?, available, made, declined, failed, lost, uncounted, odd }], beyond }, or { off: why }. Same rules. */
 function picturesOpenHealth(p, off) {
   if (off) return { pictures_open: { off: enumOr(off) } };
   if (!p) return {};
   const at = (v) => (Number.isSafeInteger(v) ? v : null);
   const counts = (w) => Object.fromEntries(['made', 'declined', 'empty', 'failed', 'lost', 'uncounted', 'odd'].map((k) => [k, at(w[k]) ?? 0]));
-  return { pictures_open: { on: p.on === true, free: p.free === true, without: p.without.map((x) => enumOr(x)), key_set: p.key_set === true, key_refused: p.key_refused === true, balance_low: p.balance_low === true, in_flight: at(p.in_flight) ?? 0, out_since: at(p.out_since), ways: p.ways.map((w) => ({ offering: enumOr(w.offering), available: w.available === true, ...counts(w) })), beyond: { times: at(p.beyond.times) ?? 0, usd_micro: at(p.beyond.usd_micro) ?? 0 } } };
+  return { pictures_open: { on: p.on === true, free: p.free === true, without: p.without.map((x) => enumOr(x)), key_set: p.key_set === true, key_refused: p.key_refused === true, balance_low: p.balance_low === true, in_flight: at(p.in_flight) ?? 0, out_since: at(p.out_since), ways: p.ways.map((w) => ({ offering: enumOr(w.offering), ...(w.studio === true ? { studio: true } : {}), available: w.available === true, ...counts(w) })), beyond: { times: at(p.beyond.times) ?? 0, usd_micro: at(p.beyond.usd_micro) ?? 0 } } };
+}
+
+/** Videos (studio.js): { on: false | 'everybody' | how many accounts, without, paused_since, key_set, under_way, in_doubt, followed, silent_since, files_kept and the counts since the start }, or { off: why }. Same rules. */
+function studioHealth(s, off) {
+  if (!s) return off ? { studio: { off: enumOr(off) } } : {};
+  const at = (v) => (Number.isSafeInteger(v) ? v : null);
+  const counts = Object.fromEntries(['under_way', 'in_doubt', 'followed', 'files_kept', 'ordered', 'ready', 'billed', 'free', 'doubt'].map((k) => [k, at(s[k]) ?? 0]));
+  return { studio: { ...(off ? { off: enumOr(off) } : {}), on: s.on === 'everybody' ? s.on : at(s.on) ?? false, without: s.without.map((x) => enumOr(x)), paused_since: at(s.paused_since), key_set: s.key_set === true, silent_since: at(s.silent_since), ...counts } };
 }
 
 function dictationHealth({ dictation: d, ...rest }, off) {
@@ -96,7 +104,7 @@ function dictationHealth({ dictation: d, ...rest }, off) {
   return { ...rest, dictation: { on: d.on === true, available: d.available === true, out_since: at(d.out_since), reserve_since: at(d.reserve_since), in_flight: at(d.in_flight) ?? 0, switched: at(d.switched) ?? 0, routes } };
 }
 
-export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, dictationOff = null, alsoByRule = [], nearRule = null, captchaOff = null, picturesOpenOff = null, reader = null, startedAt = null, now = Date.now }) {
+export function healthOf({ gateway, ledger, providers, releaseList, certPem, extraCerts = null, topup = null, picturesOff = null, dictationOff = null, alsoByRule = [], nearRule = null, phalaRule = null, captchaOff = null, picturesOpenOff = null, studioOff = null, reader = null, startedAt = null, now = Date.now }) {
   const d = providers?.describe?.() ?? null;
   const admitted = [...(d?.admitted_by_rule ?? []), ...alsoByRule.flatMap((x) => x?.describe?.()?.admitted_by_rule ?? [])]; // alsoByRule: the provider-tee of pictures and of dictation
   let tls = null;
@@ -129,12 +137,13 @@ export function healthOf({ gateway, ledger, providers, releaseList, certPem, ext
     ...(Array.isArray(d?.probe_keys_missing) ? { probe_keys_missing: d.probe_keys_missing.map(enumOr) } : {}),
     accepted_list: d ? { version: d.accepted_list_version ?? null, expires_at: d.accepted_list_expires_at ?? null } : null,
     ...(admitted.length ? { admitted_by_rule: ruleAdmissionsOf(admitted) } : {}),
+    ...(phalaRule ? { phala_rule: phalaRule.health() } : {}),
     ...(nearRule ? { near_rule: nearRuleOf(nearRule.health()) } : {}),
     release_list: rl ? { version: rl.version, expires_at: rl.expires_at } : null,
     tls,
     // E5 routes down for slowness (provider-tee's describe().slow_routes), R-G6 last answer from a machine in TCB
     // grace, R-C1 offerings with a route left out by the boot price check, or with a route of unknown cost
-    ...dictationHealth(picturesHealth(gateway.healthState?.() ?? {}, picturesOff), dictationOff), ...captchaHealth(gateway.healthState?.() ?? {}, captchaOff), ...picturesOpenHealth(gateway.healthState?.()?.pictures_open, picturesOpenOff),
+    ...dictationHealth(picturesHealth(gateway.healthState?.() ?? {}, picturesOff), dictationOff), ...captchaHealth(gateway.healthState?.() ?? {}, captchaOff), ...picturesOpenHealth(gateway.healthState?.()?.pictures_open, picturesOpenOff), ...studioHealth(gateway.healthState?.()?.studio, studioOff),
     ...(topup ? { topup } : {}), // crypto top-ups: { state, since, last_ok_at, full_since, credited_hour, credited_day, largest_day, taken_back_day, day_limit (null: none), take_back_limit, holds, queued, rechecks, paused } (topup.js health)
     ...(ledger.load ? { ledger_load: ledger.load() } : {}), // { accounts, state_kb, checkpoints, checkpoint_ms, checkpoint_max_ms } (ledger.js load)
     // MB: heap of the gateway; resident of it, and of the processes beside it that read pages (R-WL4), with the most those held since the start
@@ -169,6 +178,7 @@ export const WARN_ALERTS = new Set([
   'picture_route', 'picture_proof', 'pictures_off', // pictures inform, they never page; the models go on
   'pictures_open_off', 'pictures_open_out', 'pictures_open_low', 'pictures_open_lost', 'pictures_open_empty', 'piece_loss', // the open way to draw: off since boot, or one way of it unused; no money of ours there or a bad key; little money left there; pictures billed that never came; many billed answers in words only; a picture cost more than was held
   'dictation_route', 'dictation_off', // the same for dictation
+  'studio_off', 'studio_silent', 'studio_out', 'studio_low', 'studio_price', 'studio_no_file', 'studio_late_bill', 'order_in_doubt', 'orders_stopped', 'order_bill_rose', // videos (studio.js) and their orders (the ledger's)
   'captcha_off', 'captcha_out', // captcha: off since boot (bad config, no key, or no kind above its cost); the service has no balance or a bad key
   'sight_loss', 'sight_off', 'sight_paused', 'sight_left_uncounted', 'sight_marks_out', // pictures as input: text goes on
   'body_busy', 'body_slow', // large requests found no room: small ones go on
@@ -176,7 +186,7 @@ export const WARN_ALERTS = new Set([
   'update_stopped', 'reports_missing', 'report_refused', // a hand-over to the next machine that did not take place (this one goes on), or an answer whose end never came over
 ]);
 /** Warnings that are told to a person all the same, once each (deploy/gateway-tee/alert-causes.mjs: NOTICE). */
-export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'pictures_open_off', 'pictures_open_out', 'pictures_open_low', 'pictures_open_lost', 'pictures_open_empty', 'piece_loss', 'dictation_off', 'captcha_off', 'captcha_out', 'sight_off', 'sight_left_uncounted', 'sight_marks_out', 'body_busy', 'body_slow', 'body_small', 'connections_full', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
+export const NOTICE_ALERTS = new Set(['picture_proof', 'pictures_off', 'pictures_open_off', 'pictures_open_out', 'pictures_open_low', 'pictures_open_lost', 'pictures_open_empty', 'piece_loss', 'studio_off', 'studio_silent', 'studio_out', 'studio_low', 'studio_price', 'studio_no_file', 'studio_late_bill', 'orders_stopped', 'order_bill_rose', 'dictation_off', 'captcha_off', 'captcha_out', 'sight_off', 'sight_left_uncounted', 'sight_marks_out', 'body_busy', 'body_slow', 'body_small', 'connections_full', 'topup_sum_unanswered', 'new_accounts_full', 'topup_address_half', 'topup_addresses_low', 'topup_small_credits_full', 'topup_early_full']);
 /** Told to a person at every rise, once each: something to look at now, which may well be fine (alert-causes.mjs: CHECK NOW). */
 export const LOOK_ALERTS = new Set(['topup_large_payment', 'topup_hour_high', 'topup_day_high', 'topup_token_day_high']);
 /** Recovery signals, counted (health `alerts`) but never an alert themselves. */
@@ -244,6 +254,7 @@ export function evaluateHealth(h, previous = null, now = h.at) {
       if (percent >= HEALTH_RULES.TOPUP_DAY_WARN) (percent >= HEALTH_RULES.TOPUP_DAY_PAGE ? page : warn)(`crypto top-ups: ${percent} % of the day's limit ${what} in 24 hours: compare with the chain, topup-pause if it is not real`);
     }
   }
+  if (h.studio?.paused_since != null) warn('videos: no new order is taken until somebody has looked at the open ones');
   if (h.pictures?.on && !h.pictures.available && h.pictures.out_since != null && now - h.pictures.out_since > HEALTH_RULES.PICTURES_OUT_MS) warn(`pictures are not available now (${h.pictures.cause ?? 'other'})`);
   if (h.dictation?.on) {
     const out = (since) => since != null && now - since > HEALTH_RULES.DICTATION_OUT_MS;
@@ -265,7 +276,7 @@ export function evaluateHealth(h, previous = null, now = h.at) {
     if (n > before && !COUNT_ONLY_ALERTS.has(name)) (WARN_ALERTS.has(name) ? warn : page)(`alert ${name} +${n - before}`);
   }
   for (const x of h.admitted_by_rule ?? []) {
-    if (!sameProcess || x.at > previous.at) warn(`${x.project ?? 'a set-up without a new build'} ${x.version ?? ''} accepted by ${NEAR_RULE_KINDS.includes(x.kind) ? "NEAR's build rule" : "Tinfoil's release rule"}, not signed by IDYL (R-P3): ${x.kind} ${x.measurement}, first on ${x.route}`);
+    if (!sameProcess || x.at > previous.at) warn(`${x.project ?? 'a set-up without a new build'} ${x.version ?? ''} accepted by ${x.kind === 'phala-gateway-compose' ? "Phala Stable" : NEAR_RULE_KINDS.includes(x.kind) ? "NEAR's build rule" : "Tinfoil's release rule"}, not signed by IDYL (R-P3): ${x.kind} ${x.measurement}, first on ${x.route}`);
   }
   for (const reason of PROVIDER_REFUSALS) {
     const rise = (h.refused?.[reason] ?? 0) - (sameProcess ? (previous.refused?.[reason] ?? 0) : 0);

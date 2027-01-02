@@ -229,6 +229,9 @@ const SEARCH_REFUSAL = {
 /** Files a model makes, and what saves an answer or a table (made.js, R-MF5 to R-MF7). None of these texts is approved yet. */
 export const WRITING_FILE = (name) => `Writing ${name.length > 60 ? `${name.slice(0, 40)}…${name.slice(-16)}` : name}`;
 export const DOWNLOAD = 'Download';
+/** A press on a picture shows it large (picture-view.js). */
+export const OPEN_PICTURE = 'Open the picture';
+export const CLOSE_PICTURE = 'Close';
 export const DOWNLOAD_FILE = (name) => `Download ${name}`;
 export const FILE_CUT = 'The end is missing: the answer stopped here.';
 export const FILE_FAILED = 'This file could not be made.';

@@ -68,6 +68,9 @@ export const PROVIDER_EVIDENCE_MAX_B64 = P.LIMITS.MAX_FRAME_BYTES - 24 * 1024;
 
 /** R-P7 for state-changing non-chat ops (task.*), per account. [to set] */
 export const ACCOUNT_OPS_PER_MINUTE = 60;
+/** Studio (ST15l), per account: orders and questions about four of them every second or so; and parts of files, about 140 MB. */
+export const STUDIO_ASKS_PER_MINUTE = 240;
+export const STUDIO_PARTS_PER_MINUTE = 1200;
 /** Hard cap on task.* request_ids kept for the replay window (G7/R-G8 memory), and each account's share. */
 export const OPS_SEEN_MAX = 200_000;
 export const OPS_SEEN_PER_ACCOUNT = 2 * ACCOUNT_OPS_PER_MINUTE * 12; // sign-ins and API keys (a limiter each), the replay window twice over, plus margin

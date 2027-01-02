@@ -17,7 +17,10 @@ export { EvidenceBody, TOOL_COVERAGE, EVIDENCE_FIELDS_SINCE, evidenceBodyFor, ev
 export { DICTATION, AUDIO_TYPES, audioType, isSpokenText, createDictationReader } from './dictation.js';
 export { PICTURE, PICTURE_PARTS_MAX, splitPicture, createPictureAssembler, pictureInfo } from './pictures.js';
 export { CAPTCHA, CaptchaPayload, createCaptchaReader } from './captcha.js';
+export { STUDIO, STUDIO_OPS, STUDIO_PARTS_MAX } from './studio.js';
 export { ERROR_REPORT, appVersionOf, appSystemOf, errorKindOf } from './error-report.js';
 export { SIGHT, readPicture, checkSight, checkPictures, sightPart, sightTokens } from './sight.js';
 export { T, check } from './schema.js';
 export { makeFakeQuote, parseFakeQuote } from './fake-quote.js';
+
+export { PHALA_STABLE_SINCE } from './phala-rule.js';

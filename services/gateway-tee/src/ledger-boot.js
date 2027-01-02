@@ -13,8 +13,9 @@ export function ledgerOffering(o) {
     price_out: o.price_out,
     ...(o.price_cached !== undefined ? { price_cached: o.price_cached } : {}), // cached input (R-B2); absent = price_in
     default_max_tokens: o.default_max_tokens,
-    ...(['image', 'speech', 'captcha', 'search'].includes(o.kind) ? { kind: o.kind } : {}), // a picture (pictures.js), a recording (dictation.js) or a captcha (captcha.js): charged whole or not at all
+    ...(['image', 'speech', 'captcha', 'search', 'order'].includes(o.kind) ? { kind: o.kind } : {}), // a picture (pictures.js), a recording (dictation.js) or a captcha (captcha.js): charged whole or not at all; an order (studio.js) has its own way in the ledger
     routes: o.routes, // policy (14): R-B4 (c) for restored reservations without a forward mark (fastest measured route)
+    ...(o.kind === 'order' ? { usual: o.usual } : {}), // what it costs us as a rule, in the unit of price_out
     ...(o.input_margin_permille !== undefined ? { input_margin_permille: o.input_margin_permille } : {}),
   };
 }

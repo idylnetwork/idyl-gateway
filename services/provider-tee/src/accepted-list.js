@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 //   .version() → number | null;  .tcbPolicy() → policy | null;  .signed() → the signed doc served at /v1/accepted-list
 import { verifyList } from '../../../packages/idyl-protocol/src/lists.js';
 import { releaseAdmits } from '../../../packages/idyl-provider-verify/src/release-rule.js';
+import { stableAdmits } from '../../../packages/idyl-provider-verify/src/phala-release.js';
 import { buildAdmits } from '../../../packages/idyl-provider-verify/src/build-rule.js';
 
 export function createAcceptedList({ releaseKeys = [], threshold = 1, now = Date.now, onChange = () => {}, onAlert = () => {}, highestSeen: restored = 0, highestHash = null, persistHighest = null, buildRule = () => true } = {}) {
@@ -88,7 +89,7 @@ export function createAcceptedList({ releaseKeys = [], threshold = 1, now = Date
       return !!c && typeof value === 'string' && value.length > 0 && !!c.index.get(provider)?.get(kind)?.has(value);
     },
     // NEAR: its build rule, unless the operator has switched it off (buildRule)
-    admits: (provider, kind, value, release) => (provider === 'near' ? buildRule() && buildAdmits(current()?.body.entries, provider, kind, value, release) : releaseAdmits(current()?.body.entries, provider, kind, value, release)),
+    admits: (provider, kind, value, release) => (provider === 'phala' ? stableAdmits(current()?.body.entries, provider, kind, value, release) : provider === 'near' ? buildRule() && buildAdmits(current()?.body.entries, provider, kind, value, release) : releaseAdmits(current()?.body.entries, provider, kind, value, release)),
     version: () => current()?.body.version ?? null,
     tcbPolicy: () => current()?.body.tcb_policy ?? null,
     signed: () => current()?.doc ?? null,

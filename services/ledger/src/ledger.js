@@ -25,6 +25,7 @@ import { elsewhere, openReport, signReport } from './handover.js';
 import { costOf, exactCost, cachedOf, cachedPriceOf, maxCost, outputHeldBy, plausibleUsage, isCount, isAmount, inputBound, answerLength } from './money.js';
 import { isSightCount, setSightIn, sightAsAllIn, sightCharge, sightOffIn, switchOffAfterLoss } from './sight.js';
 import { trialOf, trialView, trialPrice, fitTrial, fitPiece, holdTrial, finishTrial, ratesOf, takeRates } from './trial.js';
+import { BACK, GIFT, backOf, doubted, endOfGift, endOrder, isInHand, isOpen, isStale, orderNews, usualOf } from './orders.js';
 import * as B from './bonus.js';
 import * as C from './constants.js';
 import * as A from './accounts.js';
@@ -100,7 +101,7 @@ function abuseReportKeysOf(keys) {
   }
   return out;
 }
-const ID_MAPS = ['accounts', 'sessions', 'reservations', 'records', 'tasks', 'payment_events', 'recoveries', 'margins', 'tail_factors', 'refusals'];
+const ID_MAPS = ['accounts', 'sessions', 'reservations', 'records', 'tasks', 'payment_events', 'recoveries', 'margins', 'tail_factors', 'refusals', 'orders'];
 /** Every id-keyed map of the state has a null prototype, so no key can resolve to Object.prototype members. */
 function hardenState(st) {
   for (const k of ID_MAPS) st[k] = Object.assign(Object.create(null), st[k] ?? {});
@@ -115,6 +116,7 @@ export function emptyState() {
     sessions: {}, // secretHash(token) → { account_id, expires_at }
     reservations: {}, // request_id → Reservation (state 'held' only; ended ones become records)
     records: {}, // request_id → RequestRecord
+    orders: {}, // request_id → an order at a service outside that runs for minutes, and a charged one while it is followed (orders.js, ST15)
     tasks: {}, // task_id → AgentTask
     payment_events: {}, // event_id → { account_id, amount, applied_at, before_final?: true, asked_back?: { at, by }, taken_back?: [{ amount, at, by }] }   (R-B8); beside it topups_paused_at?: ms, topups_clock_doubt?: true, topup_token?: { mint, program, decimals, logo, state, … } (setTopupToken), pictures?: { on, … } (setPictures), sight?: { routes, accounts } (sight.js: pictures as input that are switched off); own_token?: true, and `bonus:<event_id>` beside it with bonus: { bps, promo_bps, promo_paid }
     recoveries: {}, // request_id → pending R-B4 (b) recovery
@@ -390,10 +392,17 @@ export class Ledger {
     this.journalFile = new Journal(this.dir);
     this.journalFile.open();
     // An older copy forgot what was given and taken after it, and who paused what: automatic top-ups wait for a person (R-B8)
-    if (restoreCtx?.kind === 'rollback' && this.topupsPaused() === null) {
-      const { seq } = this.#mutate((s) => { s.topups_paused_at = this.now(); });
+    // and so does Studio (ST15h)
+    if (restoreCtx?.kind === 'rollback') {
+      const { seq } = this.#mutate((s) => {
+        s.topups_paused_at ??= this.now();
+        s.orders_paused_at ??= this.now();
+        // R-PH3. A rollback to a non-head snapshot cannot prove what was disabled or admitted later.
+        s.phala_stable = { unknown: true };
+      });
       await this.#anchored(seq);
     }
+    await this.#recoverOrders(); // before the journal is cleared: a number may stand only there
     await this.#recoverOrphans(restoreCtx); // R-B4 (policy (14) for a restored snapshot's held reservations)
     // R-U9: this machine wrote a last version and started again before anybody took it over. A version of its own comes
     // first, so that no copy of the last one is the newest any more; refused, somebody has taken over, and this one does not serve.
@@ -404,6 +413,7 @@ export class Ledger {
       clearRestoreMarker(this.dir); // durable (dir fsync) before serving
     }
     this.serving = true;
+    this.servingSince = this.now();
     this.#every(this.intervals.journal, () => this.journalFile.flush());
     this.#every(this.intervals.recovery, () => this.recoverTick().catch(() => {}));
     this.#every(this.intervals.headCheck, () => this.checkHead().catch(() => {}));
@@ -461,7 +471,7 @@ export class Ledger {
     for (const id in recs) {
       const r = recs[id];
       if (!(Number.isSafeInteger(r.finished_at) && r.finished_at < cut)) continue;
-      if (r.refund_rule === 'pending' || this.committed.recoveries[id] || this.working.recoveries[id] || this.working.reservations[id]) continue;
+      if (r.refund_rule === 'pending' || this.committed.recoveries[id] || this.working.recoveries[id] || this.working.reservations[id] || this.committed.orders[id] || this.working.orders[id]) continue;
       const w = this.working.records[id];
       if (!w || w.refund_rule === 'pending') continue;
       if (w !== r && canonical(w) !== canonical(r)) continue; // as the removal checks: never picked again and again
@@ -481,6 +491,7 @@ export class Ledger {
     this.archiving = true;
     let moved = 0;
     try {
+      await this.#letOrdersGo();
       for (;;) {
         const batch = this.#archivable();
         if (!batch.length) break;
@@ -849,7 +860,7 @@ export class Ledger {
 
   /** Known request_id → its state. Another account's id is not shown (R-B7 settlements are the owner's). */
   #known(request_id, account_id) {
-    const owner = (this.working.reservations[request_id] ?? this.working.records[request_id] ?? this.working.refusals?.[request_id])?.account_id;
+    const owner = (this.working.reservations[request_id] ?? this.working.records[request_id] ?? this.working.refusals?.[request_id] ?? this.working.orders[request_id])?.account_id;
     if (owner === undefined) {
       // older than the state keeps (RECORD_KEEP_MS): from the archive (an id filter first, so a new id costs no I/O)
       const old = this.archive?.get(request_id);
@@ -918,7 +929,7 @@ export class Ledger {
       // Before admission (section 4 "Sealed --> Refused"): nothing is written.
       if (acct.status !== 'active') throw new LedgerError('suspended'); // G1
       if (api_key_id !== null && !acct.api_keys.some((k) => k.id === api_key_id && !k.revoked)) throw new LedgerError('revoked');
-      if (!offering) throw new LedgerError('unknown_offering');
+      if (!offering || offering.kind === 'order') throw new LedgerError('unknown_offering'); // an order has its own way (openOrder)
       if (task_id !== null && !task) throw new LedgerError('unknown_task');
       if (task && !task.open) throw new LedgerError('task_closed');
       // After admission (section 4 "Admitted --> Refused: no funds / agent cap reached"): recorded for R-B7.
@@ -1275,24 +1286,312 @@ export class Ledger {
     return this.#end(request_id, { outcome: 'refused', reason: String(reason).slice(0, 64), usage, trialLowerBound, trialUnbilled, trialWhole, trialCost, estimate, proof: null, ...(piece_loss ? { piece_loss } : {}) });
   }
 
+  // ---------------------------------------------------------------- orders that run for minutes at a service outside (ST15, orders.js)
+
+  /**
+   * ST15a: holds `price`, what the person saw, for an order that is not sent yet. → { status: 'reserved', max_cost }, or what is known of this id, as
+   * reserve. Nothing is recorded of one that is refused here: the app may ask again with the same id. `print`: fingerprint of the request.
+   */
+  async openOrder({ request_id, account_id, offering_id, price, print = null } = {}) {
+    if (typeof request_id !== 'string' || !REQUEST_ID.test(request_id)) throw new LedgerError('bad_request', 'request_id');
+    id32(account_id, 'account_id');
+    safeKey(offering_id, 'offering_id');
+    if (!isAmount(price)) throw new LedgerError('bad_request', 'price');
+    if (print !== null && (typeof print !== 'string' || !HEX32.test(print))) throw new LedgerError('bad_request', 'print');
+    const known = this.#known(request_id, account_id);
+    if (known?.status === 'conflict') throw new LedgerError('request_id_conflict');
+    if (known) return known;
+    this.#admitting();
+    if (this.ordersPaused() !== null) throw new LedgerError('orders_paused');
+    if (this.catalog.offering(offering_id)?.kind !== 'order') throw new LedgerError('unknown_offering');
+    const { seq } = this.#mutate((s) => {
+      const acct = s.accounts[account_id];
+      if (!acct) throw new LedgerError('unauthenticated');
+      if (acct.status !== 'active') throw new LedgerError('suspended');
+      if (acct.balance_usd_micro < price) throw new LedgerError('no_funds');
+      acct.balance_usd_micro -= price;
+      s.orders[request_id] = { request_id, account_id, offering_id, held: price, state: 'held', at: this.now(), ...(print ? { print } : {}) };
+    });
+    try {
+      await this.#anchored(seq, { failFast: true });
+    } catch (e) {
+      if (e.code === 'anchor_unavailable') this.#undo((s) => { // nothing new is admitted, and nobody heard of it
+        const o = s.orders[request_id];
+        if (o?.state !== 'held') return;
+        s.accounts[account_id].balance_usd_micro += o.held;
+        delete s.orders[request_id];
+      });
+      throw e;
+    }
+    return { status: 'reserved', max_cost: price };
+  }
+
+  /** ST15a: must resolve before anything goes out: "sent" is on the disk and with the anchor. `again`: the same request with the same key, from doubt. */
+  async orderSent(request_id, { route_id, provider, again = false } = {}) {
+    id32(request_id, 'request_id');
+    safeKey(route_id, 'route_id');
+    safeKey(provider, 'provider');
+    if (this.halted || this.fenced) throw new LedgerError(this.halted ? 'halted' : 'fenced');
+    if (this.handing) throw new LedgerError('handed_over'); // nothing leaves after the last version
+    const from = again ? 'doubt' : 'held';
+    if (this.working.orders[request_id]?.state !== from || this.committed.orders[request_id]?.state !== from) throw new LedgerError('not_reserved');
+    const { seq } = this.#mutate((s) => {
+      const o = s.orders[request_id];
+      Object.assign(o, { state: 'sent', route_id, provider, sent_at: o.sent_at ?? this.now() });
+    });
+    await this.#anchored(seq, { failFast: true });
+    this.journalFile.forwarded(request_id, { t: this.now(), boot: this.vmBootId, route: route_id, provider, key: null, in: 0, max: 0 }); // its number will stand here first
+  }
+
+  /** ST15a: the service's number, on the disk at once and in the state before this resolves; only then the app hears of it. */
+  async orderNumbered(request_id, number) {
+    id32(request_id, 'request_id');
+    if (!provId(number)) throw new LedgerError('bad_request', 'number');
+    if (this.halted) throw new LedgerError('halted');
+    this.journalFile.progress(request_id, { provider_request_id: number });
+    if (this.handing) return this.#orderReport(request_id, { says: 'number', number }, () => this.orderNumbered(request_id, number));
+    const { seq } = this.#mutate((s) => this.#numbered(s, s.orders[request_id], number));
+    await this.#anchored(seq);
+    this.journalFile.settled(request_id);
+    return null;
+  }
+
+  #numbered(s, o, number) {
+    if (o?.state !== 'sent') return; // it ended meanwhile, or has its number: another one changes nothing
+    delete o.with;
+    Object.assign(o, { state: 'running', number });
+  }
+
+  /** ST15c, ST15g: sent, and nobody can say whether it was ordered. It stays held until endOrder. */
+  async orderDoubt(request_id) {
+    id32(request_id, 'request_id');
+    if (this.handing) return this.#orderReport(request_id, { says: 'doubt' }, () => this.orderDoubt(request_id));
+    const { seq } = this.#mutate((s) => { const o = s.orders[request_id]; if (o && isInHand(o)) this.#leftAlone(s, o); });
+    await this.#anchored(seq);
+    return null;
+  }
+
+  /** The machine that had it is gone: free if it was never sent, else in doubt. */
+  #leftAlone(s, o) {
+    if (o.state === 'held') return this.#finish(s, o, { outcome: 'free', reason: 'restart' });
+    delete o.with;
+    o.state = 'doubt';
+    this.#doubt(s, o);
+  }
+
+  #doubt(s, o) {
+    if (!o.doubted) this.#emit({ type: 'order_in_doubt', offering_id: o.offering_id });
+    if (doubted(s, o, this.now())) this.#emit({ type: 'orders_stopped' });
+  }
+
+  #finish(s, o, end) {
+    if (o.state === 'sent' && end.reason === 'in_doubt') this.#doubt(s, o);
+    const { rec, loss } = endOrder(s, o, end, this.now());
+    this.#count(s, rec, 0);
+    if (rec.provider && rec.provider_request_id) this.byProviderRequest.set(`${rec.provider}\n${rec.provider_request_id}`, rec.request_id);
+    if (loss) this.#emit({ type: 'piece_loss', offering_id: rec.offering_id, amount: loss });
+  }
+
+  /**
+   * ST15d: the one end of an order. outcome: 'paid' (the file is here), 'billed' (the bill is certain and the file is not here), 'free'. `charge`: what the
+   * rule takes for it; `cost`: what the service bills, or may have billed where nobody knows it (in doubt, or no bill for a day).
+   * `follow`: free, and asked about for a day more (rows 15, 21). → R-B7 settlement; of an ended one, the one that stands.
+   */
+  async endOrder(request_id, { outcome, cost = null, charge = 0, file = false, reason = null, follow = false } = {}) {
+    id32(request_id, 'request_id');
+    if (!['paid', 'billed', 'free'].includes(outcome) || (cost !== null && !isCount(cost)) || !isCount(charge)) throw new LedgerError('bad_request', 'end');
+    const o = this.working.orders[request_id];
+    if (o && isOpen(o)) {
+      if (outcome !== 'free' && o.state !== 'running') throw new LedgerError('bad_request', 'an order without a number has no bill');
+      const end = { outcome, cost, charge, file: file === true, reason: reason === null ? null : String(reason).slice(0, 64), follow: follow === true && o.state === 'running' };
+      if (this.handing) {
+        if (outcome !== 'free' || !isInHand(o)) throw new LedgerError('handed_over'); // the next machine follows it
+        const says = end.reason === 'in_doubt' ? { says: 'doubt' } : { says: 'nothing', reason: end.reason }; // in doubt: the next machine ends it, with what it may have cost
+        return this.#orderReport(request_id, says, () => this.endOrder(request_id, end));
+      }
+      const { seq } = this.#mutate((s) => this.#finish(s, s.orders[request_id], end));
+      await this.#anchored(seq);
+      this.journalFile.settled(request_id);
+    }
+    return this.#orderEnd(request_id);
+  }
+
+  async #orderEnd(request_id) {
+    if (this.working.records[request_id]) {
+      await this.#anchored(this.seq);
+      if (this.committed.records[request_id]) return settlementOf(this.committed.records[request_id]);
+    }
+    const old = this.archive?.get(request_id);
+    if (!old) throw new LedgerError('unknown_request');
+    return settlementOf(old);
+  }
+
+  /**
+   * ST15e, ST15f: what the service says about an order after its end. `charge`: the rule on that cost. Nobody is ever charged more by it. `last`: it is not
+   * asked about any more; what comes after that changes nothing. → settlement: its row, which a credit no longer reaches once it is in the archive
+   */
+  async orderNews(request_id, { cost = null, charge = null, file = false, last = false } = {}) {
+    id32(request_id, 'request_id');
+    if (cost !== null && !(isCount(cost) && isCount(charge))) throw new LedgerError('bad_request', 'news');
+    if (this.handing) throw new LedgerError('handed_over');
+    const o = this.working.orders[request_id];
+    if (o && isOpen(o)) throw new LedgerError('bad_request', 'it has not ended');
+    if (o && (last || (cost !== null && cost !== o.cost) || (file && !o.file))) {
+      const { seq } = this.#mutate((s) => {
+        const n = orderNews(s, s.orders[request_id], { cost, charge, file: file === true }, this.now());
+        if (n?.rec) this.#count(s, n.rec, n.was);
+        if (n?.event) this.#indexEvent(n.event, o.account_id);
+        if (n?.rose > 0) this.#emit({ type: 'order_bill_rose', offering_id: o.offering_id, amount: n.rose });
+        if (n?.loss) this.#emit({ type: 'piece_loss', offering_id: o.offering_id, amount: n.loss });
+        if (last) this.#letGo(s, request_id);
+      });
+      await this.#anchored(seq);
+    }
+    return this.#orderEnd(request_id);
+  }
+
+  /**
+   * ST15k: a person read the bill at the service and ends the order: the smaller of hold and bill, without our share, once. One in doubt is free, its bill
+   * ours. At 0 nobody has a bill: free, and what one like it costs us as a rule is our loss.
+   */
+  async orderByHand(request_id, { cost } = {}) {
+    id32(request_id, 'request_id');
+    if (!isCount(cost)) throw new LedgerError('bad_request', 'cost');
+    const o = this.working.orders[request_id];
+    if (o && isInHand(o)) throw new LedgerError('bad_request', 'it is being sent'); // also at 0: it would end free while it goes out
+    const ours = cost > 0 || !o ? cost : this.#usualOf(o);
+    if (o?.state === 'doubt') return this.endOrder(request_id, { outcome: 'free', cost: ours, reason: 'in_doubt' });
+    return this.endOrder(request_id, cost > 0 ? { outcome: 'billed', cost, charge: cost, reason: 'by_hand' } : { outcome: 'free', cost: ours, reason: 'by_hand' });
+  }
+
+  #usualOf(o) {
+    return usualOf(o, this.catalog.offering(o.offering_id));
+  }
+
+  /** What the owner may know of an order, anchored: { state, number, offering_id, print, file, charge, started_at, ended_at, reason }; state 'free' after a free end. null: none of this account. */
+  orderOf(request_id, account_id) {
+    id32(request_id, 'request_id');
+    id32(account_id, 'account_id');
+    const o = this.committed.orders[request_id];
+    const rec = this.committed.records[request_id] ?? (o ? null : this.archive?.get(request_id));
+    if ((o ?? rec)?.account_id !== account_id || (!o && !rec.order)) return null;
+    return { state: o?.state ?? rec.order, number: o?.number ?? rec?.provider_request_id ?? null, offering_id: (o ?? rec).offering_id, print: o?.print ?? null, file: o ? o.file === true : rec.order === 'paid', charge: o?.charge ?? (rec ? rec.amount - backOf(this.committed, request_id) : null), started_at: o?.at ?? rec.started_at, ended_at: o?.ended_at ?? rec?.finished_at ?? null, reason: rec?.reason ?? null };
+  }
+
+  /** Every order that has not ended, and those still asked about after it: copies, for the gateway and the operator's list. */
+  ordersOpen() {
+    return Object.values(this.working.orders).map((o) => ({ number: null, cost: null, ...o, file: o.file === true, elsewhere: elsewhere(this.working, o, this.writer.pub) }));
+  }
+
+  /** ST15c: how many orders this machine holds or sends: until then it is not empty. */
+  ordersHere() {
+    const { pub } = this.writer;
+    return Object.values(this.working.orders).filter((o) => isInHand(o) && (this.handing ? (o.with ?? pub) === pub && !this.handing.said.has(o.request_id) : !elsewhere(this.working, o, pub))).length;
+  }
+
+  /** ST15h, ST15l: since when no new order is taken, or null: the ledger went back to an older copy, or too many came into doubt, and nobody has looked yet. */
+  ordersPaused() {
+    return this.working.orders_paused_at ?? null;
+  }
+
+  /** The operator's setting for Studio (gateway, studio.js, which checks every value), or null while never set (then it is off). looked: somebody has, so orders are taken again (ordersPaused): only when Studio is switched on. The newest one, also on its way to the anchor: what is done by it is never anchored before it. */
+  studio() {
+    return structuredClone(this.working.studio ?? null);
+  }
+  async setStudio(setting, { looked = false } = {}) {
+    if (typeof setting === 'function') setting = setting(this.studio()); // a change is made to the newest one, never to a copy read before
+    if (setting === null || typeof setting !== 'object') throw new LedgerError('bad_request', 'studio');
+    if (this.fenced || this.halted || !this.serving) throw new LedgerError(this.fenced ? 'fenced' : 'no_service');
+    const { seq } = this.#mutate((s) => {
+      s.studio = structuredClone(setting);
+      if (looked) for (const k of ['orders_paused_at', 'orders_doubted']) delete s[k];
+    });
+    await this.#anchored(seq);
+    return this.studio();
+  }
+
+  /** ST15c: what this machine has to say of an order after its last version. Without a mark it is this machine's too: openAgain() has taken them off, and its version is not with the anchor yet. */
+  #orderReport(request_id, order, again) {
+    const known = this.handing.reports.get(request_id);
+    if (known) return known.promise;
+    const o = this.working.orders[request_id]; // not the anchored one: it may be said before the last version is out
+    if (!o || !isInHand(o) || (o.with ?? this.writer.pub) !== this.writer.pub || this.handing.said.has(request_id)) throw new LedgerError('unknown_request');
+    return this.#sendReport(request_id, { again }, { order });
+  }
+
+  /** ST15c, on the machine that has the epoch. One that ended meanwhile, or comes twice, changes nothing. */
+  async #takeOrder(request_id, by, { says, number, reason } = {}) {
+    const o = this.working.orders[request_id];
+    const mine = !!o && isInHand(o) && o.with === by;
+    if (mine) {
+      if (says === 'number' && !provId(number)) throw new LedgerError('bad_request', 'number');
+      if (!['number', 'nothing', 'doubt'].includes(says)) throw new LedgerError('bad_request', 'report');
+      this.#mutate((s) => {
+        const own = s.orders[request_id];
+        if (says === 'number') this.#numbered(s, own, number);
+        else if (says === 'nothing') this.#finish(s, own, { outcome: 'free', reason: reason == null ? null : String(reason).slice(0, 64) });
+        else this.#leftAlone(s, own);
+      });
+    } else if (!o && !this.working.records[request_id] && !this.archive?.get(request_id)) throw new LedgerError('unknown_request');
+    await this.#anchored(this.seq);
+    return { settlement: o && this.committed.orders[request_id] ? null : await this.#orderEnd(request_id), taken: mine };
+  }
+
+  /** A start: the machine that held or sent an order is gone. A number that stands only in the journal is its number. */
+  async #recoverOrders() {
+    const now = this.now();
+    const orders = Object.values(this.working.orders);
+    const gone = orders.filter((o) => isInHand(o) && !elsewhere(this.working, o, this.writer.pub));
+    const byHand = orders.filter((o) => isOpen(o) && !gone.includes(o) && B.netOf(this.working.payment_events[GIFT + o.request_id]) > 0);
+    if (!gone.length && !byHand.length) return;
+    const { seq } = this.#mutate((s) => {
+      for (const { request_id } of gone) {
+        const o = s.orders[request_id];
+        const number = o.state === 'sent' ? provId(this.journalFile.get(request_id)?.provider_request_id) : null;
+        const end = endOfGift(s, o, now, this.#usualOf(o));
+        if (end) this.#finish(s, o, end);
+        else if (number) this.#numbered(s, o, number);
+        else this.#leftAlone(s, o);
+      }
+      for (const { request_id } of byHand) { const o = s.orders[request_id]; const end = endOfGift(s, o, now, this.#usualOf(o)); if (end) this.#finish(s, o, end); }
+    });
+    await this.#anchored(seq);
+  }
+
+  /** An order that is asked about no more leaves the state; its row in `records` may then go to the archive. */
+  #letGo(s, request_id) {
+    delete s.orders[request_id];
+    this.unchangedRemovals.add(`orders\n${request_id}`);
+  }
+
+  async #letOrdersGo() {
+    const stale = Object.values(this.working.orders).filter((o) => isStale(o, this.servingSince, this.now()));
+    if (!stale.length || this.handing) return;
+    await this.#anchored(this.#mutate((s) => { for (const { request_id } of stale) this.#letGo(s, request_id); }).seq);
+  }
+
   // ---------------------------------------------------------------- hand-over to the next machine (R-U8 to R-U11)
 
   /**
    * R-U8 (3): the last version. From this tick on nothing changes the state here: what runs is marked as this machine's
    * and its end becomes a report. → { epoch, n, hash, state, until }, committed, so it is the anchor's head. It throws when
-   * the anchor does not answer; then openAgain() is the only way on.
+   * the anchor does not answer; then openAgain() is the only way on. `orders: false` (row 18): the next release knows no orders. Then none may be being
+   * sent (orders_sending: ask again), and one that is only held ends free with the last version; the others wait in it.
    */
-  async handOff() {
+  async handOff({ orders = true } = {}) {
     if (this.handing) throw new LedgerError('handed_over');
     this.#admitting();
+    if (!orders && Object.values(this.working.orders).some((o) => o.state === 'sent')) throw new LedgerError('orders_sending');
     const at = this.now();
     const until = at + C.HANDOVER_ANSWERS_MS;
     const { pub } = this.writer;
     const { seq } = this.#mutate((s) => {
       s.handed = { ...s.handed, [pub]: { at, until } };
       for (const r of Object.values(s.reservations)) if (!elsewhere(s, r, pub)) r.with = pub;
+      if (!orders) for (const o of Object.values(s.orders)) if (o.state === 'held') this.#finish(s, o, { outcome: 'free', reason: 'restart' });
+      for (const o of Object.values(s.orders)) if (isInHand(o) && !elsewhere(s, o, pub)) o.with = pub; // ST15b: one with a number belongs to no machine
     });
-    this.handing = { seq, at, until, reports: new Map(), undo: [], opening: null, writes: false, moved: false };
+    this.handing = { seq, at, until, reports: new Map(), said: new Set(), undo: [], opening: null, writes: false, moved: false };
     await this.#anchored(seq, { failFast: true });
     const v = this.disk.read('committed');
     if (v?.n !== this.n || v.hash !== this.committedHash) throw new LedgerError('internal', 'the last version is not on the disk');
@@ -1303,7 +1602,7 @@ export class Ledger {
   #takeMarksOff(s) {
     const { pub } = this.writer;
     delete s.handed[pub];
-    for (const r of Object.values(s.reservations)) if (r.with === pub) delete r.with;
+    for (const r of [...Object.values(s.reservations), ...Object.values(s.orders)]) if (r.with === pub) delete r.with;
   }
 
   /** R-U9: only the anchor says who goes on. → true when another machine has the epoch; throws when there is no answer. */
@@ -1359,7 +1658,7 @@ export class Ledger {
       this.#openTotals(-1);
       return this.#fillTotals();
     });
-    for (const [request_id, r] of h.reports) this.#end(request_id, r.opts).then(r.resolve, r.reject);
+    for (const [request_id, r] of h.reports) (r.again ? r.again() : this.#end(request_id, r.opts)).then(r.resolve, r.reject);
     return true;
   }
 
@@ -1370,7 +1669,12 @@ export class Ledger {
     if (known) return known.promise;
     if (!this.committed.reservations[request_id]) throw new LedgerError('unknown_request');
     const j = this.journalFile.get(request_id);
-    const r = { opts, ...signReport(this.writer, { v: 1, request_id, end: opts, out_tokens: j?.out_tokens ?? 0, provider_request_id: j?.provider_request_id ?? null, trial_prices: ratesOf(this.working.reservations[request_id]) }) };
+    return this.#sendReport(request_id, { opts }, { end: opts, out_tokens: j?.out_tokens ?? 0, provider_request_id: j?.provider_request_id ?? null, trial_prices: ratesOf(this.working.reservations[request_id]) });
+  }
+
+  #sendReport(request_id, r, body) {
+    const { reports } = this.handing;
+    Object.assign(r, signReport(this.writer, { v: 1, request_id, ...body }));
     r.promise = new Promise((resolve, reject) => Object.assign(r, { resolve, reject }));
     r.promise.catch(() => {}); // said where it is awaited
     reports.set(request_id, r);
@@ -1388,6 +1692,7 @@ export class Ledger {
     const r = this.handing?.reports.get(request_id);
     if (!r) return;
     this.handing.reports.delete(request_id);
+    this.handing.said.add(request_id);
     this.journalFile.settled(request_id);
     r.resolve(settlement);
   }
@@ -1397,6 +1702,7 @@ export class Ledger {
     const r = this.handing?.reports.get(request_id);
     if (!r) return;
     this.handing.reports.delete(request_id);
+    this.handing.said.add(request_id);
     r.reject(new LedgerError(code));
   }
 
@@ -1411,6 +1717,7 @@ export class Ledger {
     const body = openReport(given);
     if (!body || !this.working.handed?.[given.by]) throw new LedgerError('bad_request', 'report');
     const request_id = id32(body.request_id, 'request_id');
+    if (body.order) return this.#takeOrder(request_id, given.by, body.order);
     const res = this.working.reservations[request_id];
     if (res && res.with !== given.by) throw new LedgerError('bad_request', 'report'); // not one of its answers
     if (!res) {
@@ -1441,7 +1748,13 @@ export class Ledger {
       this.#emit({ type: 'reports_missing', count: lost.length });
       await this.#settleOrphans(lost, null, { reported: true });
     }
-    const old = Object.keys(handed).filter((pub) => pub !== this.writer.pub && this.now() >= handed[pub].until + C.HANDOVER_ANSWERS_MS && !all.some((r) => r.with === pub));
+    const orders = Object.values(this.working.orders);
+    const silent = orders.filter((o) => elsewhere(this.working, o, this.writer.pub) && over(o.with));
+    if (silent.length) {
+      this.#emit({ type: 'reports_missing', count: silent.length });
+      await this.#anchored(this.#mutate((s) => { for (const { request_id } of silent) this.#leftAlone(s, s.orders[request_id]); }).seq);
+    }
+    const old = Object.keys(handed).filter((pub) => pub !== this.writer.pub && this.now() >= handed[pub].until + C.HANDOVER_ANSWERS_MS && ![...all, ...orders].some((r) => r.with === pub));
     if (old.length) this.#mutate((s) => { for (const pub of old) delete s.handed[pub]; });
   }
 
@@ -1460,7 +1773,7 @@ export class Ledger {
     for (;;) {
       if (this.fenced || this.halted) throw new LedgerError(this.fenced ? 'fenced' : 'halted');
       const own = Object.values(this.working.reservations).filter((r) => !elsewhere(this.working, r, this.writer.pub));
-      if (this.handing ? this.handing.reports.size === 0 : own.length === 0 && this.committedSeq === this.seq && !this.inflight) break;
+      if (this.handing ? this.handing.reports.size === 0 && this.ordersHere() === 0 : own.length === 0 && this.ordersHere() === 0 && this.committedSeq === this.seq && !this.inflight) break;
       if (this.seq !== this.committedSeq) await this.#anchored(this.seq).catch(() => {});
       else await new Promise((r) => setTimeout(r, pollMs));
     }
@@ -1833,6 +2146,7 @@ export class Ledger {
   async recoverTick() {
     if (!this.serving) return;
     await this.#giveUp();
+    await this.#letOrdersGo();
     for (const [request_id, r] of Object.entries(this.working.recoveries)) {
       // entries recorded before forwarded_at/provider_key_id were kept: both are exact from the deadline and record
       const j = { ...r, forwarded_at: r.forwarded_at ?? r.deadline - C.PROVIDER_RECORD_WINDOW_MS, provider_key_id: r.provider_key_id ?? this.working.records[request_id]?.provider_key_id ?? null };
@@ -1951,13 +2265,14 @@ export class Ledger {
     if (!request_id) {
       for (const [id, e] of this.journalFile.entries) if (e.provider === provider && e.provider_request_id === provider_request_id) request_id = id; // still in flight
     }
+    request_id ??= Object.values(this.working.orders).find((o) => o.provider === provider && o.number === provider_request_id)?.request_id; // one that runs
     let archived = null;
     if (!request_id && this.archive) {
       archived = await this.archive.findProvider(provider, provider_request_id); // archived (rare: a scan of the day files)
       request_id = archived?.request_id;
     }
     if (!request_id) throw new LedgerError('unknown_provider_request'); // only that provider's own request ids match
-    const account_id = (this.working.records[request_id] ?? this.working.reservations[request_id] ?? archived ?? this.archive?.get(request_id))?.account_id;
+    const account_id = (this.working.records[request_id] ?? this.working.reservations[request_id] ?? this.working.orders[request_id] ?? archived ?? this.archive?.get(request_id))?.account_id;
     if (!account_id) throw new LedgerError('unknown_provider_request');
     const { seq } = this.#mutate((s) => {
       if (report) {
@@ -2077,6 +2392,7 @@ export class Ledger {
     const { result, seq } = this.#mutate((s) => {
       const prior = s.payment_events[event_id];
       if (prior) return { applied: false, prior };
+      if (event_id.startsWith(GIFT)) throw new LedgerError('bad_request', 'an order is ended by orderByHand'); // row 19: only for a release without orders
       if (!s.accounts[account_id]) throw new LedgerError('unknown_account');
       const terms = own_token && B.bonusTerms(s, this.#eventsOf(s, account_id), own_token, amount, this.now());
       const more = terms ? B.bonusOn(terms, amount) : 0;
@@ -2270,6 +2586,30 @@ export class Ledger {
     const { seq } = this.#mutate((s) => { s.captcha = { on: setting.on }; });
     await this.#anchored(seq);
     return this.captcha();
+  }
+
+  // R-PH3: the same anchored, single-writer state as the balances. A pending
+  // switch or floor fences automatic use until it is committed.
+  phalaState() {
+    if (!this.serving || this.fenced || this.halted || this.handing || this.closed ||
+        this.draining || this.anchorDown || this.snapshotDown ||
+        canonical(this.committed.phala_stable ?? null) !== canonical(this.working.phala_stable ?? null)) return null;
+    return structuredClone(this.committed.phala_stable ?? null);
+  }
+
+  async setPhalaState(expected, value) {
+    if (!this.serving || this.handing || this.draining || this.fenced || this.closed || this.halted) throw new LedgerError('no_service');
+    const { seq } = this.#mutate(s => {
+      const old = s.phala_stable ?? null;
+      if (old?.unknown || canonical(old) !== canonical(expected) || typeof value?.on !== 'boolean' ||
+          !Number.isSafeInteger(value.list) || value.list < (old?.list ?? 1) ||
+          !/^[a-f0-9]{64}$/.test(value.policy) ||
+          (value.tag !== null && !/^gateway-stable-[0-9-]{10,90}$/.test(value.tag)) ||
+          (value.tag === null ? value.hash !== null : !/^[a-f0-9]{64}$/.test(value.hash))) throw new LedgerError('bad_request','phala_stable');
+      s.phala_stable = structuredClone(value);
+    });
+    await this.#anchored(seq);
+    return this.phalaState();
   }
 
   /** The operator's switch for NEAR's build rule (gateway, near-rule.js; R-P3), or null while never set (then it is on). */
@@ -2830,7 +3170,7 @@ export class Ledger {
     return {
       entries: page.map((r) => ({
         request_id: r.request_id, offering_id: r.offering_id ?? null, started_at: r.started_at, finished_at: r.finished_at,
-        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, ...(r.images > 0 ? { images: r.images } : {}), ...(r.dictations > 0 ? { dictations: r.dictations } : {}), ...(r.captchas > 0 ? { captchas: r.captchas } : {}), ...(r.searches > 0 ? { searches: r.searches } : {}), ...(r.reason === 'no_picture' ? { no_picture: true } : {}), amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
+        tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens_cached: r.tokens_cached ?? 0, ...(r.studio_jobs ? { studio_jobs: 1 } : {}), ...(r.images > 0 ? { images: r.images } : {}), ...(r.dictations > 0 ? { dictations: r.dictations } : {}), ...(r.captchas > 0 ? { captchas: r.captchas } : {}), ...(r.searches > 0 ? { searches: r.searches } : {}), ...(r.reason === 'no_picture' ? { no_picture: true } : {}), amount: r.amount, outcome: r.outcome, api_key_id: r.api_key_id ?? null,
         refund_pending: r.refund_rule === 'pending',
       })),
       next,
@@ -2979,7 +3319,7 @@ export class Ledger {
 
   /**
    * For the operator: what was added to the account, newest first, each with its event id and whether it was paid for, and
-   * the Terms it accepted. `kind`: by the start of the id, `cps:` (crypto) and `paid:` are paid, `gift:` is a gift, `bonus:` came with a crypto top-up; an
+   * the Terms it accepted. `kind`: by the start of the id, `cps:` (crypto) and `paid:` are paid, `paid:back-` is what an order cost less later (ST15e), `gift:` is a gift, `bonus:` came with a crypto top-up; an
    * older id without one is `unmarked`. Null for an unknown account.
    */
   accountCredits(account_id, { limit = 500 } = {}) {
@@ -2987,7 +3327,7 @@ export class Ledger {
     const acct = this.committed.accounts[account_id];
     if (!acct) return null;
     const all = this.#eventsOf(this.committed, account_id).sort(([, a], [, b]) => b.applied_at - a.applied_at);
-    const kind = (id) => (/^(cps|paid):/.test(id) ? 'paid' : id.startsWith('gift:') ? 'gift' : id.startsWith(B.BONUS) ? 'bonus' : 'unmarked');
+    const kind = (id) => (id.startsWith(BACK) ? 'back' : /^(cps|paid):/.test(id) ? 'paid' : id.startsWith('gift:') ? 'gift' : id.startsWith(B.BONUS) ? 'bonus' : 'unmarked');
     return {
       account_id, status: acct.status, balance_usd_micro: acct.balance_usd_micro, terms: (acct.terms ?? []).map((x) => ({ ...x })), open_consent: (acct.open_consent ?? []).map((x) => ({ ...x })),
       credits: all.slice(0, limit).map(([event_id, e]) => ({ event_id, kind: kind(event_id), amount: e.amount, at: e.applied_at, taken_back: (e.taken_back ?? []).reduce((n, x) => n + x.amount, 0) })), more: all.length > limit,

@@ -11,6 +11,7 @@ const START_BROKER = [
   'git clone https://github.com/idylnetwork/idyl-gateway',
   'cd idyl-gateway',
   'npm ci --prefix packages/idyl-verify/src/quote',
+  'npm ci --prefix packages/idyl-provider-verify',
   'node packages/idyl-broker/bin/idyl-broker.js',
 ].join('\n');
 

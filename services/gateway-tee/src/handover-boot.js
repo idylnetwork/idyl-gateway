@@ -1,5 +1,6 @@
 // The start of a machine that takes over (main.js, R-U7, R-U8, 2026-12-30): what a new machine checks before the switch, and
 // the few steps between the last version and the first person served.
+import { PROTOCOL_MINOR } from '../../../packages/idyl-protocol/src/constants.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { restore, takeSignIns } from '../../ledger/src/index.js';
@@ -23,12 +24,19 @@ const routesOf = (sets) => sets.filter(Boolean).flatMap((p) => (p.describe?.()?.
 export const routesUp = (sets) => () => routesOf(sets).filter((r) => r.status === 'up').map((r) => r.id);
 
 /** R-U7: this machine checks every route itself, all at once; one that fails is tried a second time. → { route id: up } */
-export async function checkRoutes(sets, { ms = CHECK_MS } = {}) {
+export async function checkRoutes(sets, { ms = CHECK_MS, preview = null } = {}) {
   const once = async (r) => {
     let timer;
     const late = new Promise((done) => { timer = setTimeout(() => done([]), ms); });
     try {
-      return (await Promise.race([r.of.verify({ id: r.id }), late])).length > 0;
+      const check = async () => {
+        if (preview?.on && r.of.phalaPreflight) {
+          const passed = await r.of.phalaPreflight(r.id, preview);
+          if (passed !== null) return passed;
+        }
+        return (await r.of.verify({ id: r.id }, { clientProto: PROTOCOL_MINOR })).length > 0;
+      };
+      return await Promise.race([check(), late.then(() => false)]);
     } catch {
       return false;
     } finally {

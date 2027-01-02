@@ -14,24 +14,33 @@ const SIDE_ROLES = words('navigation contentinfo complementary');
 /** These end without an end tag of their own: at the next of their kind, or with what they stand in. */
 const ENDS_ALONE = new Map([['p', BLOCK], ['li', words('li')], ['dt', words('dt dd')], ['dd', words('dt dd')], ['tr', words('tr tbody')], ['td', words('td th tr')], ['th', words('td th tr')], ['option', words('option')]]);
 const HOLDS = words('ul ol menu dl table div section');
-const LINKS_TRIED = 5000;
+const LINKS_TRIED = 5000; // or as many as are wanted
 const LINK_TEXT = 200;
+const PIECE = 65_536; // of a long text, at once
 const ADDRESS_MOST = 2048;
+/** The attributes that are looked at; a tag can have millions. */
+const ATTRIBUTES = words('alt aria-label content hidden href http-equiv id name open property role shadowrootmode style title type');
 
 const space = (c) => c === 32 || c === 10 || c === 9 || c === 13 || c === 12;
 
-/** Text as it is read: runs of white space are one space, blocks begin on a new line. */
-function writer() {
+/** Text as it is read: runs of white space are one space, blocks begin on a new line. What comes after `most` characters is only counted. */
+function writer(most) {
   const parts = [];
+  let size = 0;
+  let over = 0;
   let gap = 0; // line breaks to come
   let blank = false; // a space to come
   let begun = false;
   let mark = '';
   const put = (s) => {
-    if (gap && begun) parts.push('\n'.repeat(gap));
-    else if (blank && begun) parts.push(' ');
-    if (mark) parts.push(mark);
-    parts.push(s);
+    const before = (begun ? (gap ? '\n'.repeat(gap) : blank ? ' ' : '') : '') + mark;
+    const all = before.length + s.length;
+    if (size > most) over += all;
+    else {
+      if (before) parts.push(before);
+      parts.push(s);
+      size += all;
+    }
     [gap, blank, begun, mark] = [0, false, true, ''];
   };
   return {
@@ -49,8 +58,9 @@ function writer() {
     lines: (n) => { gap = Math.max(gap, n); mark = ''; },
     mark: (s) => { mark = s; },
     apart: () => { blank = true; },
-    cell: () => { if (!gap && begun) { parts.push(' |'); blank = true; } },
+    cell: () => { if (!gap && begun) { if (size > most) over += 2; else { parts.push(' |'); size += 2; } blank = true; } },
     get: () => parts.join(''),
+    over: () => over,
   };
 }
 
@@ -102,7 +112,7 @@ function attributes(html, at) {
         value = html.slice(start, i);
       }
     }
-    if (name && !Object.hasOwn(out, name)) out[name] = value;
+    if (ATTRIBUTES.has(name) && !Object.hasOwn(out, name)) out[name] = value;
   }
   return [out, n];
 }
@@ -132,12 +142,14 @@ function onward(content, base) {
 
 /**
  * @param {string} html
- * @param {{ url: string, mostLinks?: number }} o  url: the page's own address, links are resolved against it
- * @returns {{ title: string, description: string, main: string, rest: string, side: string, without: string, links: {text: string, url: string}[], scripts: number, moved: string|null }}
- *   main: what stands in <main> or <article>; side: menus and footers; without: what the page says to a reader without scripts
+ * @param {{ url: string, most?: number, mostLinks?: number, mostLinkText?: number, alive?: (share: number) => void }} o  url: the page's own address, links
+ *   are resolved against it. most: characters wanted, of main, rest, side and without each; over: how many more there are. mostLinkText: characters of all
+ *   links together. alive: called again and again on the way through a long page; what it throws ends the reading
+ * @returns {{ title: string, description: string, main: string, rest: string, side: string, without: string, over: number, links: {text: string, url: string}[], moreLinks: boolean, scripts: number, moved: string|null }}
+ *   moreLinks: some were left out. main: what stands in <main> or <article>; side: menus and footers; without: what the page says to a reader without scripts
  */
-export function readHtml(html, { url, mostLinks = 200 }) {
-  const out = { main: writer(), rest: writer(), side: writer(), without: writer() };
+export function readHtml(html, { url, most = Infinity, mostLinks = 200, mostLinkText = Infinity, alive = () => {} }) {
+  const out = { main: writer(most), rest: writer(most), side: writer(most), without: writer(most) };
   const found = { main: new Map(), rest: new Map(), side: new Map(), without: new Map() };
   const meta = {};
   let refresh = '';
@@ -146,6 +158,8 @@ export function readHtml(html, { url, mostLinks = 200 }) {
   let title = null;
   let scripts = 0;
   let tried = 0;
+  let linked = 0; // characters of the links
+  let moreLinks = false;
   let skip = null; // inside something left out
   let main = null;
   let side = null;
@@ -156,7 +170,19 @@ export function readHtml(html, { url, mostLinks = 200 }) {
   const place = () => (without ? 'without' : side ? 'side' : main ? 'main' : 'rest');
 
   const say = (raw) => {
-    if (!raw || skip) return;
+    if (skip) return;
+    for (let from = 0; from < raw.length;) {
+      let to = from + PIECE;
+      if (to < raw.length) { // not in the middle of &amp;
+        const sign = raw.slice(to - 40, to).lastIndexOf('&');
+        if (sign >= 0) to += sign - 40;
+        alive(i / n);
+      }
+      piece(raw.slice(from, to));
+      from = to;
+    }
+  };
+  const piece = (raw) => {
     const s = decodeEntities(raw);
     if (link && link.text.length < LINK_TEXT) link.text += cutTo(s, LINK_TEXT * 2);
     if (pre) out[place()].kept(s);
@@ -168,16 +194,23 @@ export function readHtml(html, { url, mostLinks = 200 }) {
     const text = (oneLine(link.text, LINK_TEXT) || oneLine(label, LINK_TEXT));
     link = null;
     const list = found[where];
-    if (list.size >= mostLinks || tried >= LINKS_TRIED || href.length > ADDRESS_MOST * 2 || /^\s*(#|$)/.test(href)) return;
+    if (/^\s*(?:#|$|(?!https?:)[a-z][a-z\d+.-]*:)/i.test(href)) return; // a place on this page, or nothing of the web
+    if (list.size >= mostLinks || tried >= Math.max(LINKS_TRIED, mostLinks) || linked >= mostLinkText || href.length > ADDRESS_MOST * 2) { moreLinks = true; return; }
     tried++;
-    let to;
-    try { to = new URL(decodeEntities(href).trim(), base); } catch { return; }
-    if (!['https:', 'http:'].includes(to.protocol) || to.username || to.password || to.href.length > ADDRESS_MOST) return;
-    if (!list.get(to.href)) list.set(to.href, text);
+    let to = decodeEntities(href).trim();
+    if (URL.canParse?.(to, base) === false) return; // an error for each would take ten times as long
+    try { to = new URL(to, base); } catch { return; }
+    if (!['https:', 'http:'].includes(to.protocol) || to.username || to.password) return;
+    if (to.href.length > ADDRESS_MOST) { moreLinks = true; return; }
+    if (list.get(to.href)) return;
+    linked += text.length + (list.has(to.href) ? 0 : to.href.length);
+    list.set(to.href, text);
   };
 
   let i = 0;
+  let word = 0;
   while (i < n) {
+    if (i >= word) { alive(i / n); word = i + 1_000_000; }
     const open = html.indexOf('<', i);
     if (open < 0) { say(html.slice(i)); break; }
     const next = html.charCodeAt(open + 1) | 32;
@@ -231,7 +264,7 @@ export function readHtml(html, { url, mostLinks = 200 }) {
       if (a.content && ['description', 'og:description', 'og:title'].includes(name)) meta[name] ??= oneLine(cutTo(a.content, 4000), 1000);
       continue;
     }
-    if (tag === 'base' && a.href && base === url) {
+    if (tag === 'base' && a.href && a.href.length <= ADDRESS_MOST && base === url) { // every link is read against it
       try { base = new URL(decodeEntities(a.href), url).href; } catch { /* the page's own address stays */ }
       continue;
     }
@@ -274,12 +307,18 @@ export function readHtml(html, { url, mostLinks = 200 }) {
   endLink();
 
   const links = new Map();
-  for (const where of ['main', 'rest', 'side']) for (const [to, text] of found[where]) if (links.size < mostLinks && !links.get(to)) links.set(to, text);
+  for (const where of ['main', 'rest', 'side']) for (const [to, text] of found[where]) {
+    if (links.get(to)) continue;
+    if (links.size < mostLinks) links.set(to, text);
+    else moreLinks = true;
+  }
   return {
     title: title || meta['og:title'] || '',
     description: meta.description ?? meta['og:description'] ?? '',
     main: out.main.get(), rest: out.rest.get(), side: out.side.get(), without: out.without.get(),
+    over: out.main.over() + out.rest.over() + out.side.over(),
     links: [...links].map(([to, text]) => ({ text, url: to })),
+    moreLinks,
     scripts,
     moved: onward(refresh, base),
   };

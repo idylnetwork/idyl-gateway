@@ -22,6 +22,8 @@ import { verifyList, RELEASE_RULE_KIND, TINFOIL_ROUTER_IDENTITY } from '../../id
 import { verifyNrasTokens, nvidiaKeysOf } from './nras.js';
 import { evaluateMachine } from './g4.js';
 import { verifyDocument, verifyRouter, defaultTinfoilVerifier, PROJECT_RE } from './tinfoil.js';
+import { stableAdmits, verifyStable } from './phala-release.js';
+import { PHALA_COMPOSE } from '../../idyl-protocol/src/phala-rule.js';
 import { releaseAdmits } from './release-rule.js';
 import { buildAdmits, NOT_DECIDED } from './build-rule.js';
 import { recheck as nearRecheck } from './near.js';
@@ -41,6 +43,7 @@ function listCheck(provider, measurements, body, releases = null, kinds = MEASUR
   for (const kind of kinds) {
     const ok = body.entries?.some((e) => e.provider === provider && e.kind === kind && e.measurement === measurements?.[kind])
       || releaseAdmits(body.entries, provider, kind, measurements?.[kind], releases?.[kind])
+      || stableAdmits(body.entries, provider, kind, measurements?.[kind], releases?.[kind])
       || buildAdmits(body.entries, provider, kind, measurements?.[kind], releases?.[kind]);
     // a rule for this kind exists, but this build could not read the release in the evidence: not judged, never ok
     if (!ok && provider === 'tinfoil' && !releases?.[kind] && body.entries?.some((e) => e.kind === RELEASE_RULE_KIND && e.admits === kind)) return 'release_unreadable';
@@ -219,6 +222,13 @@ export function createProviderVerifiers({ releaseKeys = [], releaseThreshold = 1
         for (const kind of MEASUREMENT_KINDS[provider]) if (f.measurements?.[kind] !== ev.measurements?.[kind]) return { ok: false, reason: 'measurements' };
         const stub = { tcbPolicy: () => tcbPolicy, version: () => ev.accepted_list_version, accepts: () => true };
         evaluateMachine(provider, f, { acceptedList: stub, now: ev.checked_at });
+        if (provider === 'phala' && (ev.data.stable ? f.measurements[PHALA_COMPOSE] : undefined) !== body.phala_stable)
+          return { ok:false, reason:'phala_rule' };
+        if (provider === 'phala' && ev.data.stable) {
+          const compose = JSON.parse(ev.data.gateway.attestation).attestation.evidence.app_compose;
+          f.releases = { [PHALA_COMPOSE]: await verifyStable({ compose, proof: ev.data.stable,
+            at: ev.checked_at, entries: sl.body.entries, measurements: f.measurements, deployment: f.deployment }) };
+        }
         const lc = listCheck(provider, ev.measurements, sl.body, f.releases);
         // R-P3 build rule: accepted by it, but this version or this evidence cannot decide it again: not judged, never ok and never false
         if (lc && f.refused && NOT_DECIDED.includes(f.refused.reason)) return { ok: false, reason: 'build_rule_unproven' };
@@ -234,3 +244,4 @@ export function createProviderVerifiers({ releaseKeys = [], releaseThreshold = 1
 
   return { tinfoil, near, phala, ...extra };
 }
+createProviderVerifiers.phalaStable = true;

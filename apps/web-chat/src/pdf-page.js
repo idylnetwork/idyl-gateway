@@ -1,4 +1,5 @@
 // What a PDF needs of the browser (make-pdf.js): the two fonts of this page, and words that they have no letters for, drawn with what this device has.
+import { seen } from './file-pictures.js';
 import { pdfFile } from './make-pdf.js';
 
 const SCALE = 3.5; // points of a picture for one of the paper: about 250 to an inch
@@ -41,6 +42,28 @@ export function drawer(doc = document) {
   };
 }
 
+/** Pictures (name → bytes) as the makers take them: a PNG or a JPEG stays as it is, another one is drawn on white. pdf: also one that is partly transparent. One that cannot be read is left out: its description stands there. */
+export async function readyPictures(pictures, { pdf = false } = {}) {
+  const out = new Map();
+  for (const [name, bytes] of pictures) {
+    const pic = seen(bytes);
+    if (pic && (!pdf || pic.pdf)) { out.set(name, bytes); continue; }
+    try {
+      const image = await createImageBitmap(new Blob([bytes]));
+      const canvas = document.createElement('canvas');
+      [canvas.width, canvas.height] = [image.width, image.height];
+      const c = canvas.getContext('2d');
+      c.fillStyle = '#fff';
+      c.fillRect(0, 0, image.width, image.height);
+      c.drawImage(image, 0, 0);
+      image.close();
+      const blob = await new Promise((resolve) => { canvas.toBlob(resolve, 'image/jpeg', 0.95); });
+      if (blob) out.set(name, new Uint8Array(await blob.arrayBuffer()));
+    } catch { /* not a picture that this browser knows */ }
+  }
+  return out;
+}
+
 const bytesOf = async (name) => {
   const r = await fetch(new URL(`../fonts/${name}.ttf`, import.meta.url));
   if (!r.ok) throw new Error('no font');
@@ -48,12 +71,12 @@ const bytesOf = async (name) => {
 };
 let fonts = null;
 /** Markdown → the bytes of a PDF. */
-export async function pdfOf(markdown, { letter = false } = {}) {
+export async function pdfOf(markdown, { letter = false, pictures = null } = {}) {
   fonts ??= Promise.all([bytesOf('Geist-Variable'), bytesOf('GeistMono-Variable')]);
   let text;
   let mono;
   try { [text, mono] = await fonts; } catch (e) { fonts = null; throw e; }
   // A canvas does not wait for a font that the page has not used yet: it takes another one, and the words come out wider than their place.
   await Promise.all(['Geist', 'Geist Mono'].map((f) => document.fonts.load(`10px "${f}"`))).catch(() => {});
-  return pdfFile(markdown, { fonts: { text, mono }, draw: drawer(), letter });
+  return pdfFile(markdown, { fonts: { text, mono }, draw: drawer(), letter, pictures: pictures && await readyPictures(pictures, { pdf: true }) });
 }

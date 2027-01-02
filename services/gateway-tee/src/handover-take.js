@@ -63,7 +63,8 @@ export function createTaker({ root, tlsSpki, quoter, appId, appKey, claimed, ver
     why = reason;
     log('handover', { handover: p });
   };
-  const state = () => ({ phase, ...(why ? { why } : {}), ...(routes ? { routes } : {}) });
+  const state = () => ({ phase, orders: true, // ST15 row 18: this release knows orders
+    ...(why ? { why } : {}), ...(routes ? { routes } : {}) });
 
   const ops = {
     file({ query, raw }) {
@@ -77,10 +78,10 @@ export function createTaker({ root, tlsSpki, quoter, appId, appKey, claimed, ver
       writePiece(root, name, at, raw);
       return { end: at + raw.length };
     },
-    first() {
+    first({ json }) {
       if (phase === 'empty') {
         step('files');
-        first.resolve();
+        first.resolve(json?.stable ?? null);
       }
       return state();
     },

@@ -52,6 +52,10 @@ Used in image G (both lockfiles) and the client (`idyl-provider-verify`). Includ
 
 | Component | Version | Where used | License | Compatible | Notes |
 | --- | --- | --- | --- | --- | --- |
+| @sigstore/bundle | 5.0.1 | image G, client | Apache-2.0 | Stable release bundles. |
+| @sigstore/core | 4.0.2 | image G, client | Apache-2.0 | Transitive. |
+| @sigstore/protobuf-specs | 0.5.2 | image G, client | Apache-2.0 | Bundle and trust material decoding. |
+| @sigstore/verify | 4.1.5 | image G, client | Apache-2.0 | Offline verification with public Sigstore and GitHub trust anchors. |
 | @nearai/inference-sdk | 0.4.0 | image G, client | MIT | yes | Pulls in most of the packages below. Also pulls @phala/dcap-qvl 0.7.3 (Apache-2.0, same notes as 0.7.5). |
 | @phala/aci-verifier | 0.12.0 | image G, client | Apache-2.0 | yes | Its browser bundle includes ieee754, buffer, pvtsutils, pvutils, asn1js (all permissive, notices kept inline). |
 | @tinfoilsh/verifier | 2.1.0 | image G, client (`idyl-provider-verify` only) | Apache-2.0 | yes | Embeds public root certificates (Intel SGX, AMD) and a Sigstore trusted root. |

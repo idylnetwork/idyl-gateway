@@ -15,6 +15,8 @@ export const TEXT_MAX = 1000 * MB;
 /** What an archive may unpack to, all entries that are read together, and the words that a table keeps in one list. Bytes; characters. */
 export const UNPACKED_MAX = 2000 * MB;
 export const WORDS_MAX = 100 * MB;
+/** What one stream of a PDF may unpack to: a few KB can say gigabytes. Bytes. */
+export const STREAM_MAX = 256 * 1024 * 1024;
 /** A process that reads: its memory in MB, and how long it may be silent. A look into a file says a word at least
  * every LOOK_SILENT_MS (a pattern can be written so that it never ends) and is over after LOOK_MOST_MS. */
 export const READER_MEMORY_MB = 1024;

@@ -22,6 +22,7 @@ import { createAdmin, providerOps, sightOp, loadAbuseReportKeys } from './admin.
 import { releaseListStore } from './release-lists.js';
 import { usageFetchStreak } from './usage-streak.js';
 import { healthOf, admittedFields } from './health.js';
+import { createPhalaRule } from './phala-rule.js';
 import { createNearRule } from './near-rule.js';
 import { createReplayStore } from './replay-store.js';
 import { createRouteSpeed } from './route-speed.js';
@@ -37,6 +38,8 @@ import { createGateway } from './gateway.js';
 import { bootPictures, createPictures } from './pictures.js';
 import { createPicturesOpen, picturesOpenOf } from './pictures-open.js';
 import { createPictureService } from './picture-service.js';
+import { createStudio, NO_STUDIO, studioOf } from './studio.js';
+import { createStudioService } from './studio-service.js';
 import { bootDictation, createDictation } from './dictation.js';
 import { createSearch } from './search.js';
 import { createReader, ownNames } from './reader.js';
@@ -192,13 +195,14 @@ async function boot() {
   });
   const own = createOwnPort({ identity: machine, taker, keys, quoter, codeSha256, proxyProtocol: config.proxy_protocol === true });
   const openOwnPortOnce = () => own.server.listening || own.server.listen(OWN_PORT, () => log('listening', { port: OWN_PORT }));
+  let preview = null;
   const fresh = taker.phase === 'empty';
   const leaveAtOnce = () => process.exit(0); // nothing here is anybody's yet
   if (fresh) {
     process.on('SIGTERM', leaveAtOnce);
     own.use({ releaseList: () => lists.current(), admin: maintenanceApp({ reason: 'no_writer_key', waiting: taker.state, recovery: recovery('no_writer_key'), counters, tokenSha256: adminTokenSha256(process.env), log, publishReleaseList }).admin });
     openOwnPortOnce();
-    await taker.first;
+    preview = await taker.first;
   }
 
   const tls = loadOrCreateTlsKey(join(DATA_DIR, 'tls'));
@@ -268,9 +272,11 @@ async function boot() {
     log('alert', { alert: 'probe_key_missing' }); // G5: the name only; which provider: compare the env secret names
   }
   const nearRule = createNearRule({ dir: DATA_DIR, createNearBuilds, log }); // R-P3 build rule: one for all three
+  const phalaRule = createPhalaRule({dir: DATA_DIR});
   const providers = await createProviders({
     pools,
     log, // provider-tee's content-free log events through the G5 logger (observe.js D_LOG_EVENTS; fields only via enums)
+    phalaRule,
     // provider-tee: AcceptedList floor, key bans and pool layout on the encrypted volume; malformed → boot refused
     stateStore: providerStateStore(join(DATA_DIR, 'provider-state.json')),
     probePools, // separate probe keys, never pool keys (env.js)
@@ -362,6 +368,9 @@ async function boot() {
   // The open way to draw (pictures-open.js): a service called with the key of its secret, no provider and no check. Its names are told apart from all others there.
   const openSpec = picturesOpenOf(config, routePrices);
   const openWays = (openSpec?.ways ?? []).map((spec) => ({ spec }));
+  // Videos (studio.js, ST15): orders at the same service with the same key. Sold only while the operator's switch is on, which is off at first.
+  const studioSpec = studioOf(config, routePrices);
+  const films = (studioSpec?.offers ?? []).map((spec) => ({ spec }));
   // The ledger refuses to serve (`no_service`): transient reasons are retried (maintenance.js), the others (empty or
   // lost state dir, a disk the anchor does not know, a rollback not approved yet) start maintenance mode: the admin
   // endpoint only, with the recovery ops (runbook 8); nothing else is served.
@@ -372,7 +381,7 @@ async function boot() {
       anchor,
       snapshots: { sink, key: snapshotKey },
       vmBootId,
-      catalog: { get: (id) => [pics, speech, search, { spec: puzzleSpec }, ...openWays].find((x) => x?.spec?.offering.id === id)?.spec.offering ?? catalog.get(id) },
+      catalog: { get: (id) => [pics, speech, search, { spec: puzzleSpec }, ...openWays, ...films].find((x) => x?.spec?.offering.id === id)?.spec.offering ?? catalog.get(id) },
       providers: fetchStreak.wrap(providers), // The ledger's R-B4 (b) usageRecord calls end a fetch-failure streak
       bootId: keys.bootId,
       // Measured config: true only in the first release, so the ledger creates the writer on a fresh anchor (n = 0,
@@ -400,7 +409,7 @@ async function boot() {
   let found; // route id → passed
   if (fresh) {
     // R-U7: everything is checked and read before the machine that serves now writes its last version (handover-boot.js)
-    found = await checkRoutes(layers);
+    found = await checkRoutes(layers, { preview });
     await taker.all;
     stores = openStores();
     for (const k of Object.keys(stores)) stores[k] = readAhead(stores[k]);
@@ -419,6 +428,7 @@ async function boot() {
   if (opened.reason) return maintenance({ own, openOwnPort: openOwnPortOnce, ownOnly: ownPort && OWN_PORT_ONLY.has(opened.reason), reason: opened.reason, recovery: recovery(opened.reason), keys, tls, cert, quoter, config, counters, lists, publishReleaseList, anchor, codeSha256 });
   const { ledger } = opened;
   nearRule.open(ledger, layers);
+  await phalaRule.open(ledger, providers);
 
   // R-C3: per-route speed from real traffic (7 days, content-free counts), kept across restarts on the encrypted disk
   const routeSpeed = createRouteSpeed({ path: join(DATA_DIR, 'route-speed.json') });
@@ -446,6 +456,14 @@ async function boot() {
   }
   const drawKey = process.env[PICTURES_SECRET_NAME] || null;
   const picturesOpen = openWays.length ? createPicturesOpen({ spec: openSpec, service: drawKey && createPictureService({ host: openSpec.host, files: openSpec.files, key: drawKey }), ledger }) : null;
+  if (studioSpec?.off || studioSpec?.unused.length || (studioSpec && !drawKey)) {
+    counters.inc('alert', 'studio_off');
+    log('alert', { alert: 'studio_off' }); // as pictures_off
+  }
+  // With nothing to sell, what was ordered before is still followed (ST15). Without a block there is still something to do while such an order is open: the
+  // operator ends it by hand
+  const follows = studioSpec !== null && !studioSpec.off;
+  const studio = studioSpec || ledger.ordersOpen().length ? createStudio({ spec: follows ? studioSpec : NO_STUDIO, service: follows && drawKey ? createStudioService({ host: studioSpec.host, files: studioSpec.files, key: drawKey }) : null, ledger, pictures: picturesOpen }) : null;
   const dictation = speech?.spec ? createDictation({ ...speech, ledger, checked: found }) : null;
   if (puzzleSpec?.off) {
     counters.inc('alert', 'captcha_off');
@@ -453,7 +471,7 @@ async function boot() {
   }
   const captcha = puzzleSpec && !puzzleSpec.off ? createCaptcha({ spec: puzzleSpec, ledger, key: process.env[CAPTCHA_SECRET_NAME] || null }) : null;
   // Without a mailer login.email.start answers `internal` and creates no code; wallet login works.
-  const gateway = createGateway({ knownRoutes, trialCosts: config.first_chat === true ? routePrices : null, trialsPerDay: firstChatsPerDay(config), topup, pictures, picturesOpen, dictation, captcha, search, reader, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
+  const gateway = createGateway({ knownRoutes, trialCosts: config.first_chat === true ? routePrices : null, trialsPerDay: firstChatsPerDay(config), topup, pictures, picturesOpen, studio, dictation, captcha, search, reader, termsVersion, openConsentVersion: openProvider?.consentVersion ?? null, openConsentOldest: openProvider?.oldestConsent ?? null, keys, release: releaseHash, catalog, ledger, providers, counters, mailer, google, webSigninDomain: webName(config.tls, identity.app_id), replayStore, ownStore, routeSpeed, probeProviders, routePreference, releasedSpeeds, apiUrl: () => (plain && extra.certs.has(plain.name) ? `https://${plain.name}/v1` : null) }); // named to customers once it has its certificate
   // E5: gateway probes of suspect routes on the probe key (gateway-probe.js); stopped by the drain on SIGTERM
   const probeTimer = setInterval(() => {
     try {
@@ -491,6 +509,10 @@ async function boot() {
         if (!picturesOpen) throw Object.assign(new Error('no open pictures'), { code: 'no_pictures_open' });
         return picturesOpen.admin(p);
       },
+      studio: (p) => {
+        if (!studio) throw Object.assign(new Error('no studio'), { code: 'no_studio' });
+        return studio.admin(p);
+      },
       dictation: (p) => {
         if (!dictation) throw Object.assign(new Error('no dictation'), { code: 'no_dictation' });
         return dictation.admin(p);
@@ -499,6 +521,7 @@ async function boot() {
         if (!captcha) throw Object.assign(new Error('no captcha'), { code: 'no_captcha' });
         return captcha.admin(p);
       },
+      phalaRule: (p) => phalaRule.admin(p),
       nearRule: (p) => nearRule.admin(p), // R-P3
       errors: (p) => gateway.errorCounts.admin(p), // R-E6
       sight: sightOp(ledger, providers), // pictures as input (R-V15)
@@ -506,8 +529,8 @@ async function boot() {
       ...recovery(null, () => ({ n: ledger.n, hash: ledger.committedHash })), // export default: the anchored head; recoveryInfo, snapshotList, snapshotExport (the rest refuse: not_in_maintenance)
       door: (p) => gateway.door(p.closed),
       handover: (p) => giver.admin(p), // R-U8
-      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: [pics?.providers, speech?.providers], nearRule, captchaOff: puzzleSpec?.off ?? null, picturesOpenOff: openSpec?.off ?? null, reader }),
-      publishAcceptedList: (doc) => {
+      health: () => healthOf({ gateway, ledger, providers, startedAt: STARTED_AT, releaseList: () => lists.current(), certPem: certs.current() ?? cert, extraCerts: extra.health(), topup: topup?.health() ?? null, picturesOff: pics?.off ?? null, dictationOff: speech?.off ?? null, alsoByRule: [pics?.providers, speech?.providers], nearRule, phalaRule, captchaOff: puzzleSpec?.off ?? null, picturesOpenOff: openSpec?.off ?? null, studioOff: studioSpec?.off ?? null, reader }),
+      publishAcceptedList: async (doc) => {
         // a failed write answers internal and the next boot loads the previous stored list (a lower version than
         // the one in memory now): republish after a write error
         const r = providers.loadAcceptedList(doc); // provider-tee checks signature, expiry, version (never lower)
@@ -515,6 +538,7 @@ async function boot() {
         if (!r.unchanged) writeDurable(acceptedPath, JSON.stringify(doc)); // tmp + fsync + rename + dir fsync
         archiveList(doc);
         for (const x of [pics, speech]) x?.providers?.loadAcceptedList(doc); // the same checks; whatever they answer, the text routes have theirs
+        await phalaRule.changed();
         return { version: r.version };
       },
     },
@@ -562,6 +586,7 @@ async function boot() {
   own.use({ releaseList: () => lists.current(), acceptedList: () => providers.acceptedList?.() ?? null, admin });
   openOwnPortOnce();
   topup?.start();
+  studio?.start();
   const adminServer = listenAdmin(adminListen, { admin, key: tls.key, cert });
   const certs = createCertManager({
     domain,
@@ -586,6 +611,7 @@ async function boot() {
     ledger,
     gateway,
     topup,
+    studio,
     tap,
     taker,
     connect: (url) => connectNext(url, { ...peer, releaseList: () => lists.current() }),
@@ -619,8 +645,9 @@ async function boot() {
     clearInterval(probeTimer);
     gateway.stopProbes();
     try {
-      // no new credit; one being anchored is finished before the ledger drains, but never at the cost of the drain
-      if (topup) await Promise.race([topup.stop(), new Promise((r) => setTimeout(r, 30_000))]);
+      // no new credit; one being anchored is finished before the ledger drains, but never at the cost of the drain. No new order
+      // of a video either; the drain waits for the number of one that is being sent
+      await Promise.race([Promise.all([topup?.stop(), studio?.stop()]), new Promise((r) => setTimeout(r, 30_000))]);
       await gateway.drain();
       saveSpeed();
       anchor.close?.(); // after the drain (its last checkpoint): stops the ledger's background session renewal

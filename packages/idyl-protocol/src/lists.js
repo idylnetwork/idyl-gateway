@@ -1,3 +1,4 @@
+import { PHALA_RULE_KIND, phalaRuleOf } from './phala-rule.js';
 // Signed lists (R-G1, R-P3, R-G6, R-G7). A signed document is { body, sigs: [sig...] }: each sig a hybrid signature
 // of canonical(body) under the document type's domain. The verifier is given the accepted release keys and a
 // threshold (pilot: one key, threshold 1; R-G7: multi-signer before real money, and during a key rotation both keys
@@ -114,6 +115,7 @@ export function lintAcceptedList(body) {
       if (e.provider !== 'tinfoil' || other.length || !Object.keys(known).length) out.push(`entries[${i}]: release-rule: not Tinfoil's known signing identity (${other.join(', ') || 'provider or admits'})`);
     }
   });
+  if (Array.isArray(body?.entries) && body.entries.some(e => e?.kind === PHALA_RULE_KIND) && !phalaRuleOf(body.entries)) out.push('invalid or duplicate Phala Stable rule');
   out.push(...lintBuildRules(body?.entries));
   return out;
 }

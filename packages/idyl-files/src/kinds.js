@@ -56,3 +56,13 @@ export function kindByBytes(b) {
   if (starts(b, 0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1)) return 'ole';
   return null;
 }
+/** The kind, by the name and the first bytes (4 KB are plenty), or { not: why it is not read (say.js), more? }. An unknown name: a text, if it is one. */
+export function kindFrom(name, first) {
+  const byName = kindByName(name);
+  const byBytes = kindByBytes(first);
+  if (byBytes === 'ole') return byName?.old ? { not: 'old', more: byName.old } : { not: isArchive(byName) ? 'locked' : byName ? 'old_or_locked' : 'kind' };
+  if (byName?.old) return byBytes === null && byName.old === '.xlsx' && /\.xls$/i.test(name) && !first.includes(0) ? 'csv' : { not: 'old', more: byName.old }; // many programs save CSV as .xls
+  if (byBytes === 'pdf' && !((byName === 'text' || byName === 'csv') && first[0] !== 0x25)) return 'pdf'; // a text may speak of "%PDF-"
+  if (byBytes === 'zip') return isArchive(byName) ? byName : { not: byName ? 'broken' : 'zip' };
+  return byName === 'pdf' || isArchive(byName) ? { not: 'broken' } : byName ?? 'text';
+}

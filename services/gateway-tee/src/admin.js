@@ -82,13 +82,15 @@ import { HOLD_REASONS } from './topup/topup.js';
 import { tokenPayloadOk } from './topup/own-token.js';
 import { picturesPayloadOk } from './pictures.js';
 import { picturesOpenPayloadOk } from './pictures-open.js';
+import { studioPayloadOk } from './studio.js';
 import { dictationPayloadOk } from './dictation.js';
 import { captchaPayloadOk } from './captcha.js';
+import { phalaPayload } from './phala-rule.js';
 import { nearRulePayloadOk } from './near-rule.js';
 import { PROVIDERS } from '../../provider-tee/src/constants.js';
 
 export const ADMIN_PATH = '/v1/admin';
-export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'door', 'handover', 'pictures', 'picturesOpen', 'dictation', 'captcha', 'nearRule', 'errors', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
+export const ADMIN_OPS = Object.freeze(['grant', 'setStatus', 'blockProvider', 'providerReport', 'raiseTail', 'reconcile', 'publishReleaseList', 'publishAcceptedList', 'health', 'door', 'handover', 'pictures', 'picturesOpen', 'studio', 'dictation', 'captcha', 'phalaRule', 'nearRule', 'errors', 'sight', 'clearReview', 'banKey', 'topupHolds', 'topupRecent', 'topupPause', 'topupDismiss', 'topupAddresses', 'topupDeposits', 'topupToken', 'topupTokenShow', 'accountCredits', 'revokeKeys', ...RECOVERY_OPS]);
 /** Ledger refusal codes passed back to the operator (anything else is `internal`). */
 export const ADMIN_LEDGER_CODES = Object.freeze(['bad_request', 'unknown_account', 'unknown_key', 'unknown_provider_request', 'fenced', 'halted', 'no_service', 'draining', 'anchor_unavailable', 'closed', 'report_not_authenticated', 'report_stale', 'report_replayed', 'report_rate_limited']);
 /** publishReleaseList refusals: list_signature (not signed by the configured key(s)), list_expired, list_malformed,
@@ -103,6 +105,8 @@ export const ADMIN_TOPUP_CODES = Object.freeze(['topup_off', 'topup_unavailable'
 export const ADMIN_PICTURE_CODES = Object.freeze(['no_pictures', 'pictures_tiers']);
 /** picturesOpen: none in the measured config (or off since boot, health says why); a way the config does not have. */
 export const ADMIN_PICTURES_OPEN_CODES = Object.freeze(['no_pictures_open', 'pictures_open_way']);
+/** studio: no videos in the measured config and no order open; an offer the config does not have; an order that is not here. */
+export const ADMIN_STUDIO_CODES = Object.freeze(['no_studio', 'studio_offer', 'unknown_request']);
 /** dictation: none in the measured config, or off since boot (health says why). */
 export const ADMIN_DICTATION_CODES = Object.freeze(['no_dictation']);
 /** captcha: none in the measured config, or off since boot (health says why). */
@@ -115,7 +119,7 @@ export const ADMIN_SIGHT_CODES = Object.freeze(['no_such_route']);
 export const ADMIN_GRANT_CODES = Object.freeze(['event_id_unmarked']);
 /** handover: { go } before the next machine is ready. */
 export const ADMIN_HANDOVER_CODES = Object.freeze(['not_ready']);
-export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_HANDOVER_CODES, ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_PICTURE_CODES, ...ADMIN_PICTURES_OPEN_CODES, ...ADMIN_SIGHT_CODES, ...ADMIN_DICTATION_CODES, ...ADMIN_NEAR_RULE_CODES, ...ADMIN_GRANT_CODES]);
+export const ADMIN_RESULTS = Object.freeze(['ok', 'auth_failed', 'rate_limited', 'internal', ...ADMIN_HANDOVER_CODES, ...ADMIN_LEDGER_CODES, ...ADMIN_LIST_CODES, ...RECOVERY_CODES, ...ADMIN_PROVIDER_CODES, ...ADMIN_TOPUP_CODES, ...ADMIN_PICTURE_CODES, ...ADMIN_PICTURES_OPEN_CODES, ...ADMIN_STUDIO_CODES, ...ADMIN_SIGHT_CODES, ...ADMIN_DICTATION_CODES, ...ADMIN_NEAR_RULE_CODES, ...ADMIN_GRANT_CODES]);
 
 const str = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/; // The ledger's account ids (randomId: 16 random bytes, hex)
@@ -202,12 +206,18 @@ function plan(op, p) {
     case 'picturesOpen':
       if (!picturesOpenPayloadOk(p)) return null;
       return (_l, x) => x.picturesOpen(p);
+    case 'studio':
+      if (!studioPayloadOk(p)) return null;
+      return (_l, x) => x.studio(p);
     case 'dictation':
       if (!dictationPayloadOk(p)) return null;
       return (_l, x) => x.dictation(p);
     case 'captcha':
       if (!captchaPayloadOk(p)) return null;
       return (_l, x) => x.captcha(p);
+    case 'phalaRule':
+      if (!phalaPayload(p)) return null;
+      return (_l, x) => x.phalaRule(p);
     case 'nearRule':
       if (!nearRulePayloadOk(p)) return null;
       return (_l, x) => x.nearRule(p);
@@ -362,7 +372,7 @@ export function createAdmin({ ledger, tokenSha256, log = () => {}, now = Date.no
       const result = await run(ledger, extra);
       return answer(op, 200, 'ok', result);
     } catch (e) {
-      const code = ADMIN_HANDOVER_CODES.includes(e?.code) || ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) || ADMIN_TOPUP_CODES.includes(e?.code) || ADMIN_PICTURE_CODES.includes(e?.code) || ADMIN_PICTURES_OPEN_CODES.includes(e?.code) || ADMIN_SIGHT_CODES.includes(e?.code) || ADMIN_DICTATION_CODES.includes(e?.code) || ADMIN_GRANT_CODES.includes(e?.code) ? e.code : 'internal';
+      const code = ADMIN_HANDOVER_CODES.includes(e?.code) || ADMIN_LEDGER_CODES.includes(e?.code) || ADMIN_LIST_CODES.includes(e?.code) || RECOVERY_CODES.includes(e?.code) || ADMIN_PROVIDER_CODES.includes(e?.code) || ADMIN_TOPUP_CODES.includes(e?.code) || ADMIN_PICTURE_CODES.includes(e?.code) || ADMIN_PICTURES_OPEN_CODES.includes(e?.code) || ADMIN_STUDIO_CODES.includes(e?.code) || ADMIN_SIGHT_CODES.includes(e?.code) || ADMIN_DICTATION_CODES.includes(e?.code) || ADMIN_GRANT_CODES.includes(e?.code) ? e.code : 'internal';
       return answer(op, code === 'internal' ? 500 : 409, code);
     }
   }

@@ -30,6 +30,12 @@ if (!/^https:\/\//.test(args.gateway)) stop('--gateway: an https:// address');
 const [major, minor] = process.versions.openssl.split('.').map(Number);
 if (major < 3 || (major === 3 && minor < 5)) stop(`This Node.js (${process.version}, OpenSSL ${process.versions.openssl}) cannot do post-quantum TLS. Install the current Node.js 22, 24 or newer.`);
 
+try {
+  await import('../../idyl-provider-verify/src/phala-release.js');
+  await import('../../idyl-provider-verify/node_modules/@sigstore/verify/package.json', { with: { type:'json' } });
+} catch {
+  stop('Install the provider verifier with npm ci --prefix packages/idyl-provider-verify');
+}
 const [{ createBroker, brokerError }, { dcapQuoteVerifier }, pins] = await Promise.all([
   import('../src/index.js'),
   import('../../idyl-verify/src/index.js'),

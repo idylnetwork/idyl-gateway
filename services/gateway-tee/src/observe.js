@@ -24,6 +24,8 @@ export const D_ALERTS = Object.freeze([
 export const PICTURE_ALERTS = Object.freeze(['picture_route', 'picture_proof', 'pictures_off']);
 /** The open way to draw (pictures-open.js): off since boot, or a way of it unused; the service has no money of ours or refuses the key; a picture cost more than was held (the ledger's). They inform, never page. */
 export const PICTURE_OPEN_ALERTS = Object.freeze(['pictures_open_off', 'pictures_open_out', 'pictures_open_low', 'pictures_open_lost', 'pictures_open_empty', 'piece_loss']);
+/** Studio (studio.js, the ledger's orders): off since boot, or a model of it not sold; the service is silent, refuses our key, or has too little of our balance for a video; a bill or an estimate above the price, and that model went off; billed and no file, or billed after it had ended free; an order in doubt, three of them, and then no new ones; a bill that rose. */
+export const STUDIO_ALERTS = Object.freeze(['studio_off', 'studio_silent', 'studio_out', 'studio_low', 'studio_price', 'studio_no_file', 'studio_late_bill', 'order_in_doubt', 'orders_stopped', 'order_bill_rose']);
 /** Why a picture of the open way did not come (picture-service.js). */
 export const PICTURE_OPEN_FAILURES = Object.freeze(['declined', 'empty', 'busy', 'out', 'refused', 'failed', 'lost']);
 /** Dictation: the same for its two routes; off since boot, or one of its routes unused. They inform, never page. */
@@ -135,6 +137,7 @@ const COUNTERS = Object.freeze({
     'usage_record_fetch_failing',
     ...PICTURE_ALERTS,
     ...PICTURE_OPEN_ALERTS,
+    ...STUDIO_ALERTS,
     ...DICTATION_ALERTS,
     ...SIGHT_ALERTS,
     ...CAPTCHA_ALERTS,
@@ -221,9 +224,9 @@ const FIELD_ENUMS = Object.freeze({
 });
 // R-P3: a measurement admitted by a release rule is logged with its public release; only with that alert, strict shapes
 const RULE_FIELDS = Object.freeze({
-  kind: /^(?:tinfoil-(?:config|code)-digest|near-(?:gateway|model)-compose|near-model-workload)$/,
-  project: /^(?:tinfoil-inference|tinfoilsh|nearai)\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/,
-  version: /^(?:v?\d[A-Za-z0-9.+_-]{0,99}|[0-9a-f]{40})$/, // a release, or (NEAR's build rule) a commit
+  kind: /^(?:tinfoil-(?:config|code)-digest|near-(?:gateway|model)-compose|near-model-workload|phala-gateway-compose)$/,
+  project: /^(?:tinfoil-inference|tinfoilsh|nearai|Dstack-TEE)\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/,
+  version: /^(?:gateway-stable-[0-9-]{10,90}|v?\d[A-Za-z0-9.+_-]{0,99}|[0-9a-f]{40})$/, // a release, or (NEAR's build rule) a commit
   measurement: /^[0-9a-f]{64}$/,
 });
 const NUMERIC_FIELDS = new Set(['ms', 'inflight', 'count', 'port']);

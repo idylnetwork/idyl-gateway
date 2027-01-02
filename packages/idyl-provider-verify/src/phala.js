@@ -205,6 +205,7 @@ export async function verifyEvidence(data, { now, tcbPolicy, jwks, qvl = loadQvl
     tcb_grace_until: graceEnd(wt), // R-G6: the worker's quote (the gateway's is G4's)
     gpu: { verified: true, count: nv.count, models: nv.models, arch: payload.arch, scope: WORKER_SCOPE, session_id: sid, model_id: extra.canonical_model_id ?? null },
     binding: spkiBound,
+    deployment: { url:g.url, spki:tls.spki_sha256, os:id.os_image_hash, repo:sp.repo_url, commit:sp.repo_commit },
     measurements: {
       'phala-gateway-compose': id.compose_hash,
       'phala-gateway-os': `${q.mrtd}:${q.rtmr0}:${q.rtmr1}:${q.rtmr2}`,

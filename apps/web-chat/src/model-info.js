@@ -22,6 +22,11 @@ const SCORES = Object.freeze({
 });
 /** Models of the catalog that the index does not have, and when that was looked up. */
 export const NO_SCORE = Object.freeze({
+  // Studio media models have no entry on the Artificial Analysis Intelligence Index.
+  // Studio has leaderboards of its own for the models that it orders (studio/benchmarks.js).
+  ...Object.fromEntries(['seedance-2.6', 'seedance-2.6-flash', 'seedance-2.5', 'seedance-2.5-flash', 'seedance-2-0', 'seedance-2-0-fast', 'seedance-2-0-mini',
+    'wan-3.0', 'wan-3.0-prime', 'happywan', 'happywan-prime', 'seedream-5.5', 'seedream-5.0-pro', 'z-image-exp0622', 'flux-2-klein']
+    .flatMap((id) => [id, `${id}-unrestricted`]).map((id) => [id, 'media model outside the index, 2026-12-30'])),
   'gemma-4-26b': 'not in the index, 2026-12-27',
   'qwen2.5-7b': 'not in the index, 2026-12-27',
 });
